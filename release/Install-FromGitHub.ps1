@@ -378,11 +378,62 @@ foreach ($part in $manifest.parts) {
     Download-FastVerified -FileName $part.name -ExpectedSize ([long]$part.size) -ExpectedSha256 $part.sha256 -DestPath $partPath
 }
 
-Write-Host "`n[3/4] 正在多线程解压到当前目录（AiDesk\）..." -ForegroundColor Cyan
+Write-Host "`n[3/4] 正在极速解压到目标目录（AiDesk\）..." -ForegroundColor Cyan
 $firstPart = Join-Path $dlCacheDir $manifest.parts[0].name
-& $sevenZipPath x "$firstPart" "-o$resolvedBase" -y -mmt=on | Select-Object -Last 8
-if ($LASTEXITCODE -ne 0) {
-    throw "解压失败（7za 退出码 $LASTEXITCODE），请检查磁盘剩余空间。"
+$useSsdStageExtract = $false
+if ($driveInfo.DriveType -eq [IO.DriveType]::Removable) {
+    try {
+        $sysDrive2 = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:TEMP))
+        if ($sysDrive2.AvailableFreeSpace -gt 10500000000L) {
+            $useSsdStageExtract = $true
+        }
+    } catch { }
+}
+
+if ($useSsdStageExtract) {
+    $ssdExtractDir = Join-Path $env:TEMP ('AiDesk-Extract-' + [Guid]::NewGuid().ToString('N').Substring(0, 6))
+    New-Item -ItemType Directory -Force -Path $ssdExtractDir | Out-Null
+    try {
+        Write-Host '  [加速策略] 检测到目标是 U 盘：先在本机高速 SSD 解压（约 30 秒），再 16 线程并发直写 U 盘...' -ForegroundColor Yellow
+        & $sevenZipPath x "$firstPart" "-o$ssdExtractDir" -y -mmt=on -bsp1 -bso0
+        if ($LASTEXITCODE -ne 0) {
+            throw "SSD 暂存解压失败（7za 退出码 $LASTEXITCODE）。"
+        }
+        Write-Host "`n  正在 16 线程并发写入 U 盘（大文件无缓冲直写）..." -ForegroundColor Cyan
+        $extractedApp = Join-Path $ssdExtractDir 'AiDesk'
+        $rcSw = [Diagnostics.Stopwatch]::StartNew()
+        $rcPsi = New-Object System.Diagnostics.ProcessStartInfo
+        $rcPsi.FileName = 'robocopy.exe'
+        $rcPsi.Arguments = "`"$extractedApp`" `"$appDestDir`" /MIR /MT:16 /J /FFT /BYTES /NDL /NJH /NJS /NP /NC /R:1 /W:1"
+        $rcPsi.UseShellExecute = $false
+        $rcPsi.RedirectStandardOutput = $true
+        $rcPsi.CreateNoWindow = $true
+        $rcProc = [Diagnostics.Process]::Start($rcPsi)
+        $rcFiles = 0; $rcBytes = [long]0; $lastMs = -1000L
+        while (-not $rcProc.StandardOutput.EndOfStream) {
+            $ln = $rcProc.StandardOutput.ReadLine()
+            if ($ln -and $ln.Trim() -match '^(\d+)\s+\S') {
+                $rcFiles++; $rcBytes += [long]$Matches[1]
+                if (($rcSw.ElapsedMilliseconds - $lastMs) -ge 400) {
+                    $mb = $rcBytes / 1MB
+                    $spd = $mb / [math]::Max(0.1, $rcSw.Elapsed.TotalSeconds)
+                    Write-Host ("`r  已写入 U 盘 {0} 个文件 | {1:N1} MB | {2:N1} MB/s | 耗时 {3}   " -f $rcFiles, $mb, $spd, $rcSw.Elapsed.ToString('mm\:ss')) -NoNewline
+                    $lastMs = $rcSw.ElapsedMilliseconds
+                }
+            }
+        }
+        $rcProc.WaitForExit()
+        $rcSw.Stop()
+        Write-Host ("`r  U 盘写入完成：共 {0} 个文件 ({1:N1} MB，耗时 {2})               " -f $rcFiles, ($rcBytes / 1MB), $rcSw.Elapsed.ToString('mm\:ss')) -ForegroundColor Green
+        if ($rcProc.ExitCode -ge 8) { throw "写入 U 盘失败（robocopy 退出码 $($rcProc.ExitCode)）" }
+    } finally {
+        Remove-Item -LiteralPath $ssdExtractDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+} else {
+    & $sevenZipPath x "$firstPart" "-o$resolvedBase" -y -mmt=on -bsp1 -bso0
+    if ($LASTEXITCODE -ne 0) {
+        throw "解压失败（7za 退出码 $LASTEXITCODE），请检查磁盘剩余空间。"
+    }
 }
 
 Write-Host "`n[3.5/4] 正在同步 GitHub 最新版主程序 (AiDesk.exe)..." -ForegroundColor Cyan
