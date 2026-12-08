@@ -6,6 +6,7 @@
 "D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\ContentSegment.cs" 
 "D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\ConversationStore.cs" 
 "D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\InputFiles.cs" 
+"D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\KnowledgeBase.cs" 
 "D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\LlamaService.cs" 
 "D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\MainForm.cs" 
 "D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\MinerU.cs" 
@@ -18,4 +19,5 @@
 "D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\ScreenCaptureForm.cs" 
 "D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\StoredConversation.cs" 
 "D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\StoredMessage.cs" 
+"D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\Updater.cs" 
 "D:\Codex\本地部署模型\recovered\AiDesk\Properties\AssemblyInfo.cs " 

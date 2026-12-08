@@ -350,8 +350,10 @@ namespace AiDesk
 					{
 						if (box != null && !box.IsDisposed && box.IsHandleCreated && box.TextLength > 0)
 						{
-							Point lastPt = box.GetPositionFromCharIndex(box.TextLength - 1);
-							int need = lastPt.Y + box.Font.Height + 14;
+							Point firstPt = box.GetPositionFromCharIndex(0);
+							Point lastPt = box.GetPositionFromCharIndex(box.TextLength);
+							int spanHeight = Math.Max(0, lastPt.Y - firstPt.Y);
+							int need = spanHeight + (int)(box.Font.Height * 1.8) + 16;
 							if (need > box.Height)
 							{
 								box.Height = need;
@@ -364,11 +366,14 @@ namespace AiDesk
 						RichTextBox box = s as RichTextBox;
 						if (box != null && !box.IsDisposed)
 						{
-							int exactHeight = Math.Max(box.Font.Height + 10, e.NewRectangle.Height + 14);
-							if (box.TextLength > 0)
+							int pad = Math.Max(20, box.Font.Height);
+							int exactHeight = Math.Max(box.Font.Height + pad, e.NewRectangle.Height + pad);
+							if (box.TextLength > 0 && box.IsHandleCreated)
 							{
-								Point lastPt = box.GetPositionFromCharIndex(box.TextLength - 1);
-								exactHeight = Math.Max(exactHeight, lastPt.Y + box.Font.Height + 14);
+								Point firstPt = box.GetPositionFromCharIndex(0);
+								Point lastPt = box.GetPositionFromCharIndex(box.TextLength);
+								int spanHeight = Math.Max(0, lastPt.Y - firstPt.Y) + (int)(box.Font.Height * 1.8) + 16;
+								exactHeight = Math.Max(exactHeight, spanHeight);
 							}
 							if (Math.Abs(box.Height - exactHeight) > 1)
 							{

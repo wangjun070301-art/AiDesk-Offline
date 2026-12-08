@@ -88,6 +88,14 @@ namespace AiDesk
 
 		private Button newChatButton;
 
+		private Button kbButton;
+
+		private Button updateButton;
+
+		private Button undoOfficeButton;
+
+		private KnowledgeBase knowledgeBase;
+
 		private Panel messageHost;
 
 		private FlowLayoutPanel messageList;
@@ -184,6 +192,7 @@ namespace AiDesk
 			}
 			llama = new LlamaService(root, config);
 			chat = new ChatClient(llama.Port, config.MaxTokens, llama.ApiKey);
+			knowledgeBase = new KnowledgeBase(root);
 			AllowDrop = true;
 			DragEnter += OnDragEnter;
 			DragDrop += OnDragDrop;
@@ -285,24 +294,30 @@ namespace AiDesk
 				AutoSize = true,
 				ForeColor = MutedColor,
 				Location = new Point(S(150), S(15)),
-				Text = config.CodeModelName + " · 极速离线"
+				Text = config.CodeModelName + " · v" + Updater.CurrentVersion + " 极速离线"
 			};
 			sessionSelector = new ComboBox
 			{
-				Width = S(196),
+				Width = S(186),
 				Height = S(28),
 				DropDownStyle = ComboBoxStyle.DropDownList,
 				Anchor = AnchorStyles.Top | AnchorStyles.Right,
 				AccessibleName = "历史会话"
 			};
 			sessionSelector.SelectedIndexChanged += OnSessionSelected;
-			exportButton = MakeFlatButton("导出", 62, OnExportMarkdown);
+			kbButton = MakeFlatButton("知识库", 70, OnKnowledgeBaseMenu);
+			kbButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+			updateButton = MakeFlatButton("更新", 56, OnCheckUpdate);
+			updateButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+			exportButton = MakeFlatButton("导出", 60, OnExportMarkdown);
 			exportButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-			newChatButton = MakeFlatButton("新对话", 76, OnNewChat);
+			newChatButton = MakeFlatButton("新对话", 74, OnNewChat);
 			newChatButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
 			header.Controls.Add(titleLabel);
 			header.Controls.Add(modelLabel);
 			header.Controls.Add(sessionSelector);
+			header.Controls.Add(kbButton);
+			header.Controls.Add(updateButton);
 			header.Controls.Add(exportButton);
 			header.Controls.Add(newChatButton);
 			Action layoutHeader = delegate
@@ -312,13 +327,18 @@ namespace AiDesk
 				modelLabel.Left = titleLabel.Right + S(12);
 				modelLabel.Top = Math.Max(4, (header.Height - modelLabel.Height) / 2 + S(1));
 				newChatButton.Left = header.ClientSize.Width - newChatButton.Width - S(14);
-				exportButton.Left = newChatButton.Left - exportButton.Width - S(8);
-				sessionSelector.Left = exportButton.Left - sessionSelector.Width - S(10);
+				exportButton.Left = newChatButton.Left - exportButton.Width - S(6);
+				updateButton.Left = exportButton.Left - updateButton.Width - S(6);
+				kbButton.Left = updateButton.Left - kbButton.Width - S(6);
+				sessionSelector.Left = kbButton.Left - sessionSelector.Width - S(8);
 				newChatButton.Top = Math.Max(4, (header.Height - newChatButton.Height) / 2);
 				exportButton.Top = Math.Max(4, (header.Height - exportButton.Height) / 2);
+				updateButton.Top = Math.Max(4, (header.Height - updateButton.Height) / 2);
+				kbButton.Top = Math.Max(4, (header.Height - kbButton.Height) / 2);
 				sessionSelector.Top = Math.Max(4, (header.Height - sessionSelector.Height) / 2);
 				modelLabel.Visible = sessionSelector.Left - modelLabel.Left > S(140);
 			};
+			UpdateKbButtonLabel();
 			header.Resize += delegate { layoutHeader(); };
 			header.HandleCreated += delegate { layoutHeader(); };
 
@@ -392,7 +412,7 @@ namespace AiDesk
 			{
 				Dock = DockStyle.Bottom,
 				Height = S(38),
-				ColumnCount = 12,
+				ColumnCount = 13,
 				Padding = new Padding(0, S(2), 0, 0),
 				Margin = new Padding(0)
 			};
@@ -403,6 +423,7 @@ namespace AiDesk
 			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 清空
 			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 模板
 			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f)); // 弹性留白
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 撤销修改
 			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 预览结果
 			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 重答
 			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 停止
@@ -414,6 +435,8 @@ namespace AiDesk
 			projectButton = MakeFlatButton("添加项目", 78, OnProject);
 			removeAttachmentButton = MakeFlatButton("移除", 54, OnRemoveAttachment);
 			clearAttachmentsButton = MakeFlatButton("清空", 54, OnClearAttachments);
+			undoOfficeButton = MakeFlatButton("撤销修改", 78, OnUndoOffice);
+			undoOfficeButton.Enabled = false;
 			previewResultButton = MakeFlatButton("预览结果", 78, OnPreviewGenerated);
 			previewResultButton.Enabled = false;
 			regenerateButton = MakeFlatButton("重答", 56, OnRegenerate);
@@ -444,11 +467,12 @@ namespace AiDesk
 			toolbar.Controls.Add(removeAttachmentButton, 3, 0);
 			toolbar.Controls.Add(clearAttachmentsButton, 4, 0);
 			toolbar.Controls.Add(promptTemplate, 5, 0);
-			toolbar.Controls.Add(previewResultButton, 7, 0);
-			toolbar.Controls.Add(regenerateButton, 8, 0);
-			toolbar.Controls.Add(stopButton, 9, 0);
-			toolbar.Controls.Add(sendButton, 10, 0);
-			toolbar.Controls.Add(retryButton, 11, 0);
+			toolbar.Controls.Add(undoOfficeButton, 7, 0);
+			toolbar.Controls.Add(previewResultButton, 8, 0);
+			toolbar.Controls.Add(regenerateButton, 9, 0);
+			toolbar.Controls.Add(stopButton, 10, 0);
+			toolbar.Controls.Add(sendButton, 11, 0);
+			toolbar.Controls.Add(retryButton, 12, 0);
 
 			Panel statusPanel = new Panel
 			{
@@ -1497,13 +1521,41 @@ namespace AiDesk
 					conversationSystemPrompt = PromptComposer.SelectSystemInstruction(hasAttachment, prompt);
 				}
 				int budget = PromptComposer.RequestCharacterBudget(config.ContextSize, config.MaxTokens);
-				if (prompt.Length + 100 > budget)
+				string effectivePrompt = prompt;
+				// P2: 超长内容自动降维为本地混合 RAG 召回，永不因超长报错崩溃
+				if (effectivePrompt.Length + 100 > budget)
 				{
-					throw new InvalidOperationException("当前问题、代码和图片转写超过模型上下文，请减少内容后重试。");
+					KnowledgeBase tempKb = new KnowledgeBase(Path.Combine(Path.GetTempPath(), "AiDeskTempKb_" + Guid.NewGuid().ToString("N").Substring(0, 6)));
+					string questionHead = !string.IsNullOrWhiteSpace(lastUserInput) ? lastUserInput : effectivePrompt.Substring(0, Math.Min(300, effectivePrompt.Length));
+					tempKb.IndexText("超长附件内容", effectivePrompt);
+					string recalled = tempKb.BuildRagContextBlock(questionHead, 8, Math.Max(3000, budget - 1500));
+					tempKb.Clear();
+					if (!string.IsNullOrWhiteSpace(recalled))
+					{
+						effectivePrompt = questionHead + "\r\n\r\n" + recalled;
+					}
+					else
+					{
+						effectivePrompt = effectivePrompt.Substring(0, Math.Max(1000, budget - 200));
+					}
+				}
+				// P2: 若用户已导入本地持久化知识库，自动检索 Top-5 精准出处片段注入
+				if (knowledgeBase != null && knowledgeBase.ChunkCount > 0)
+				{
+					string ragQuery = !string.IsNullOrWhiteSpace(lastUserInput) ? lastUserInput : effectivePrompt.Substring(0, Math.Min(240, effectivePrompt.Length));
+					int ragBudget = Math.Min(4200, Math.Max(0, budget - effectivePrompt.Length - 400));
+					if (ragBudget > 600)
+					{
+						string kbBlock = knowledgeBase.BuildRagContextBlock(ragQuery, 5, ragBudget);
+						if (!string.IsNullOrWhiteSpace(kbBlock))
+						{
+							effectivePrompt = kbBlock + "\r\n\r\n" + effectivePrompt;
+						}
+					}
 				}
 				List<Dictionary<string, object>> messagesPayload = PromptComposer.BuildMessages(
 					conversation.Messages.Take(conversation.Messages.Count - 2),
-					prompt,
+					effectivePrompt,
 					budget,
 					conversationSystemPrompt);
 				double temperature = (turnIntent == UserIntent.StrictFormat) ? 0.1 : ((hasAttachment || turnIntent == UserIntent.Quiz || turnIntent == UserIntent.CodeFix) ? 0.15 : 0.22);
@@ -1524,11 +1576,45 @@ namespace AiDesk
 					throw new InvalidOperationException("模型没有返回答案，请重试。");
 				}
 				streamTimer.Stop();
+				// P1: ReAct 多步自愈闭环（Office 动作报错或结构校验失败时，自动将错误回喂模型重写，最多 3 轮）
 				List<string> generatedOfficeFiles;
-				string processedAnswer = OfficeSuite.ProcessModelResponseActions(root, answer, lastTurnAttachmentPaths, out generatedOfficeFiles);
+				List<string> actionErrors;
+				string processedAnswer = OfficeSuite.ProcessModelResponseActionsDetailed(root, answer, lastTurnAttachmentPaths, out generatedOfficeFiles, out actionErrors);
+				for (int healAttempt = 1; healAttempt <= 2 && actionErrors.Count > 0 && generatedOfficeFiles.Count == 0; healAttempt++)
+				{
+					SetStatus(string.Format("检测到 Office 动作异常，正在 ReAct 自动自检修正（第 {0}/3 轮）...", healAttempt + 1));
+					messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
+					messagesPayload.Add(new Dictionary<string, object>
+					{
+						{ "role", "user" },
+						{ "content", "你刚才输出的 <office_action> 执行或结构校验失败，错误原因：" + string.Join("；", actionErrors.ToArray()) + "。请修正 JSON 字段和语法，仅重新输出一个合法完整的 <office_action>{...}</office_action>。" }
+					});
+					StringBuilder retryBuf = new StringBuilder();
+					await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { retryBuf.Append(t); }, null, requestCancellation.Token);
+					string retryAnswer = retryBuf.ToString();
+					if (!string.IsNullOrWhiteSpace(retryAnswer))
+					{
+						List<string> retryFiles;
+						List<string> retryErrors;
+						string retryProcessed = OfficeSuite.ProcessModelResponseActionsDetailed(root, retryAnswer, lastTurnAttachmentPaths, out retryFiles, out retryErrors);
+						answer = retryAnswer;
+						actionErrors = retryErrors;
+						if (retryFiles.Count > 0)
+						{
+							generatedOfficeFiles = retryFiles;
+							processedAnswer = retryProcessed + "\r\n\r\n🔄 *（已通过 ReAct 第 " + (healAttempt + 1) + " 轮自动校验修正）*";
+							break;
+						}
+						processedAnswer = retryProcessed;
+					}
+				}
 				if (generatedOfficeFiles.Count > 0)
 				{
 					lastGeneratedOfficeFile = generatedOfficeFiles[generatedOfficeFiles.Count - 1];
+				}
+				if (undoOfficeButton != null)
+				{
+					undoOfficeButton.Enabled = OfficeSuite.HasUndoSnapshot;
 				}
 				assistantMessage.Content = processedAnswer;
 				bubble.SetContent(processedAnswer);
@@ -1763,6 +1849,117 @@ namespace AiDesk
 			}
 			catch
 			{
+			}
+		}
+
+		private void UpdateKbButtonLabel()
+		{
+			if (kbButton != null && knowledgeBase != null)
+			{
+				kbButton.Text = (knowledgeBase.DocumentCount > 0) ? ("知识库(" + knowledgeBase.DocumentCount + ")") : "知识库";
+			}
+		}
+
+		private void OnKnowledgeBaseMenu(object sender, EventArgs e)
+		{
+			ContextMenuStrip menu = new ContextMenuStrip();
+			menu.Items.Add("导入文件到知识库 (Word/Excel/PPT/代码/TXT)", null, delegate
+			{
+				using (OpenFileDialog dlg = new OpenFileDialog())
+				{
+					dlg.Multiselect = true;
+					dlg.Title = "选择要加入本地知识库的文件";
+					if (dlg.ShowDialog(this) == DialogResult.OK)
+					{
+						int totalChunks = 0;
+						foreach (string f in dlg.FileNames) totalChunks += knowledgeBase.IndexFile(f);
+						UpdateKbButtonLabel();
+						SetStatus(string.Format("知识库已入库：{0} 篇文档（共 {1} 个切片，本次新增 {2} 切片）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount, totalChunks));
+					}
+				}
+			});
+			menu.Items.Add("导入整个文件夹到知识库", null, delegate
+			{
+				using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+				{
+					dlg.Description = "选择要整夹建索引的资料/项目目录";
+					if (dlg.ShowDialog(this) == DialogResult.OK)
+					{
+						int files;
+						int chunksAdded = knowledgeBase.IndexDirectory(dlg.SelectedPath, out files);
+						UpdateKbButtonLabel();
+						SetStatus(string.Format("知识库整夹导入完成：新增 {0} 篇 / {1} 切片（当前总计 {2} 篇）", files, chunksAdded, knowledgeBase.DocumentCount));
+					}
+				}
+			});
+			menu.Items.Add(new ToolStripSeparator());
+			menu.Items.Add(string.Format("清空知识库（当前 {0} 篇 / {1} 切片）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount), null, delegate
+			{
+				knowledgeBase.Clear();
+				UpdateKbButtonLabel();
+				SetStatus("已清空本地知识库索引");
+			});
+			menu.Show(kbButton, new Point(0, kbButton.Height));
+		}
+
+		private void OnUndoOffice(object sender, EventArgs e)
+		{
+			string restored;
+			if (OfficeSuite.UndoLastModification(out restored))
+			{
+				undoOfficeButton.Enabled = OfficeSuite.HasUndoSnapshot;
+				SetStatus("已一键撤销并还原快照：" + Path.GetFileName(restored));
+				MessageBox.Show("已成功还原修改前的快照文件：\r\n" + restored, "撤销修改", MessageBoxButtons.OK, MessageBoxIcon.Information);
+			}
+			else
+			{
+				undoOfficeButton.Enabled = false;
+				SetStatus("当前没有可撤销的 Office 修改快照");
+			}
+		}
+
+		private async void OnCheckUpdate(object sender, EventArgs e)
+		{
+			updateButton.Enabled = false;
+			SetStatus("正在检查 GitHub 最新版本（当前 v" + Updater.CurrentVersion + "）...");
+			try
+			{
+				UpdateCheckResult res = await Task.Run(delegate { return Updater.CheckForUpdate(); });
+				if (!string.IsNullOrEmpty(res.Error))
+				{
+					SetStatus(res.Error);
+					MessageBox.Show(res.Error, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+					return;
+				}
+				if (!res.HasUpdate)
+				{
+					SetStatus("当前已是最新版本 v" + Updater.CurrentVersion);
+					MessageBox.Show("当前已是最新版本：v" + Updater.CurrentVersion, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+					return;
+				}
+				DialogResult ask = MessageBox.Show(
+					string.Format("发现新版本 v{0}（当前 v{1}），仅需下载约 200 KB 增量主程序即可 3 秒热更新。\r\n\r\n是否立即更新并自动重启？", res.LatestVersion, res.CurrentVersion),
+					"发现新版本",
+					MessageBoxButtons.YesNo,
+					MessageBoxIcon.Information);
+				if (ask == DialogResult.Yes)
+				{
+					SetStatus("正在下载增量热更新包 v" + res.LatestVersion + "...");
+					string err = null;
+					string exePath = Assembly.GetExecutingAssembly().Location;
+					bool ok = await Task.Run(delegate { return Updater.DownloadAndApplyHotUpdate(res.DownloadUrl, exePath, out err); });
+					if (!ok)
+					{
+						SetStatus("热更新失败：" + err);
+						MessageBox.Show("热更新失败：" + err, "更新失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+						return;
+					}
+					Close();
+				}
+			}
+			finally
+			{
+				updateButton.Enabled = true;
 			}
 		}
 

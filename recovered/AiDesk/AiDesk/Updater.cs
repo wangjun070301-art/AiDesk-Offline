@@ -1,0 +1,209 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace AiDesk
+{
+	internal sealed class UpdateCheckResult
+	{
+		public bool HasUpdate;
+		public string CurrentVersion;
+		public string LatestVersion;
+		public string DownloadUrl;
+		public string ReleaseNotes;
+		public string Error;
+	}
+
+	internal static class Updater
+	{
+		public const string CurrentVersion = "2.0.0";
+		public const string Repo = "wangjun070301-art/AiDesk-Offline";
+
+		private static readonly string[] MirrorPrefixes = new string[]
+		{
+			"",
+			"https://gh-proxy.com/",
+			"https://ghfast.top/"
+		};
+
+		internal static int CompareVersions(string a, string b)
+		{
+			Version va = ParseVersionSafe(a);
+			Version vb = ParseVersionSafe(b);
+			return va.CompareTo(vb);
+		}
+
+		private static Version ParseVersionSafe(string v)
+		{
+			if (string.IsNullOrWhiteSpace(v))
+			{
+				return new Version(0, 0, 0);
+			}
+			string cleaned = v.Trim().TrimStart('v', 'V');
+			int dash = cleaned.IndexOf('-');
+			if (dash > 0)
+			{
+				cleaned = cleaned.Substring(0, dash);
+			}
+			Version parsed;
+			if (Version.TryParse(cleaned, out parsed))
+			{
+				return parsed;
+			}
+			return new Version(0, 0, 0);
+		}
+
+		public static UpdateCheckResult CheckForUpdate()
+		{
+			UpdateCheckResult res = new UpdateCheckResult
+			{
+				CurrentVersion = CurrentVersion,
+				LatestVersion = CurrentVersion
+			};
+			try
+			{
+				ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls;
+			}
+			catch
+			{
+			}
+
+			string apiUrl = "https://api.github.com/repos/" + Repo + "/releases/latest";
+			string json = HttpGetText(apiUrl, 10000);
+			if (string.IsNullOrWhiteSpace(json))
+			{
+				res.Error = "无法连接到 GitHub（离线模式下无需更新）。";
+				return res;
+			}
+
+			try
+			{
+				JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 8388608 };
+				Dictionary<string, object> obj = ser.DeserializeObject(json) as Dictionary<string, object>;
+				if (obj == null || !obj.ContainsKey("tag_name"))
+				{
+					res.Error = "GitHub 返回数据格式异常。";
+					return res;
+				}
+				string tag = Convert.ToString(obj["tag_name"] ?? "").Trim();
+				res.LatestVersion = tag.TrimStart('v', 'V');
+				res.ReleaseNotes = obj.ContainsKey("body") ? Convert.ToString(obj["body"] ?? "") : "";
+
+				object[] assets = obj.ContainsKey("assets") ? (obj["assets"] as object[]) : null;
+				if (assets != null)
+				{
+					foreach (object item in assets)
+					{
+						Dictionary<string, object> asset = item as Dictionary<string, object>;
+						if (asset == null) continue;
+						string name = asset.ContainsKey("name") ? Convert.ToString(asset["name"] ?? "") : "";
+						if (string.Equals(name, "AiDesk.exe", StringComparison.OrdinalIgnoreCase))
+						{
+							res.DownloadUrl = asset.ContainsKey("browser_download_url") ? Convert.ToString(asset["browser_download_url"] ?? "") : "";
+							break;
+						}
+					}
+				}
+				res.HasUpdate = CompareVersions(res.LatestVersion, CurrentVersion) > 0 && !string.IsNullOrEmpty(res.DownloadUrl);
+				return res;
+			}
+			catch (Exception ex)
+			{
+				res.Error = "解析更新信息失败：" + ex.Message;
+				return res;
+			}
+		}
+
+		public static bool DownloadAndApplyHotUpdate(string downloadUrl, string currentExePath, out string error)
+		{
+			error = null;
+			if (string.IsNullOrWhiteSpace(downloadUrl) || !File.Exists(currentExePath))
+			{
+				error = "更新地址或当前程序路径无效。";
+				return false;
+			}
+			string tempExe = Path.Combine(Path.GetTempPath(), "AiDesk-update-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".exe");
+			bool downloaded = false;
+			foreach (string prefix in MirrorPrefixes)
+			{
+				string url = string.IsNullOrEmpty(prefix) ? downloadUrl : (prefix + downloadUrl);
+				try
+				{
+					using (WebClient wc = new WebClient())
+					{
+						wc.Headers.Add("User-Agent", "AiDesk-Updater/" + CurrentVersion);
+						wc.DownloadFile(url, tempExe);
+					}
+					byte[] head = new byte[2];
+					using (FileStream fs = File.OpenRead(tempExe))
+					{
+						if (fs.Length > 50000 && fs.Read(head, 0, 2) == 2 && head[0] == 0x4D && head[1] == 0x5A)
+						{
+							downloaded = true;
+							break;
+						}
+					}
+					try { File.Delete(tempExe); } catch { }
+				}
+				catch
+				{
+					try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
+				}
+			}
+
+			if (!downloaded)
+			{
+				error = "下载更新文件失败，请稍后重试。";
+				return false;
+			}
+
+			string scriptPath = Path.Combine(Path.GetTempPath(), "aidesk-hotupdate-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".cmd");
+			StringBuilder sb = new StringBuilder();
+			sb.AppendLine("@echo off");
+			sb.AppendLine("ping 127.0.0.1 -n 2 >nul");
+			sb.AppendLine("copy /y \"" + tempExe + "\" \"" + currentExePath + "\" >nul");
+			sb.AppendLine("if errorlevel 1 (");
+			sb.AppendLine("  ping 127.0.0.1 -n 3 >nul");
+			sb.AppendLine("  copy /y \"" + tempExe + "\" \"" + currentExePath + "\" >nul");
+			sb.AppendLine(")");
+			sb.AppendLine("del /f /q \"" + tempExe + "\" >nul 2>&1");
+			sb.AppendLine("start \"\" \"" + currentExePath + "\"");
+			sb.AppendLine("del /f /q \"%~f0\" >nul 2>&1");
+			File.WriteAllText(scriptPath, sb.ToString(), Encoding.Default);
+
+			ProcessStartInfo psi = new ProcessStartInfo
+			{
+				FileName = "cmd.exe",
+				Arguments = "/c \"" + scriptPath + "\"",
+				CreateNoWindow = true,
+				UseShellExecute = false
+			};
+			Process.Start(psi);
+			return true;
+		}
+
+		private static string HttpGetText(string url, int timeoutMs)
+		{
+			try
+			{
+				HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+				req.UserAgent = "AiDesk-Updater/" + CurrentVersion;
+				req.Timeout = timeoutMs;
+				req.ReadWriteTimeout = timeoutMs;
+				using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+				using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+				{
+					return sr.ReadToEnd();
+				}
+			}
+			catch
+			{
+				return null;
+			}
+		}
+	}
+}

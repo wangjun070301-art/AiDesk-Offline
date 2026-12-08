@@ -68,12 +68,85 @@ namespace AiDesk
 		}
 
 		// =========================================================================
-		// 0. 模型动作自动执行器 (<office_action>...</office_action>)
+		// 0. 模型动作自动执行器 (<office_action>...</office_action>) + 自动快照撤销与结构校验
 		// =========================================================================
+
+		private static readonly Stack<KeyValuePair<string, string>> undoStack = new Stack<KeyValuePair<string, string>>();
+
+		public static bool HasUndoSnapshot
+		{
+			get { return undoStack.Count > 0; }
+		}
+
+		public static string SaveSnapshotBackup(string root, string targetPath)
+		{
+			if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(targetPath) || !File.Exists(targetPath))
+			{
+				return null;
+			}
+			string snapDir = Path.Combine(root, "data", "snapshots");
+			Directory.CreateDirectory(snapDir);
+			string snapName = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff_") + Path.GetFileName(targetPath);
+			string snapPath = Path.Combine(snapDir, snapName);
+			File.Copy(targetPath, snapPath, true);
+			undoStack.Push(new KeyValuePair<string, string>(targetPath, snapPath));
+			return snapPath;
+		}
+
+		public static bool UndoLastModification(out string restoredPath)
+		{
+			restoredPath = null;
+			while (undoStack.Count > 0)
+			{
+				KeyValuePair<string, string> entry = undoStack.Pop();
+				if (File.Exists(entry.Value))
+				{
+					string dir = Path.GetDirectoryName(entry.Key);
+					if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+					File.Copy(entry.Value, entry.Key, true);
+					restoredPath = entry.Key;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		public static void ValidateOfficePackage(string path)
+		{
+			if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+			{
+				throw new InvalidOperationException("生成的 Office 文件不存在。");
+			}
+			FileInfo fi = new FileInfo(path);
+			if (fi.Length < 512)
+			{
+				throw new InvalidOperationException("生成的 Office 文件体积异常偏小，可能已损坏。");
+			}
+			string ext = (Path.GetExtension(path) ?? "").ToLowerInvariant();
+			if (ext != ".docx" && ext != ".xlsx" && ext != ".pptx")
+			{
+				return;
+			}
+			using (Package pkg = Package.Open(path, FileMode.Open, FileAccess.Read))
+			{
+				string mustHave = (ext == ".docx") ? "/word/document.xml" : ((ext == ".xlsx") ? "/xl/workbook.xml" : "/ppt/presentation.xml");
+				if (!pkg.PartExists(new Uri(mustHave, UriKind.Relative)))
+				{
+					throw new InvalidOperationException("生成的 Office 包结构不完整，缺少核心部件：" + mustHave);
+				}
+			}
+		}
 
 		public static string ProcessModelResponseActions(string root, string modelResponse, IEnumerable<string> attachmentPaths, out List<string> generatedFiles)
 		{
+			List<string> errors;
+			return ProcessModelResponseActionsDetailed(root, modelResponse, attachmentPaths, out generatedFiles, out errors);
+		}
+
+		public static string ProcessModelResponseActionsDetailed(string root, string modelResponse, IEnumerable<string> attachmentPaths, out List<string> generatedFiles, out List<string> actionErrors)
+		{
 			generatedFiles = new List<string>();
+			actionErrors = new List<string>();
 			if (string.IsNullOrWhiteSpace(modelResponse))
 			{
 				return modelResponse;
@@ -94,12 +167,14 @@ namespace AiDesk
 					string outFile = ExecuteModelActionJson(root, json, srcList);
 					if (!string.IsNullOrEmpty(outFile))
 					{
+						ValidateOfficePackage(outFile);
 						generatedFiles.Add(outFile);
-						cleaned = cleaned.Replace(m.Value, "\r\n\r\n✅ **已生成/更新 Office 文件**：`" + outFile + "`");
+						cleaned = cleaned.Replace(m.Value, "\r\n\r\n✅ **已生成/更新并通过结构校验**：`" + outFile + "`");
 					}
 				}
 				catch (Exception ex)
 				{
+					actionErrors.Add(ex.Message);
 					cleaned = cleaned.Replace(m.Value, "\r\n\r\n⚠️ **Office 文件操作失败**：" + ex.Message);
 				}
 			}
@@ -196,6 +271,7 @@ namespace AiDesk
 						if (a != null) append.Add(a.ToString());
 					}
 				}
+				SaveSnapshotBackup(root, outPath);
 				ApplyDocxPatch(src, outPath, replaceMap, insertAfterMap, append);
 				return outPath;
 			}
@@ -225,6 +301,7 @@ namespace AiDesk
 					}
 				}
 				if (edits.Count == 0) throw new InvalidOperationException("edit_xlsx 未包含任何有效单元格修改。");
+				SaveSnapshotBackup(root, outPath);
 				ApplyXlsxPatch(src, outPath, edits);
 				return outPath;
 			}
@@ -251,6 +328,7 @@ namespace AiDesk
 					}
 				}
 				List<KeyValuePair<string, List<string>>> addSlides = ExtractSlidesArray(obj, "add_slides");
+				SaveSnapshotBackup(root, outPath);
 				ApplyPptxPatch(src, outPath, edits, addSlides);
 				return outPath;
 			}

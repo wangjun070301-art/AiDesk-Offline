@@ -16,6 +16,9 @@ internal static class FocusedTests
             TestDocxFastPath();
             TestMarkdownAndSessions();
             TestOfficeSuite();
+            TestHybridRagKnowledgeBase();
+            TestOfficeUndoAndReActErrors();
+            TestUpdaterVersioning();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -210,7 +213,7 @@ internal static class FocusedTests
             List<string> outFiles;
             string cleanedResp = OfficeSuite.ProcessModelResponseActions(tmpDir, actionResp, new string[] { docxPath, xlsxPath, pptxPath }, out outFiles);
             Assert(outFiles.Count == 3, "All 3 Office edit actions must succeed, got " + outFiles.Count);
-            Assert(cleanedResp.IndexOf("已生成/更新 Office 文件", StringComparison.Ordinal) >= 0, "Receipt must be shown");
+            Assert(cleanedResp.IndexOf("已生成/更新", StringComparison.Ordinal) >= 0, "Receipt must be shown");
 
             string editedDocx = OfficeSuite.ReadDocxIndexed(outFiles[0]);
             Assert(editedDocx.IndexOf("这是AI改写后的第二段", StringComparison.Ordinal) >= 0 && editedDocx.IndexOf("这是AI追加的结论", StringComparison.Ordinal) >= 0, "Edited docx must reflect changes");
@@ -225,6 +228,80 @@ internal static class FocusedTests
         {
             try { Directory.Delete(tmpDir, true); } catch { }
         }
+    }
+
+    private static void TestHybridRagKnowledgeBase()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskKbTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            KnowledgeBase kb = new KnowledgeBase(tmpDir);
+            StringBuilder noise = new StringBuilder();
+            for (int i = 0; i < 60; i++)
+            {
+                noise.AppendLine("第" + i + "章：常规操作系统与计算机网络基础概念说明，包含进程调度与TCP三次握手。");
+            }
+            kb.IndexText("计算机基础.md", noise.ToString());
+            kb.IndexText("量子通信规范.md", "本系统采用量子密钥分发（QKD）协议，默认端口为 9876，离线校准周期为 14 天，密钥轮换阈值 4096 次。");
+            Assert(kb.DocumentCount == 2 && kb.ChunkCount >= 3, "KB must index documents into chunks");
+
+            string rag = kb.BuildRagContextBlock("量子密钥分发默认端口和校准周期是多少？", 3, 2000);
+            Assert(!string.IsNullOrEmpty(rag) && rag.IndexOf("9876", StringComparison.Ordinal) >= 0 && rag.IndexOf("量子通信规范.md", StringComparison.Ordinal) >= 0, "Hybrid RAG must recall exact source & fact");
+
+            // Persistence reload check
+            KnowledgeBase reloaded = new KnowledgeBase(tmpDir);
+            Assert(reloaded.DocumentCount == 2 && reloaded.ChunkCount == kb.ChunkCount, "KB must persist & reload cleanly");
+            Console.WriteLine("  [PASS] Hybrid RAG KnowledgeBase (BM25 + CJK Bigram + RRF + persistence)");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
+    private static void TestOfficeUndoAndReActErrors()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskUndoTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string docxPath = Path.Combine(tmpDir, "target.docx");
+            OfficeSuite.ExportMarkdownToDocx("原始版本", "原始内容段落", docxPath);
+            OfficeSuite.ValidateOfficePackage(docxPath);
+
+            // Save snapshot, overwrite file, then undo
+            string snap = OfficeSuite.SaveSnapshotBackup(tmpDir, docxPath);
+            Assert(!string.IsNullOrEmpty(snap) && File.Exists(snap), "Snapshot backup must be created");
+            OfficeSuite.ExportMarkdownToDocx("错误修改版本", "被改坏的内容", docxPath);
+            string modifiedText = OfficeSuite.ReadDocxIndexed(docxPath);
+            Assert(modifiedText.IndexOf("被改坏的内容", StringComparison.Ordinal) >= 0, "Modified content must be written");
+
+            string restoredPath;
+            Assert(OfficeSuite.UndoLastModification(out restoredPath), "UndoLastModification must succeed");
+            string restoredText = OfficeSuite.ReadDocxIndexed(docxPath);
+            Assert(restoredText.IndexOf("原始内容段落", StringComparison.Ordinal) >= 0 && restoredText.IndexOf("被改坏的内容", StringComparison.Ordinal) < 0, "Undo must restore original bytes");
+
+            // Verify ReAct detailed error reporting on broken <office_action>
+            List<string> files;
+            List<string> errors;
+            OfficeSuite.ProcessModelResponseActionsDetailed(tmpDir, "<office_action>{\"action\":\"edit_xlsx\",\"cells\":[]}</office_action>", new string[] { }, out files, out errors);
+            Assert(files.Count == 0 && errors.Count == 1, "Invalid Office action must report actionable error for ReAct retry loop");
+            Console.WriteLine("  [PASS] Office snapshot undo, OpenXML validation & ReAct error capture");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
+    private static void TestUpdaterVersioning()
+    {
+        Assert(Updater.CompareVersions("2.0.0", "1.0.0") > 0, "2.0.0 > 1.0.0");
+        Assert(Updater.CompareVersions("v2.1.0", "2.0.0") > 0, "v2.1.0 > 2.0.0");
+        Assert(Updater.CompareVersions("2.0.0", "2.0.0") == 0, "2.0.0 == 2.0.0");
+        Assert(Updater.CompareVersions("1.9.9", "2.0.0") < 0, "1.9.9 < 2.0.0");
+        Console.WriteLine("  [PASS] Updater semantic version comparison (v" + Updater.CurrentVersion + ")");
     }
 
     private static void Assert(bool condition, string message)

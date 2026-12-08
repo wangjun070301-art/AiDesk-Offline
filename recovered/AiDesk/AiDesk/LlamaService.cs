@@ -163,7 +163,7 @@ namespace AiDesk
 						arguments.Append("--device ").Append(device.Key).Append(" --gpu-layers all ");
 						if (attempt == 0)
 						{
-							arguments.Append("--flash-attn auto --fit off ");
+							arguments.Append("--flash-attn auto --fit off -ctk q8_0 -ctv q8_0 ");
 						}
 					}
 					else
