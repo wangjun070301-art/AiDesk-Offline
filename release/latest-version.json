@@ -1,5 +1,5 @@
 {
-  "version": "2.2.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.2.0/AiDesk.exe",
-  "notes": "新增手写本地工具箱引擎（9大内置工具：calc/datetime/list_dir/read_file/search_files/write_file/pdf_tool/web_fetch/run_shell + 4轮链式Tool Calling + 安全审批）"
+  "version": "2.3.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.3.0/AiDesk.exe",
+  "notes": "本地工具箱从 9 个扩充至 22 大全能工具：新增图表绘制(bar/line/pie)、图片处理、ZIP压缩解压、CSV/JSON统计互转、哈希/Base64/URL编码、单位进制换算、正则测试、批量重命名、系统体检、剪贴板与持久化待办备忘"
 }

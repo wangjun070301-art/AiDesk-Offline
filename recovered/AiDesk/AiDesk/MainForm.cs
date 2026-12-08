@@ -1996,7 +1996,7 @@ namespace AiDesk
 				}
 			});
 			menu.Items.Add(new ToolStripSeparator());
-			menu.Items.Add("查看内置 9 大本地工具箱说明", null, delegate
+			menu.Items.Add("查看内置 22 大本地工具箱说明", null, delegate
 			{
 				MessageBox.Show(this, AgentToolbox.DescribeAvailableTools(), "AiDesk 本地工具箱 (v" + Updater.CurrentVersion + ")", MessageBoxButtons.OK, MessageBoxIcon.Information);
 			});

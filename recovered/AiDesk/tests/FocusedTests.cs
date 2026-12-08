@@ -24,6 +24,8 @@ internal static class FocusedTests
             TestRepoMapSkeleton();
             TestAgentToolboxCoreTools();
             TestAgentToolboxShellGuard();
+            TestAgentToolboxExtendedDataAndChartTools();
+            TestAgentToolboxFileOpsAndTodoTools();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -302,10 +304,10 @@ internal static class FocusedTests
 
     private static void TestUpdaterVersioning()
     {
-        Assert(Updater.CompareVersions("2.2.0", "2.1.1") > 0, "2.2.0 > 2.1.1");
-        Assert(Updater.CompareVersions("v2.3.0", "2.2.0") > 0, "v2.3.0 > 2.2.0");
-        Assert(Updater.CompareVersions("2.2.0", "2.2.0") == 0, "2.2.0 == 2.2.0");
-        Assert(Updater.CompareVersions("1.9.9", "2.2.0") < 0, "1.9.9 < 2.2.0");
+        Assert(Updater.CompareVersions("2.3.0", "2.2.0") > 0, "2.3.0 > 2.2.0");
+        Assert(Updater.CompareVersions("v2.4.0", "2.3.0") > 0, "v2.4.0 > 2.3.0");
+        Assert(Updater.CompareVersions("2.3.0", "2.3.0") == 0, "2.3.0 == 2.3.0");
+        Assert(Updater.CompareVersions("1.9.9", "2.3.0") < 0, "1.9.9 < 2.3.0");
         Console.WriteLine("  [PASS] Updater semantic version comparison (v" + Updater.CurrentVersion + ")");
     }
 
@@ -429,6 +431,64 @@ internal static class FocusedTests
         ToolBatchOutcome blockedRes = AgentToolbox.ProcessToolCalls(tmpDir, "<tool_call>{\"tool\":\"run_shell\",\"args\":{\"command\":\"del C:\\\\nonexistent.tmp\"}}</tool_call>", delegate { return false; });
         Assert(blockedRes.Results.Count == 1 && !blockedRes.Results[0].Success && blockedRes.Results[0].SummaryLine.IndexOf("已拦截", StringComparison.Ordinal) >= 0, "Unapproved shell command must be blocked");
         Console.WriteLine("  [PASS] AgentToolbox run_shell whitelist & safety approval guard");
+    }
+
+    private static void TestAgentToolboxExtendedDataAndChartTools()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskToolExt1_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string calls = "<tool_call>{\"tool\":\"unit_convert\",\"args\":{\"value\":\"255\",\"from\":\"dec\",\"to\":\"hex\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"unit_convert\",\"args\":{\"value\":\"100\",\"from\":\"c\",\"to\":\"f\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"hash_encode\",\"args\":{\"op\":\"base64_encode\",\"text\":\"AiDesk2026\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"regex_test\",\"args\":{\"pattern\":\"\\\\d+\",\"text\":\"v2026 build 99\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"json_csv_tool\",\"args\":{\"op\":\"csv_stats\",\"text\":\"name,score\\nA,80\\nB,100\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"chart_tool\",\"args\":{\"type\":\"bar\",\"title\":\"TestChart\",\"labels\":[\"Q1\",\"Q2\"],\"values\":[30,70],\"filename\":\"t_bar.png\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"system_info\",\"args\":{}}</tool_call>";
+            ToolBatchOutcome b = AgentToolbox.ProcessToolCalls(tmpDir, calls, null);
+            Assert(b.Results.Count == 7, "Must execute all 7 extended tools");
+            foreach (ToolExecutionResult r in b.Results) Assert(r.Success, "Tool failed: " + r.ToolName + " -> " + r.Output);
+            Assert(b.Results[0].Output.IndexOf("FF", StringComparison.OrdinalIgnoreCase) >= 0, "255 dec must be FF hex");
+            Assert(b.Results[1].Output.IndexOf("212", StringComparison.Ordinal) >= 0, "100 C must be 212 F");
+            Assert(b.Results[3].Output.IndexOf("2 处", StringComparison.Ordinal) >= 0, "Regex must find 2 numbers");
+            Assert(b.Results[4].Output.IndexOf("均值=90", StringComparison.Ordinal) >= 0, "CSV stats avg must be 90");
+            string chartFile = Path.Combine(tmpDir, "data", "exports", "t_bar.png");
+            Assert(File.Exists(chartFile) && new FileInfo(chartFile).Length > 2000, "chart_tool must generate valid PNG");
+            Console.WriteLine("  [PASS] AgentToolbox extended data/math/chart/sysinfo tools (7 tools)");
+        }
+        finally { try { Directory.Delete(tmpDir, true); } catch { } }
+    }
+
+    private static void TestAgentToolboxFileOpsAndTodoTools()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskToolExt2_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string f1 = Path.Combine(tmpDir, "a_old.txt");
+            string f2 = Path.Combine(tmpDir, "a_copy.txt");
+            File.WriteAllText(f1, "hello old world", Encoding.UTF8);
+            string f1e = f1.Replace("\\", "\\\\");
+            string f2e = f2.Replace("\\", "\\\\");
+            string de = tmpDir.Replace("\\", "\\\\");
+
+            string calls = "<tool_call>{\"tool\":\"replace_in_file\",\"args\":{\"path\":\"" + f1e + "\",\"search\":\"old\",\"replace\":\"new\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"file_ops\",\"args\":{\"op\":\"copy\",\"src\":\"" + f1e + "\",\"dst\":\"" + f2e + "\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"file_ops\",\"args\":{\"op\":\"stat\",\"src\":\"" + f2e + "\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"batch_rename\",\"args\":{\"dir\":\"" + de + "\",\"search\":\"a_\",\"replace\":\"b_\",\"dry_run\":false}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"todo_note\",\"args\":{\"op\":\"add\",\"text\":\"完成毕业设计\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"todo_note\",\"args\":{\"op\":\"done\",\"id\":1}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"todo_note\",\"args\":{\"op\":\"list\"}}</tool_call>";
+            ToolBatchOutcome b = AgentToolbox.ProcessToolCalls(tmpDir, calls, null);
+            Assert(b.Results.Count == 7, "Must execute all 7 file/todo tools");
+            foreach (ToolExecutionResult r in b.Results) Assert(r.Success, "Tool failed: " + r.ToolName + " -> " + r.Output);
+            Assert(File.Exists(Path.Combine(tmpDir, "b_old.txt")), "batch_rename must rename a_old.txt to b_old.txt");
+            Assert(File.ReadAllText(Path.Combine(tmpDir, "b_old.txt"), Encoding.UTF8).IndexOf("hello new world", StringComparison.Ordinal) >= 0, "replace_in_file must update content");
+            Assert(b.Results[6].Output.IndexOf("[✓] 完成毕业设计", StringComparison.Ordinal) >= 0, "todo_note must persist add & done");
+            Console.WriteLine("  [PASS] AgentToolbox file_ops, replace_in_file, batch_rename & todo_note");
+        }
+        finally { try { Directory.Delete(tmpDir, true); } catch { } }
     }
 
     private static void Assert(bool condition, string message)

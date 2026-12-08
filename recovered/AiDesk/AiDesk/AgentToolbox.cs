@@ -1,11 +1,21 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
+using System.IO.Packaging;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
+using System.Windows.Forms;
 
 namespace AiDesk
 {
@@ -26,9 +36,8 @@ namespace AiDesk
 	}
 
 	/// <summary>
-	/// AiDesk 内置本地工具箱引擎（Tool Calling）：
-	/// 支持 calc / datetime / list_dir / read_file / search_files / write_file / pdf_tool / web_fetch / run_shell。
-	/// 零外部依赖，自带安全审批回调与 ProcessJob 超时保护。
+	/// AiDesk 22 合一全能本地工具箱引擎（Tool Calling）：
+	/// 文件管理、数据转换、图表绘制、图片/PDF 处理、编码哈希、单位换算、正则测试、剪贴板、系统体检、待办备忘、网页抓取与受限命令执行。
 	/// </summary>
 	internal static class AgentToolbox
 	{
@@ -39,31 +48,62 @@ namespace AiDesk
 
 		public static string ToolProtocolInstruction()
 		{
-			return "你可以使用以下本地工具获取精确结果或执行本机操作。需要调用工具时，直接输出一个严格合法的 <tool_call> JSON 块（禁止注释与多余逗号），系统会自动执行并把真实结果返回给你：\n" +
-				"1) 高精度计算：<tool_call>{\"tool\":\"calc\",\"args\":{\"expr\":\"(125.5*4+sqrt(144))/2\"}}</tool_call>\n" +
-				"2) 当前时间/日期计算：<tool_call>{\"tool\":\"datetime\",\"args\":{\"add_days\":0}}</tool_call>\n" +
-				"3) 浏览本地目录：<tool_call>{\"tool\":\"list_dir\",\"args\":{\"path\":\"D:\\\\目录\"}}</tool_call>\n" +
-				"4) 按行读取本地文件：<tool_call>{\"tool\":\"read_file\",\"args\":{\"path\":\"D:\\\\a.txt\",\"start_line\":1,\"end_line\":80}}</tool_call>\n" +
-				"5) 搜索本地文件/内容：<tool_call>{\"tool\":\"search_files\",\"args\":{\"dir\":\"D:\\\\项目\",\"pattern\":\"*.py\",\"keyword\":\"def \"}}</tool_call>\n" +
-				"6) 写入本地文件：<tool_call>{\"tool\":\"write_file\",\"args\":{\"path\":\"note.txt\",\"content\":\"正文\"}}</tool_call>\n" +
-				"7) 离线 PDF 工具（info/merge/split/images_to_pdf）：<tool_call>{\"tool\":\"pdf_tool\",\"args\":{\"op\":\"info\",\"input\":\"D:\\\\a.pdf\"}}</tool_call>\n" +
-				"8) 联网抓取网页正文：<tool_call>{\"tool\":\"web_fetch\",\"args\":{\"url\":\"https://example.com\"}}</tool_call>\n" +
-				"9) 执行系统命令（非只读命令会自动弹窗请用户确认）：<tool_call>{\"tool\":\"run_shell\",\"args\":{\"command\":\"ipconfig\"}}</tool_call>\n" +
-				"拿到工具返回的 [工具执行结果] 后，再结合结果向用户给出清晰准确的最终回答。";
+			return "你拥有 22 个内置本地工具。需要调用时输出严格合法 JSON：<tool_call>{\"tool\":\"工具名\",\"args\":{...}}</tool_call>（禁止注释/多余逗号），系统执行后返回真实结果：\n" +
+				"• calc: {\"expr\":\"(12+8)*sqrt(9)\"} 高精度科学计算\n" +
+				"• datetime: {\"add_days\":0,\"diff_date\":\"2026-12-31\"} 精确时间/倒计时\n" +
+				"• unit_convert: {\"value\":100,\"from\":\"km\",\"to\":\"m\"} 长度/重量/温度/存储/进制(dec/hex/bin)换算\n" +
+				"• hash_encode: {\"op\":\"sha256|md5|base64_encode|base64_decode|url_encode|url_decode|uuid\",\"text\":\"...\",\"file\":\"可选路径\"}\n" +
+				"• regex_test: {\"pattern\":\"\\\\d+\",\"text\":\"a12b34\",\"replace\":\"可选\"}\n" +
+				"• json_csv_tool: {\"op\":\"format_json|csv_to_json|json_to_csv|csv_stats\",\"text\":\"...\",\"file\":\"可选路径\"}\n" +
+				"• chart_tool: {\"type\":\"bar|line|pie\",\"title\":\"标题\",\"labels\":[\"A\",\"B\"],\"values\":[10,20],\"filename\":\"chart.png\"} 生成高清图表\n" +
+				"• list_dir: {\"path\":\"D:\\\\目录\"} 浏览目录\n" +
+				"• read_file: {\"path\":\"路径\",\"start_line\":1,\"end_line\":80} 读文本/代码/Word/Excel/PPT\n" +
+				"• search_files: {\"dir\":\"目录\",\"pattern\":\"*.py\",\"keyword\":\"关键词\"} 递归搜索\n" +
+				"• write_file: {\"path\":\"文件名或路径\",\"content\":\"正文\"} 写文件(自动快照)\n" +
+				"• replace_in_file: {\"path\":\"路径\",\"search\":\"旧文本\",\"replace\":\"新文本\",\"regex\":false} 精准替换(自动快照)\n" +
+				"• file_ops: {\"op\":\"copy|move|mkdir|stat\",\"src\":\"源路径\",\"dst\":\"目标路径\"}\n" +
+				"• batch_rename: {\"dir\":\"目录\",\"search\":\"旧\",\"replace\":\"新\",\"prefix\":\"\",\"dry_run\":true}\n" +
+				"• zip_tool: {\"op\":\"compress|extract|list\",\"src\":\"源路径\",\"dst\":\"目标路径\"}\n" +
+				"• pdf_tool: {\"op\":\"info|merge|split|images_to_pdf\",\"input\":\"...\",\"inputs\":[],\"start_page\":1,\"end_page\":2}\n" +
+				"• image_tool: {\"op\":\"info|resize|convert|compress\",\"input\":\"图片路径\",\"width\":800,\"height\":600,\"format\":\"png\",\"quality\":85}\n" +
+				"• clipboard_tool: {\"op\":\"get|set\",\"text\":\"写入剪贴板内容\"}\n" +
+				"• system_info: {} 查CPU/内存/磁盘空间/IP/系统信息\n" +
+				"• todo_note: {\"op\":\"add|list|done|delete\",\"text\":\"待办内容\",\"id\":1} 本地持久化备忘录\n" +
+				"• web_fetch: {\"url\":\"https://...\"} 联网抓取网页正文\n" +
+				"• run_shell: {\"command\":\"ipconfig\"} 执行系统命令(敏感命令弹窗确认)\n" +
+				"收到 [工具执行结果] 后，结合真实结果清晰回答用户。";
 		}
 
 		public static string DescribeAvailableTools()
 		{
-			return "AiDesk 内置 9 大本地工具（对话中直接自然语言提问即可自动触发）：\r\n" +
-				"1. calc — 高精度数学与科学函数计算器（sqrt/sin/cos/log/pow）\r\n" +
-				"2. datetime — 获取当前精准时间、星期及日期加减间隔\r\n" +
-				"3. list_dir — 浏览任意本地文件夹文件列表与大小\r\n" +
-				"4. read_file — 按行号精准读取本地文本/代码/Office 文件\r\n" +
-				"5. search_files — 按文件名与关键词极速检索本地目录\r\n" +
-				"6. write_file — 安全新建或写入本地文件（自动留存撤销快照）\r\n" +
-				"7. pdf_tool — 离线 PDF 页数查询、合并、按页拆分、图片转 PDF\r\n" +
-				"8. web_fetch — 有网时抓取指定网页标题与纯文本正文\r\n" +
-				"9. run_shell — 执行受限本机命令（只读自动执行，敏感命令需弹窗审批）";
+			return "AiDesk 内置 22 大本地工具箱（对话中直接自然语言提问即可自动调用）：\r\n\r\n" +
+				"【数学与计算】\r\n" +
+				" 1. calc — 高精度科学计算器（四则/乘方/sqrt/sin/cos/log/pow）\r\n" +
+				" 2. datetime — 精确时间、星期、日期加减与倒计时\r\n" +
+				" 3. unit_convert — 长度/重量/温度/存储/二进制十六进制全能换算\r\n\r\n" +
+				"【文件与归档】\r\n" +
+				" 4. list_dir — 浏览本地目录与文件体积\r\n" +
+				" 5. read_file — 按行读取文本/代码/Word/Excel/PPT\r\n" +
+				" 6. search_files — 递归按文件名与关键词极速搜索\r\n" +
+				" 7. write_file — 安全新建/写入文件（自动留存撤销快照）\r\n" +
+				" 8. replace_in_file — 文本/正则精准替换（自动留存撤销快照）\r\n" +
+				" 9. file_ops — 文件复制、移动重命名、建目录、查体积与 SHA-256\r\n" +
+				"10. batch_rename — 文件夹批量重命名（支持先预览再执行）\r\n" +
+				"11. zip_tool — 离线 ZIP 压缩、解压与内容预览\r\n\r\n" +
+				"【办公、图像与可视化】\r\n" +
+				"12. pdf_tool — 离线 PDF 查页数、合并、拆分、多图转 PDF\r\n" +
+				"13. image_tool — 离线图片查信息、缩放、转格式、画质压缩\r\n" +
+				"14. chart_tool — 毫秒级生成高清柱状图 / 折线图 / 饼图 PNG\r\n\r\n" +
+				"【数据与开发效率】\r\n" +
+				"15. json_csv_tool — JSON 格式化、CSV↔JSON 互转、CSV 数值统计\r\n" +
+				"16. hash_encode — MD5/SHA256 校验、Base64/URL 编解码、UUID 生成\r\n" +
+				"17. regex_test — 正则表达式匹配测试、分组提取与替换\r\n\r\n" +
+				"【桌面、系统与联网】\r\n" +
+				"18. clipboard_tool — 读取或一键写入系统剪贴板\r\n" +
+				"19. system_info — 一键体检 CPU/内存/各磁盘剩余空间/局域网 IP\r\n" +
+				"20. todo_note — 本地持久化待办清单与备忘录\r\n" +
+				"21. web_fetch — 有网时抓取网页正文并剥离脚本样式\r\n" +
+				"22. run_shell — 受限命令行执行（只读自动跑，敏感命令弹窗审批）";
 		}
 
 		public static ToolBatchOutcome ProcessToolCalls(string appRoot, string modelResponse, Func<string, bool> confirmShellCallback)
@@ -128,25 +168,27 @@ namespace AiDesk
 						break;
 
 					case "datetime":
-						int addDays = GetInt(args, "add_days", 0);
-						DateTime now = DateTime.Now;
-						DateTime target = now.AddDays(addDays);
-						string[] weekdays = new string[] { "星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六" };
-						string info = string.Format("当前时间：{0:yyyy-MM-dd HH:mm:ss} ({1})", now, weekdays[(int)now.DayOfWeek]);
-						if (addDays != 0)
-						{
-							info += string.Format("；偏移 {0} 天后：{1:yyyy-MM-dd} ({2})", addDays, target, weekdays[(int)target.DayOfWeek]);
-						}
-						string diffDateStr = GetStr(args, "diff_date");
-						DateTime parsedDiff;
-						if (!string.IsNullOrWhiteSpace(diffDateStr) && DateTime.TryParse(diffDateStr, out parsedDiff))
-						{
-							int days = (int)Math.Round((parsedDiff.Date - now.Date).TotalDays);
-							info += string.Format("；距离 {0:yyyy-MM-dd} 相差 {1} 天", parsedDiff, days);
-						}
-						res.Success = true;
-						res.Output = info;
-						res.SummaryLine = info;
+						res = ExecuteDateTime(args);
+						break;
+
+					case "unit_convert":
+						res = ExecuteUnitConvert(args);
+						break;
+
+					case "hash_encode":
+						res = ExecuteHashEncode(args);
+						break;
+
+					case "regex_test":
+						res = ExecuteRegexTest(args);
+						break;
+
+					case "json_csv_tool":
+						res = ExecuteJsonCsvTool(args);
+						break;
+
+					case "chart_tool":
+						res = ExecuteChartTool(appRoot, args);
 						break;
 
 					case "list_dir":
@@ -165,8 +207,40 @@ namespace AiDesk
 						res = ExecuteWriteFile(appRoot, args);
 						break;
 
+					case "replace_in_file":
+						res = ExecuteReplaceInFile(appRoot, args);
+						break;
+
+					case "file_ops":
+						res = ExecuteFileOps(appRoot, args);
+						break;
+
+					case "batch_rename":
+						res = ExecuteBatchRename(args);
+						break;
+
+					case "zip_tool":
+						res = ExecuteZipTool(appRoot, args);
+						break;
+
 					case "pdf_tool":
 						res = ExecutePdfTool(appRoot, args);
+						break;
+
+					case "image_tool":
+						res = ExecuteImageTool(appRoot, args);
+						break;
+
+					case "clipboard_tool":
+						res = ExecuteClipboardTool(args);
+						break;
+
+					case "system_info":
+						res = ExecuteSystemInfo();
+						break;
+
+					case "todo_note":
+						res = ExecuteTodoNote(appRoot, args);
 						break;
 
 					case "web_fetch":
@@ -190,6 +264,659 @@ namespace AiDesk
 			return res;
 		}
 
+		// =========================================================================
+		// 时间、单位换算、哈希编码、正则、JSON/CSV、图表绘制
+		// =========================================================================
+
+		private static ToolExecutionResult ExecuteDateTime(Dictionary<string, object> args)
+		{
+			int addDays = GetInt(args, "add_days", 0);
+			DateTime now = DateTime.Now;
+			DateTime target = now.AddDays(addDays);
+			string[] weekdays = new string[] { "星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六" };
+			string info = string.Format("当前时间：{0:yyyy-MM-dd HH:mm:ss} ({1})", now, weekdays[(int)now.DayOfWeek]);
+			if (addDays != 0)
+			{
+				info += string.Format("；偏移 {0} 天后：{1:yyyy-MM-dd} ({2})", addDays, target, weekdays[(int)target.DayOfWeek]);
+			}
+			string diffDateStr = GetStr(args, "diff_date");
+			DateTime parsedDiff;
+			if (!string.IsNullOrWhiteSpace(diffDateStr) && DateTime.TryParse(diffDateStr, out parsedDiff))
+			{
+				int days = (int)Math.Round((parsedDiff.Date - now.Date).TotalDays);
+				info += string.Format("；距离 {0:yyyy-MM-dd} 相差 {1} 天", parsedDiff, days);
+			}
+			return new ToolExecutionResult { ToolName = "datetime", Success = true, Output = info, SummaryLine = info };
+		}
+
+		private static ToolExecutionResult ExecuteUnitConvert(Dictionary<string, object> args)
+		{
+			string from = GetStr(args, "from").Trim().ToLowerInvariant();
+			string to = GetStr(args, "to").Trim().ToLowerInvariant();
+			string rawVal = GetStr(args, "value").Trim();
+			if (string.IsNullOrEmpty(from) || string.IsNullOrEmpty(to)) throw new InvalidOperationException("缺少 from 或 to 单位。");
+
+			// 进制换算: bin / oct / dec / hex
+			if ((from == "bin" || from == "oct" || from == "dec" || from == "hex") && (to == "bin" || to == "oct" || to == "dec" || to == "hex"))
+			{
+				int fromBase = from == "bin" ? 2 : (from == "oct" ? 8 : (from == "hex" ? 16 : 10));
+				int toBase = to == "bin" ? 2 : (to == "oct" ? 8 : (to == "hex" ? 16 : 10));
+				string cleaned = rawVal.StartsWith("0x", StringComparison.OrdinalIgnoreCase) || rawVal.StartsWith("0b", StringComparison.OrdinalIgnoreCase) ? rawVal.Substring(2) : rawVal;
+				long num = Convert.ToInt64(cleaned, fromBase);
+				string conv = Convert.ToString(num, toBase).ToUpperInvariant();
+				string resStr = string.Format("{0} ({1}) = {2} ({3})", rawVal, from, conv, to);
+				return new ToolExecutionResult { ToolName = "unit_convert", Success = true, Output = resStr, SummaryLine = resStr };
+			}
+
+			double v;
+			if (!double.TryParse(rawVal, NumberStyles.Float, CultureInfo.InvariantCulture, out v))
+				throw new InvalidOperationException("无效数值：" + rawVal);
+
+			// 温度换算
+			if ((from == "c" || from == "f" || from == "k") && (to == "c" || to == "f" || to == "k"))
+			{
+				double celsius = from == "c" ? v : (from == "f" ? (v - 32.0) * 5.0 / 9.0 : (v - 273.15));
+				double outTemp = to == "c" ? celsius : (to == "f" ? (celsius * 9.0 / 5.0 + 32.0) : (celsius + 273.15));
+				string s = string.Format(CultureInfo.InvariantCulture, "{0} {1} = {2:G10} {3}", v, from.ToUpperInvariant(), outTemp, to.ToUpperInvariant());
+				return new ToolExecutionResult { ToolName = "unit_convert", Success = true, Output = s, SummaryLine = s };
+			}
+
+			Dictionary<string, double> len = new Dictionary<string, double> { { "mm", 0.001 }, { "cm", 0.01 }, { "m", 1.0 }, { "km", 1000.0 }, { "inch", 0.0254 }, { "in", 0.0254 }, { "ft", 0.3048 }, { "mile", 1609.344 } };
+			Dictionary<string, double> wt = new Dictionary<string, double> { { "mg", 0.001 }, { "g", 1.0 }, { "kg", 1000.0 }, { "t", 1000000.0 }, { "lb", 453.59237 }, { "oz", 28.349523 } };
+			Dictionary<string, double> data = new Dictionary<string, double> { { "b", 1.0 }, { "kb", 1024.0 }, { "mb", 1048576.0 }, { "gb", 1073741824.0 }, { "tb", 1099511627776.0 } };
+
+			Dictionary<string, double>[] groups = new Dictionary<string, double>[] { len, wt, data };
+			foreach (Dictionary<string, double> g in groups)
+			{
+				if (g.ContainsKey(from) && g.ContainsKey(to))
+				{
+					double result = v * g[from] / g[to];
+					string s = string.Format(CultureInfo.InvariantCulture, "{0} {1} = {2:G12} {3}", v, from, result, to);
+					return new ToolExecutionResult { ToolName = "unit_convert", Success = true, Output = s, SummaryLine = s };
+				}
+			}
+			throw new InvalidOperationException("暂不支持该单位组合换算：" + from + " -> " + to);
+		}
+
+		private static ToolExecutionResult ExecuteHashEncode(Dictionary<string, object> args)
+		{
+			string op = GetStr(args, "op").Trim().ToLowerInvariant();
+			string text = GetStr(args, "text");
+			string file = GetStr(args, "file");
+			string result;
+
+			if (op == "uuid")
+			{
+				result = Guid.NewGuid().ToString();
+			}
+			else if (op == "base64_encode")
+			{
+				result = Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
+			}
+			else if (op == "base64_decode")
+			{
+				result = Encoding.UTF8.GetString(Convert.FromBase64String(text));
+			}
+			else if (op == "url_encode")
+			{
+				result = Uri.EscapeDataString(text);
+			}
+			else if (op == "url_decode")
+			{
+				result = Uri.UnescapeDataString(text);
+			}
+			else if (op == "md5" || op == "sha256")
+			{
+				byte[] bytes = (!string.IsNullOrWhiteSpace(file) && File.Exists(file))
+					? File.ReadAllBytes(file)
+					: Encoding.UTF8.GetBytes(text);
+				using (HashAlgorithm alg = (op == "md5") ? (HashAlgorithm)MD5.Create() : SHA256.Create())
+				{
+					byte[] hash = alg.ComputeHash(bytes);
+					result = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+				}
+			}
+			else
+			{
+				throw new InvalidOperationException("不支持的 hash_encode 操作：" + op);
+			}
+			return new ToolExecutionResult { ToolName = "hash_encode", Success = true, Output = result, SummaryLine = op + " → `" + Truncate(result, 80) + "`" };
+		}
+
+		private static ToolExecutionResult ExecuteRegexTest(Dictionary<string, object> args)
+		{
+			string pattern = GetStr(args, "pattern");
+			string text = GetStr(args, "text");
+			if (string.IsNullOrEmpty(pattern)) throw new InvalidOperationException("缺少 pattern 参数。");
+			Regex rx = new Regex(pattern, RegexOptions.Multiline);
+			if (args.ContainsKey("replace") && args["replace"] != null)
+			{
+				string replaced = rx.Replace(text, Convert.ToString(args["replace"]));
+				return new ToolExecutionResult { ToolName = "regex_test", Success = true, Output = replaced, SummaryLine = "正则替换完成" };
+			}
+			MatchCollection mc = rx.Matches(text);
+			StringBuilder sb = new StringBuilder();
+			sb.AppendFormat("共匹配 {0} 处：\r\n", mc.Count);
+			for (int i = 0; i < Math.Min(30, mc.Count); i++)
+			{
+				sb.AppendFormat("[{0}] \"{1}\" (pos={2})\r\n", i + 1, mc[i].Value, mc[i].Index);
+			}
+			return new ToolExecutionResult { ToolName = "regex_test", Success = true, Output = sb.ToString().Trim(), SummaryLine = string.Format("正则命中 {0} 处", mc.Count) };
+		}
+
+		private static ToolExecutionResult ExecuteJsonCsvTool(Dictionary<string, object> args)
+		{
+			string op = GetStr(args, "op").Trim().ToLowerInvariant();
+			string text = GetStr(args, "text");
+			string file = GetStr(args, "file");
+			if (string.IsNullOrWhiteSpace(text) && !string.IsNullOrWhiteSpace(file) && File.Exists(file))
+			{
+				text = File.ReadAllText(file, Encoding.UTF8);
+			}
+			JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 33554432 };
+
+			if (op == "format_json")
+			{
+				object parsed = ser.DeserializeObject(text);
+				string pretty = PrettyFormatJson(ser.Serialize(parsed));
+				return new ToolExecutionResult { ToolName = "json_csv_tool", Success = true, Output = Truncate(pretty, 3500), SummaryLine = "JSON 校验并格式化成功" };
+			}
+			if (op == "csv_to_json" || op == "csv_stats")
+			{
+				string[] lines = (text ?? "").Replace("\r\n", "\n").Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+				if (lines.Length < 2) throw new InvalidOperationException("CSV 至少需要表头和 1 行数据。");
+				string[] headers = SplitCsvLine(lines[0]);
+				List<Dictionary<string, string>> rows = new List<Dictionary<string, string>>();
+				for (int i = 1; i < lines.Length; i++)
+				{
+					string[] cols = SplitCsvLine(lines[i]);
+					Dictionary<string, string> row = new Dictionary<string, string>();
+					for (int c = 0; c < headers.Length; c++) row[headers[c]] = (c < cols.Length) ? cols[c] : "";
+					rows.Add(row);
+				}
+				if (op == "csv_to_json")
+				{
+					string outJson = PrettyFormatJson(ser.Serialize(rows));
+					return new ToolExecutionResult { ToolName = "json_csv_tool", Success = true, Output = Truncate(outJson, 3500), SummaryLine = string.Format("CSV 转 JSON 完成（{0} 行）", rows.Count) };
+				}
+				StringBuilder sb = new StringBuilder();
+				sb.AppendFormat("CSV 统计：共 {0} 行 × {1} 列（列名：{2}）\r\n", rows.Count, headers.Length, string.Join(", ", headers));
+				foreach (string h in headers)
+				{
+					List<double> nums = new List<double>();
+					foreach (Dictionary<string, string> r in rows)
+					{
+						double dv;
+						if (double.TryParse(r[h], NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) nums.Add(dv);
+					}
+					if (nums.Count > 0)
+					{
+						sb.AppendFormat("- 列 [{0}]：有效数 {1}，求和={2:G10}，均值={3:G8}，最小={4:G10}，最大={5:G10}\r\n", h, nums.Count, nums.Sum(), nums.Average(), nums.Min(), nums.Max());
+					}
+				}
+				return new ToolExecutionResult { ToolName = "json_csv_tool", Success = true, Output = sb.ToString().Trim(), SummaryLine = string.Format("CSV 统计完成（{0} 行 × {1} 列）", rows.Count, headers.Length) };
+			}
+			if (op == "json_to_csv")
+			{
+				object[] arr = ser.DeserializeObject(text) as object[];
+				if (arr == null || arr.Length == 0) throw new InvalidOperationException("json_to_csv 需要非空 JSON 对象数组。");
+				List<string> cols = new List<string>();
+				foreach (object item in arr)
+				{
+					Dictionary<string, object> d = item as Dictionary<string, object>;
+					if (d == null) continue;
+					foreach (string k in d.Keys) if (!cols.Contains(k)) cols.Add(k);
+				}
+				StringBuilder sb = new StringBuilder();
+				sb.AppendLine(string.Join(",", cols.ToArray()));
+				foreach (object item in arr)
+				{
+					Dictionary<string, object> d = item as Dictionary<string, object>;
+					if (d == null) continue;
+					List<string> vals = new List<string>();
+					foreach (string k in cols)
+					{
+						string s = d.ContainsKey(k) && d[k] != null ? Convert.ToString(d[k]) : "";
+						if (s.IndexOf(',') >= 0 || s.IndexOf('"') >= 0) s = "\"" + s.Replace("\"", "\"\"") + "\"";
+						vals.Add(s);
+					}
+					sb.AppendLine(string.Join(",", vals.ToArray()));
+				}
+				return new ToolExecutionResult { ToolName = "json_csv_tool", Success = true, Output = Truncate(sb.ToString().Trim(), 3500), SummaryLine = string.Format("JSON 转 CSV 完成（{0} 行）", arr.Length) };
+			}
+			throw new InvalidOperationException("不支持的 json_csv_tool 操作：" + op);
+		}
+
+		private static ToolExecutionResult ExecuteChartTool(string appRoot, Dictionary<string, object> args)
+		{
+			string chartType = GetStr(args, "type").Trim().ToLowerInvariant();
+			if (string.IsNullOrEmpty(chartType)) chartType = "bar";
+			string title = GetStr(args, "title");
+			if (string.IsNullOrWhiteSpace(title)) title = "数据图表";
+			string filename = GetStr(args, "filename");
+			if (string.IsNullOrWhiteSpace(filename)) filename = "chart_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".png";
+			if (!filename.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) filename += ".png";
+
+			List<string> labels = new List<string>();
+			List<double> values = new List<double>();
+			object lObj, vObj;
+			if (args.TryGetValue("labels", out lObj) && lObj is object[])
+				foreach (object x in (object[])lObj) labels.Add(Convert.ToString(x ?? ""));
+			if (args.TryGetValue("values", out vObj) && vObj is object[])
+				foreach (object x in (object[])vObj) values.Add(Convert.ToDouble(x, CultureInfo.InvariantCulture));
+			if (values.Count == 0) throw new InvalidOperationException("chart_tool 缺少有效的 values 数值数组。");
+			while (labels.Count < values.Count) labels.Add("项" + (labels.Count + 1));
+
+			string exportDir = Path.Combine(appRoot, "data", "exports");
+			Directory.CreateDirectory(exportDir);
+			string outPath = Path.Combine(exportDir, Path.GetFileName(filename));
+
+			Color[] palette = new Color[]
+			{
+				Color.FromArgb(59, 130, 246), Color.FromArgb(16, 185, 129), Color.FromArgb(245, 158, 11),
+				Color.FromArgb(239, 68, 68), Color.FromArgb(139, 92, 246), Color.FromArgb(6, 182, 212)
+			};
+
+			using (Bitmap bmp = new Bitmap(960, 560))
+			using (Graphics g = Graphics.FromImage(bmp))
+			using (Font titleFont = new Font("Microsoft YaHei UI", 16f, FontStyle.Bold))
+			using (Font labelFont = new Font("Microsoft YaHei UI", 10f))
+			using (Pen axisPen = new Pen(Color.FromArgb(100, 116, 139), 2f))
+			using (Pen gridPen = new Pen(Color.FromArgb(226, 232, 240), 1f))
+			{
+				g.SmoothingMode = SmoothingMode.AntiAlias;
+				g.Clear(Color.White);
+				SizeF ts = g.MeasureString(title, titleFont);
+				g.DrawString(title, titleFont, Brushes.Black, (bmp.Width - ts.Width) / 2f, 20f);
+
+				if (chartType == "pie")
+				{
+					double sum = values.Sum(delegate(double d) { return Math.Max(0, d); });
+					if (sum <= 0) sum = 1;
+					Rectangle pieRect = new Rectangle(110, 95, 360, 360);
+					float startAngle = -90f;
+					for (int i = 0; i < values.Count; i++)
+					{
+						float sweep = (float)(Math.Max(0, values[i]) / sum * 360.0);
+						using (Brush b = new SolidBrush(palette[i % palette.Length]))
+						{
+							g.FillPie(b, pieRect, startAngle, sweep);
+							g.FillRectangle(b, 530, 110 + i * 34, 18, 18);
+						}
+						g.DrawString(string.Format("{0}: {1:G6} ({2:F1}%)", labels[i], values[i], Math.Max(0, values[i]) * 100.0 / sum), labelFont, Brushes.Black, 558, 108 + i * 34);
+						startAngle += sweep;
+					}
+				}
+				else
+				{
+					int left = 80, top = 75, right = 910, bottom = 485;
+					int plotW = right - left, plotH = bottom - top;
+					double maxVal = Math.Max(1.0, values.Max() * 1.15);
+					for (int k = 0; k <= 5; k++)
+					{
+						int y = bottom - (int)(plotH * k / 5.0);
+						g.DrawLine(gridPen, left, y, right, y);
+						g.DrawString((maxVal * k / 5.0).ToString("G4", CultureInfo.InvariantCulture), labelFont, Brushes.DimGray, 16, y - 8);
+					}
+					g.DrawLine(axisPen, left, top, left, bottom);
+					g.DrawLine(axisPen, left, bottom, right, bottom);
+
+					float step = (float)plotW / values.Count;
+					PointF[] linePts = new PointF[values.Count];
+					for (int i = 0; i < values.Count; i++)
+					{
+						float cx = left + step * (i + 0.5f);
+						float h = (float)(Math.Max(0, values[i]) / maxVal * plotH);
+						float y = bottom - h;
+						linePts[i] = new PointF(cx, y);
+						if (chartType == "bar")
+						{
+							float bw = Math.Max(14f, Math.Min(64f, step * 0.58f));
+							using (Brush b = new SolidBrush(palette[i % palette.Length]))
+							{
+								g.FillRectangle(b, cx - bw / 2f, y, bw, h);
+							}
+						}
+						string vs = values[i].ToString("G6", CultureInfo.InvariantCulture);
+						SizeF vsz = g.MeasureString(vs, labelFont);
+						g.DrawString(vs, labelFont, Brushes.Black, cx - vsz.Width / 2f, y - 22f);
+						SizeF lsz = g.MeasureString(labels[i], labelFont);
+						g.DrawString(labels[i], labelFont, Brushes.Black, cx - lsz.Width / 2f, bottom + 10f);
+					}
+					if (chartType == "line" && linePts.Length >= 2)
+					{
+						using (Pen lp = new Pen(palette[0], 3f)) g.DrawLines(lp, linePts);
+						foreach (PointF pt in linePts) g.FillEllipse(Brushes.DodgerBlue, pt.X - 5, pt.Y - 5, 10, 10);
+					}
+				}
+				bmp.Save(outPath, ImageFormat.Png);
+			}
+			return new ToolExecutionResult { ToolName = "chart_tool", Success = true, Output = "已生成高清图表：" + outPath, SummaryLine = "已生成 " + chartType + " 图表 `" + outPath + "`" };
+		}
+
+		// =========================================================================
+		// 文件管理、批量重命名、ZIP 压缩解压、图片处理、剪贴板、系统体检、待办备忘
+		// =========================================================================
+
+		private static ToolExecutionResult ExecuteReplaceInFile(string appRoot, Dictionary<string, object> args)
+		{
+			string path = GetStr(args, "path");
+			string search = GetStr(args, "search");
+			string replace = GetStr(args, "replace");
+			bool useRegex = GetBool(args, "regex", false);
+			if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) throw new FileNotFoundException("文件不存在：" + path);
+			if (string.IsNullOrEmpty(search)) throw new InvalidOperationException("缺少 search 参数。");
+
+			string content = File.ReadAllText(path, Encoding.UTF8);
+			int count;
+			string updated;
+			if (useRegex)
+			{
+				Regex rx = new Regex(search, RegexOptions.Multiline);
+				count = rx.Matches(content).Count;
+				updated = rx.Replace(content, replace ?? "");
+			}
+			else
+			{
+				count = 0;
+				int idx = 0;
+				while ((idx = content.IndexOf(search, idx, StringComparison.Ordinal)) >= 0) { count++; idx += search.Length; }
+				updated = content.Replace(search, replace ?? "");
+			}
+			if (count == 0) throw new InvalidOperationException("未在文件中找到匹配内容：" + Truncate(search, 60));
+			CodeAgent.SaveCodeSnapshot(appRoot, path);
+			File.WriteAllText(path, updated, new UTF8Encoding(false));
+			return new ToolExecutionResult { ToolName = "replace_in_file", Success = true, Output = string.Format("已在 {0} 中完成 {1} 处替换", path, count), SummaryLine = string.Format("替换 `{0}` 共 {1} 处", Path.GetFileName(path), count) };
+		}
+
+		private static ToolExecutionResult ExecuteFileOps(string appRoot, Dictionary<string, object> args)
+		{
+			string op = GetStr(args, "op").Trim().ToLowerInvariant();
+			string src = GetStr(args, "src");
+			string dst = GetStr(args, "dst");
+			if (op == "mkdir")
+			{
+				string target = string.IsNullOrWhiteSpace(dst) ? src : dst;
+				Directory.CreateDirectory(target);
+				return new ToolExecutionResult { ToolName = "file_ops", Success = true, Output = "已创建目录：" + target, SummaryLine = "创建目录 `" + target + "`" };
+			}
+			if (op == "stat")
+			{
+				if (!File.Exists(src)) throw new FileNotFoundException("文件不存在：" + src);
+				FileInfo fi = new FileInfo(src);
+				string sha;
+				using (SHA256 s256 = SHA256.Create())
+				using (FileStream fs = File.OpenRead(src))
+					sha = BitConverter.ToString(s256.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+				string info = string.Format("文件：{0} | 大小：{1:N0} 字节 ({2:N2} KB) | 修改时间：{3:yyyy-MM-dd HH:mm:ss} | SHA-256：{4}", fi.Name, fi.Length, fi.Length / 1024.0, fi.LastWriteTime, sha);
+				return new ToolExecutionResult { ToolName = "file_ops", Success = true, Output = info, SummaryLine = string.Format("`{0}` ({1:N1} KB)", fi.Name, fi.Length / 1024.0) };
+			}
+			if (op == "copy")
+			{
+				if (!File.Exists(src)) throw new FileNotFoundException("源文件不存在：" + src);
+				string dir = Path.GetDirectoryName(dst);
+				if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+				CodeAgent.SaveCodeSnapshot(appRoot, dst);
+				File.Copy(src, dst, true);
+				return new ToolExecutionResult { ToolName = "file_ops", Success = true, Output = "已复制 " + src + " -> " + dst, SummaryLine = "已复制到 `" + dst + "`" };
+			}
+			if (op == "move")
+			{
+				if (!File.Exists(src)) throw new FileNotFoundException("源文件不存在：" + src);
+				string dir = Path.GetDirectoryName(dst);
+				if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+				CodeAgent.SaveCodeSnapshot(appRoot, dst);
+				if (File.Exists(dst)) File.Delete(dst);
+				File.Move(src, dst);
+				return new ToolExecutionResult { ToolName = "file_ops", Success = true, Output = "已移动 " + src + " -> " + dst, SummaryLine = "已移动到 `" + dst + "`" };
+			}
+			throw new InvalidOperationException("不支持的 file_ops 操作：" + op);
+		}
+
+		private static ToolExecutionResult ExecuteBatchRename(Dictionary<string, object> args)
+		{
+			string dir = GetStr(args, "dir");
+			string search = GetStr(args, "search");
+			string replace = GetStr(args, "replace");
+			string prefix = GetStr(args, "prefix");
+			bool dryRun = GetBool(args, "dry_run", true);
+			if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) throw new DirectoryNotFoundException("目录不存在：" + dir);
+
+			StringBuilder sb = new StringBuilder();
+			int count = 0;
+			foreach (string file in Directory.GetFiles(dir))
+			{
+				string name = Path.GetFileName(file);
+				string newName = name;
+				if (!string.IsNullOrEmpty(search)) newName = newName.Replace(search, replace ?? "");
+				if (!string.IsNullOrEmpty(prefix) && !newName.StartsWith(prefix, StringComparison.Ordinal)) newName = prefix + newName;
+				if (!string.Equals(name, newName, StringComparison.Ordinal))
+				{
+					string dst = Path.Combine(dir, newName);
+					if (!dryRun && !File.Exists(dst)) File.Move(file, dst);
+					sb.AppendFormat("{0} -> {1}\r\n", name, newName);
+					count++;
+				}
+			}
+			string modeTag = dryRun ? "预览模式(dry_run=true，未实际修改)" : "已执行重命名";
+			return new ToolExecutionResult
+			{
+				ToolName = "batch_rename",
+				Success = true,
+				Output = modeTag + "，共涉及 " + count + " 个文件：\r\n" + sb.ToString().Trim(),
+				SummaryLine = string.Format("{0}：{1} 个文件", modeTag, count)
+			};
+		}
+
+		private static ToolExecutionResult ExecuteZipTool(string appRoot, Dictionary<string, object> args)
+		{
+			string op = GetStr(args, "op").Trim().ToLowerInvariant();
+			string src = GetStr(args, "src");
+			string dst = GetStr(args, "dst");
+			string pyExe = CodeAgent.FindBundledPython(appRoot);
+			if (string.IsNullOrEmpty(pyExe)) throw new InvalidOperationException("未找到内置 Python 运行时。");
+
+			string tmpPy = Path.Combine(Path.GetTempPath(), "aidesk_zip_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".py");
+			string pyCode = @"
+import sys, os, zipfile
+op, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+if op == 'list':
+    with zipfile.ZipFile(src, 'r') as z:
+        names = z.namelist()
+        print(f'共 {len(names)} 项:\n' + '\n'.join(names[:60]))
+elif op == 'extract':
+    os.makedirs(dst, exist_ok=True)
+    with zipfile.ZipFile(src, 'r') as z:
+        z.extractall(dst)
+        print(f'已解压 {len(z.namelist())} 个文件到: {dst}')
+elif op == 'compress':
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    cnt = 0
+    with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as z:
+        if os.path.isdir(src):
+            for r, _, fs in os.walk(src):
+                for f in fs:
+                    fp = os.path.join(r, f)
+                    z.write(fp, os.path.relpath(fp, src))
+                    cnt += 1
+        else:
+            z.write(src, os.path.basename(src))
+            cnt = 1
+    print(f'已打包 {cnt} 个文件到: {dst} ({os.path.getsize(dst)/1024:.1f} KB)')
+else:
+    raise RuntimeError('不支持的 zip_tool 操作: ' + op)
+";
+			try
+			{
+				File.WriteAllText(tmpPy, pyCode, new UTF8Encoding(false));
+				string outStr = RunBundledPython(pyExe, new string[] { tmpPy, op, src, dst ?? "" }, 20000);
+				return new ToolExecutionResult { ToolName = "zip_tool", Success = true, Output = outStr, SummaryLine = Truncate(outStr.Replace("\r\n", " "), 90) };
+			}
+			finally { try { if (File.Exists(tmpPy)) File.Delete(tmpPy); } catch { } }
+		}
+
+		private static ToolExecutionResult ExecuteImageTool(string appRoot, Dictionary<string, object> args)
+		{
+			string pyExe = CodeAgent.FindBundledPython(appRoot);
+			if (string.IsNullOrEmpty(pyExe)) throw new InvalidOperationException("未找到内置 Python 运行时。");
+			string exportDir = Path.Combine(appRoot, "data", "exports");
+			Directory.CreateDirectory(exportDir);
+			string argsJson = new JavaScriptSerializer().Serialize(args);
+			string tmpPy = Path.Combine(Path.GetTempPath(), "aidesk_img_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".py");
+			string pyCode = @"
+import sys, os, json
+from PIL import Image
+args = json.loads(sys.argv[1])
+export_dir = sys.argv[2]
+op = str(args.get('op', 'info')).lower()
+inp = args.get('input', '')
+im = Image.open(inp)
+if op == 'info':
+    print(f'图片: {os.path.basename(inp)} | 尺寸: {im.width}x{im.height} | 模式: {im.mode} | 格式: {im.format} | 大小: {os.path.getsize(inp)/1024:.1f} KB')
+elif op == 'resize':
+    w = int(args.get('width', im.width))
+    h = int(args.get('height', im.height))
+    out = args.get('output') or os.path.join(export_dir, f'resized_{w}x{h}_{os.path.basename(inp)}')
+    im.resize((w, h), Image.LANCZOS).save(out)
+    print(f'已缩放至 {w}x{h}: {out}')
+elif op == 'convert' or op == 'compress':
+    fmt = str(args.get('format', 'jpg' if op == 'compress' else 'png')).lower().lstrip('.')
+    q = int(args.get('quality', 82))
+    stem = os.path.splitext(os.path.basename(inp))[0]
+    out = args.get('output') or os.path.join(export_dir, f'{stem}_{op}.{fmt}')
+    if fmt in ('jpg', 'jpeg'):
+        im.convert('RGB').save(out, 'JPEG', quality=q, optimize=True)
+    else:
+        im.save(out, quality=q)
+    print(f'已输出图片 ({os.path.getsize(out)/1024:.1f} KB): {out}')
+else:
+    raise RuntimeError('不支持的 image_tool 操作: ' + op)
+";
+			try
+			{
+				File.WriteAllText(tmpPy, pyCode, new UTF8Encoding(false));
+				string outStr = RunBundledPython(pyExe, new string[] { tmpPy, argsJson, exportDir }, 15000);
+				return new ToolExecutionResult { ToolName = "image_tool", Success = true, Output = outStr, SummaryLine = outStr };
+			}
+			finally { try { if (File.Exists(tmpPy)) File.Delete(tmpPy); } catch { } }
+		}
+
+		private static ToolExecutionResult ExecuteClipboardTool(Dictionary<string, object> args)
+		{
+			string op = GetStr(args, "op").Trim().ToLowerInvariant();
+			string text = GetStr(args, "text");
+			string result = "";
+			Exception threadEx = null;
+			Thread t = new Thread((ThreadStart)delegate
+			{
+				try
+				{
+					if (op == "set")
+					{
+						Clipboard.SetText(text ?? "");
+						result = "已将 " + (text ?? "").Length + " 字写入系统剪贴板。";
+					}
+					else
+					{
+						result = Clipboard.ContainsText() ? Clipboard.GetText() : "(当前剪贴板无文本内容)";
+					}
+				}
+				catch (Exception ex) { threadEx = ex; }
+			});
+			t.SetApartmentState(ApartmentState.STA);
+			t.Start();
+			t.Join(3000);
+			if (threadEx != null) throw threadEx;
+			return new ToolExecutionResult { ToolName = "clipboard_tool", Success = true, Output = Truncate(result, 3000), SummaryLine = op == "set" ? result : "已读取剪贴板内容" };
+		}
+
+		private static ToolExecutionResult ExecuteSystemInfo()
+		{
+			StringBuilder sb = new StringBuilder();
+			sb.AppendFormat("主机名：{0} | 用户：{1} | CPU 逻辑核数：{2}\r\n", Environment.MachineName, Environment.UserName, Environment.ProcessorCount);
+			sb.AppendFormat("操作系统：{0} ({1})\r\n", Environment.OSVersion, Environment.Is64BitOperatingSystem ? "64位" : "32位");
+			try
+			{
+				List<string> ips = new List<string>();
+				foreach (IPAddress ip in Dns.GetHostEntry(Dns.GetHostName()).AddressList)
+				{
+					if (ip.AddressFamily == AddressFamily.InterNetwork) ips.Add(ip.ToString());
+				}
+				if (ips.Count > 0) sb.AppendLine("局域网 IP：" + string.Join(", ", ips.ToArray()));
+			}
+			catch { }
+			sb.AppendLine("磁盘空间：");
+			foreach (DriveInfo d in DriveInfo.GetDrives())
+			{
+				if (d.IsReady)
+				{
+					sb.AppendFormat("  {0} ({1}, {2}) 可用 {3:N2} GB / 共 {4:N2} GB\r\n", d.Name, d.DriveType, d.DriveFormat, d.AvailableFreeSpace / 1073741824.0, d.TotalSize / 1073741824.0);
+				}
+			}
+			string outStr = sb.ToString().Trim();
+			return new ToolExecutionResult { ToolName = "system_info", Success = true, Output = outStr, SummaryLine = "已获取本机硬件、磁盘与网络信息" };
+		}
+
+		private static ToolExecutionResult ExecuteTodoNote(string appRoot, Dictionary<string, object> args)
+		{
+			string dir = Path.Combine(appRoot, "data", "notes");
+			Directory.CreateDirectory(dir);
+			string path = Path.Combine(dir, "todos.json");
+			JavaScriptSerializer ser = new JavaScriptSerializer();
+			List<Dictionary<string, object>> items = new List<Dictionary<string, object>>();
+			if (File.Exists(path))
+			{
+				try
+				{
+					object[] arr = ser.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as object[];
+					if (arr != null) foreach (object o in arr) { Dictionary<string, object> d = o as Dictionary<string, object>; if (d != null) items.Add(d); }
+				}
+				catch { }
+			}
+
+			string op = GetStr(args, "op").Trim().ToLowerInvariant();
+			if (string.IsNullOrEmpty(op)) op = "list";
+			if (op == "add")
+			{
+				string text = GetStr(args, "text").Trim();
+				if (string.IsNullOrEmpty(text)) throw new InvalidOperationException("缺少待办内容 text。");
+				int nextId = items.Count > 0 ? (items.Max(delegate(Dictionary<string, object> d) { return GetInt(d, "id", 0); }) + 1) : 1;
+				Dictionary<string, object> n = new Dictionary<string, object>();
+				n["id"] = nextId;
+				n["text"] = text;
+				n["done"] = false;
+				n["created"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+				items.Add(n);
+				File.WriteAllText(path, ser.Serialize(items), Encoding.UTF8);
+				return new ToolExecutionResult { ToolName = "todo_note", Success = true, Output = string.Format("已添加待办 #{0}：{1}", nextId, text), SummaryLine = string.Format("新增待办 #{0}", nextId) };
+			}
+			if (op == "done" || op == "delete")
+			{
+				int id = GetInt(args, "id", 0);
+				Dictionary<string, object> found = items.FirstOrDefault(delegate(Dictionary<string, object> d) { return GetInt(d, "id", 0) == id; });
+				if (found == null) throw new InvalidOperationException("未找到编号为 #" + id + " 的待办。");
+				if (op == "done") found["done"] = true; else items.Remove(found);
+				File.WriteAllText(path, ser.Serialize(items), Encoding.UTF8);
+				string msg = (op == "done") ? ("已完成待办 #" + id) : ("已删除待办 #" + id);
+				return new ToolExecutionResult { ToolName = "todo_note", Success = true, Output = msg, SummaryLine = msg };
+			}
+			StringBuilder sb = new StringBuilder();
+			if (items.Count == 0) sb.Append("当前暂无待办事项。");
+			else
+			{
+				foreach (Dictionary<string, object> d in items)
+				{
+					bool isDone = GetBool(d, "done", false);
+					sb.AppendFormat("#{0} [{1}] {2} ({3})\r\n", GetInt(d, "id", 0), isDone ? "✓" : " ", GetStr(d, "text"), GetStr(d, "created"));
+				}
+			}
+			return new ToolExecutionResult { ToolName = "todo_note", Success = true, Output = sb.ToString().Trim(), SummaryLine = string.Format("共 {0} 条待办", items.Count) };
+		}
+
+		// =========================================================================
+		// 目录、文件读取/搜索/写入、PDF、网页抓取、受限 Shell
+		// =========================================================================
+
 		private static ToolExecutionResult ExecuteListDir(Dictionary<string, object> args)
 		{
 			string dir = GetStr(args, "path");
@@ -212,13 +939,7 @@ namespace AiDesk
 				count++;
 			}
 			string outStr = sb.Length > 0 ? sb.ToString().Trim() : "(空目录)";
-			return new ToolExecutionResult
-			{
-				ToolName = "list_dir",
-				Success = true,
-				Output = outStr,
-				SummaryLine = string.Format("列出 `{0}` 共 {1} 项", dir, count)
-			};
+			return new ToolExecutionResult { ToolName = "list_dir", Success = true, Output = outStr, SummaryLine = string.Format("列出 `{0}` 共 {1} 项", dir, count) };
 		}
 
 		private static ToolExecutionResult ExecuteReadFile(Dictionary<string, object> args)
@@ -226,36 +947,15 @@ namespace AiDesk
 			string path = GetStr(args, "path");
 			if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) throw new FileNotFoundException("文件不存在：" + path);
 			string ext = (Path.GetExtension(path) ?? "").ToLowerInvariant();
-			if (ext == ".docx")
-			{
-				string txt = OfficeSuite.ReadDocxIndexed(path) ?? "";
-				return new ToolExecutionResult { ToolName = "read_file", Success = true, Output = Truncate(txt, 3500), SummaryLine = "已读取 Word `" + Path.GetFileName(path) + "`" };
-			}
-			if (ext == ".xlsx")
-			{
-				string txt = OfficeSuite.ReadXlsxAsMarkdown(path) ?? "";
-				return new ToolExecutionResult { ToolName = "read_file", Success = true, Output = Truncate(txt, 3500), SummaryLine = "已读取 Excel `" + Path.GetFileName(path) + "`" };
-			}
-			if (ext == ".pptx")
-			{
-				string txt = OfficeSuite.ReadPptxAsMarkdown(path) ?? "";
-				return new ToolExecutionResult { ToolName = "read_file", Success = true, Output = Truncate(txt, 3500), SummaryLine = "已读取 PPT `" + Path.GetFileName(path) + "`" };
-			}
+			if (ext == ".docx") return new ToolExecutionResult { ToolName = "read_file", Success = true, Output = Truncate(OfficeSuite.ReadDocxIndexed(path) ?? "", 3500), SummaryLine = "已读取 Word `" + Path.GetFileName(path) + "`" };
+			if (ext == ".xlsx") return new ToolExecutionResult { ToolName = "read_file", Success = true, Output = Truncate(OfficeSuite.ReadXlsxAsMarkdown(path) ?? "", 3500), SummaryLine = "已读取 Excel `" + Path.GetFileName(path) + "`" };
+			if (ext == ".pptx") return new ToolExecutionResult { ToolName = "read_file", Success = true, Output = Truncate(OfficeSuite.ReadPptxAsMarkdown(path) ?? "", 3500), SummaryLine = "已读取 PPT `" + Path.GetFileName(path) + "`" };
 			string[] lines = File.ReadAllLines(path, Encoding.UTF8);
 			int start = Math.Max(1, GetInt(args, "start_line", 1));
 			int end = Math.Min(lines.Length, GetInt(args, "end_line", Math.Min(lines.Length, start + 99)));
 			StringBuilder sb = new StringBuilder();
-			for (int i = start; i <= end; i++)
-			{
-				sb.AppendFormat("{0,4} | {1}\r\n", i, lines[i - 1]);
-			}
-			return new ToolExecutionResult
-			{
-				ToolName = "read_file",
-				Success = true,
-				Output = sb.ToString().Trim(),
-				SummaryLine = string.Format("读取 `{0}` 第 {1}~{2} 行（共 {3} 行）", Path.GetFileName(path), start, end, lines.Length)
-			};
+			for (int i = start; i <= end; i++) sb.AppendFormat("{0,4} | {1}\r\n", i, lines[i - 1]);
+			return new ToolExecutionResult { ToolName = "read_file", Success = true, Output = sb.ToString().Trim(), SummaryLine = string.Format("读取 `{0}` 第 {1}~{2} 行（共 {3} 行）", Path.GetFileName(path), start, end, lines.Length) };
 		}
 
 		private static ToolExecutionResult ExecuteSearchFiles(Dictionary<string, object> args)
@@ -273,17 +973,12 @@ namespace AiDesk
 			{
 				if (hits >= 40) break;
 				if (file.IndexOf("\\.git\\", StringComparison.OrdinalIgnoreCase) >= 0 || file.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) >= 0 || file.IndexOf("\\__pycache__\\", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-				if (string.IsNullOrEmpty(keyword))
-				{
-					sb.AppendLine(file);
-					hits++;
-				}
+				if (string.IsNullOrEmpty(keyword)) { sb.AppendLine(file); hits++; }
 				else
 				{
 					try
 					{
-						FileInfo fi = new FileInfo(file);
-						if (fi.Length > 2 * 1024 * 1024) continue;
+						if (new FileInfo(file).Length > 2 * 1024 * 1024) continue;
 						string[] lines = File.ReadAllLines(file, Encoding.UTF8);
 						for (int i = 0; i < lines.Length && hits < 40; i++)
 						{
@@ -297,14 +992,7 @@ namespace AiDesk
 					catch { }
 				}
 			}
-			string outStr = hits > 0 ? sb.ToString().Trim() : "未找到匹配项。";
-			return new ToolExecutionResult
-			{
-				ToolName = "search_files",
-				Success = true,
-				Output = outStr,
-				SummaryLine = string.Format("在 `{0}` 命中 {1} 条结果", dir, hits)
-			};
+			return new ToolExecutionResult { ToolName = "search_files", Success = true, Output = hits > 0 ? sb.ToString().Trim() : "未找到匹配项。", SummaryLine = string.Format("在 `{0}` 命中 {1} 条结果", dir, hits) };
 		}
 
 		private static ToolExecutionResult ExecuteWriteFile(string appRoot, Dictionary<string, object> args)
@@ -317,25 +1005,16 @@ namespace AiDesk
 			if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 			CodeAgent.SaveCodeSnapshot(appRoot, outPath);
 			File.WriteAllText(outPath, content ?? "", new UTF8Encoding(false));
-			return new ToolExecutionResult
-			{
-				ToolName = "write_file",
-				Success = true,
-				Output = "已写入文件：" + outPath + "（" + (content ?? "").Length + " 字符）",
-				SummaryLine = "已写入 `" + outPath + "`"
-			};
+			return new ToolExecutionResult { ToolName = "write_file", Success = true, Output = "已写入文件：" + outPath + "（" + (content ?? "").Length + " 字符）", SummaryLine = "已写入 `" + outPath + "`" };
 		}
 
 		private static ToolExecutionResult ExecutePdfTool(string appRoot, Dictionary<string, object> args)
 		{
 			string pyExe = CodeAgent.FindBundledPython(appRoot);
-			if (string.IsNullOrEmpty(pyExe)) throw new InvalidOperationException("未找到内置 Python 运行时，无法执行 PDF 工具。");
-			string op = GetStr(args, "op").ToLowerInvariant();
+			if (string.IsNullOrEmpty(pyExe)) throw new InvalidOperationException("未找到内置 Python 运行时。");
 			string exportDir = Path.Combine(appRoot, "data", "exports");
 			Directory.CreateDirectory(exportDir);
-
-			JavaScriptSerializer ser = new JavaScriptSerializer();
-			string argsJson = ser.Serialize(args);
+			string argsJson = new JavaScriptSerializer().Serialize(args);
 			string tmpPy = Path.Combine(Path.GetTempPath(), "aidesk_pdf_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".py");
 			string pyCode = @"
 import sys, os, json
@@ -385,73 +1064,28 @@ else:
 			try
 			{
 				File.WriteAllText(tmpPy, pyCode, new UTF8Encoding(false));
-				using (ProcessJob job = new ProcessJob())
-				using (Process p = new Process())
-				{
-					p.StartInfo = new ProcessStartInfo
-					{
-						FileName = pyExe,
-						Arguments = "-I -B \"" + tmpPy + "\" \"" + argsJson.Replace("\"", "\\\"") + "\" \"" + exportDir + "\"",
-						UseShellExecute = false,
-						CreateNoWindow = true,
-						RedirectStandardOutput = true,
-						RedirectStandardError = true,
-						StandardOutputEncoding = Encoding.UTF8,
-						StandardErrorEncoding = Encoding.UTF8
-					};
-					p.StartInfo.EnvironmentVariables["PYTHONDONTWRITEBYTECODE"] = "1";
-					p.StartInfo.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
-					p.Start();
-					job.Assign(p);
-					string stdout = p.StandardOutput.ReadToEnd();
-					string stderr = p.StandardError.ReadToEnd();
-					if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } throw new TimeoutException("PDF 工具执行超时。"); }
-					if (p.ExitCode != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr.Trim());
-					string outStr = stdout.Trim();
-					return new ToolExecutionResult { ToolName = "pdf_tool", Success = true, Output = outStr, SummaryLine = outStr };
-				}
+				string outStr = RunBundledPython(pyExe, new string[] { tmpPy, argsJson, exportDir }, 15000);
+				return new ToolExecutionResult { ToolName = "pdf_tool", Success = true, Output = outStr, SummaryLine = outStr };
 			}
-			finally
-			{
-				try { if (File.Exists(tmpPy)) File.Delete(tmpPy); } catch { }
-			}
+			finally { try { if (File.Exists(tmpPy)) File.Delete(tmpPy); } catch { } }
 		}
 
 		private static ToolExecutionResult ExecuteWebFetch(Dictionary<string, object> args)
 		{
 			string url = GetStr(args, "url").Trim();
 			if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-			{
 				throw new InvalidOperationException("web_fetch 仅支持 http/https 网址。");
-			}
 			using (Process p = new Process())
 			{
-				p.StartInfo = new ProcessStartInfo
-				{
-					FileName = "curl.exe",
-					Arguments = "-fsSL --connect-timeout 8 --max-time 15 -A \"Mozilla/5.0 AiDesk/2.2\" \"" + url + "\"",
-					UseShellExecute = false,
-					CreateNoWindow = true,
-					RedirectStandardOutput = true,
-					StandardOutputEncoding = Encoding.UTF8
-				};
+				p.StartInfo = new ProcessStartInfo { FileName = "curl.exe", Arguments = "-fsSL --connect-timeout 8 --max-time 15 -A \"Mozilla/5.0 AiDesk/2.3\" \"" + url + "\"", UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.UTF8 };
 				p.Start();
 				string html = p.StandardOutput.ReadToEnd();
 				if (!p.WaitForExit(16000) || p.ExitCode != 0 || string.IsNullOrWhiteSpace(html))
-				{
 					throw new InvalidOperationException("无法抓取网页（当前可能处于离线模式或目标网站拒绝访问）。");
-				}
 				string cleaned = Regex.Replace(html, @"<(script|style|noscript)[\s\S]*?</\1>", " ", RegexOptions.IgnoreCase);
 				cleaned = Regex.Replace(cleaned, @"<[^>]+>", " ");
-				cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();
-				cleaned = Truncate(cleaned, 3600);
-				return new ToolExecutionResult
-				{
-					ToolName = "web_fetch",
-					Success = true,
-					Output = cleaned,
-					SummaryLine = string.Format("已抓取 `{0}`（提取 {1} 字）", url, cleaned.Length)
-				};
+				cleaned = Truncate(Regex.Replace(cleaned, @"\s+", " ").Trim(), 3600);
+				return new ToolExecutionResult { ToolName = "web_fetch", Success = true, Output = cleaned, SummaryLine = string.Format("已抓取 `{0}`（提取 {1} 字）", url, cleaned.Length) };
 			}
 		}
 
@@ -459,52 +1093,88 @@ else:
 		{
 			string cmd = GetStr(args, "command").Trim();
 			if (string.IsNullOrWhiteSpace(cmd)) throw new InvalidOperationException("run_shell 缺少 command 参数。");
-
 			string firstToken = cmd.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)[0];
 			bool hasChain = cmd.IndexOf('&') >= 0 || cmd.IndexOf('|') >= 0 || cmd.IndexOf('>') >= 0 || cmd.IndexOf('<') >= 0 || cmd.IndexOf(';') >= 0;
 			bool isSafeReadOnly = !hasChain && SafeReadOnlyCommands.Contains(firstToken);
-
 			if (!isSafeReadOnly)
 			{
 				bool approved = (confirmShellCallback != null) && confirmShellCallback(cmd);
 				if (!approved)
-				{
-					return new ToolExecutionResult
-					{
-						ToolName = "run_shell",
-						Success = false,
-						Output = "用户拒绝或未授权执行非只读系统命令：" + cmd,
-						SummaryLine = "已拦截未授权命令 `" + Truncate(cmd, 60) + "`"
-					};
-				}
+					return new ToolExecutionResult { ToolName = "run_shell", Success = false, Output = "用户拒绝或未授权执行非只读系统命令：" + cmd, SummaryLine = "已拦截未授权命令 `" + Truncate(cmd, 60) + "`" };
 			}
-
 			using (ProcessJob job = new ProcessJob())
 			using (Process p = new Process())
 			{
-				p.StartInfo = new ProcessStartInfo
-				{
-					FileName = "cmd.exe",
-					Arguments = "/c " + cmd,
-					UseShellExecute = false,
-					CreateNoWindow = true,
-					RedirectStandardOutput = true,
-					RedirectStandardError = true
-				};
+				p.StartInfo = new ProcessStartInfo { FileName = "cmd.exe", Arguments = "/c " + cmd, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
 				p.Start();
 				job.Assign(p);
 				string stdout = p.StandardOutput.ReadToEnd();
 				string stderr = p.StandardError.ReadToEnd();
 				if (!p.WaitForExit(10000)) { try { p.Kill(); } catch { } throw new TimeoutException("命令执行超过 10 秒已自动终止。"); }
 				string combined = (stdout + "\r\n" + stderr).Trim();
-				return new ToolExecutionResult
-				{
-					ToolName = "run_shell",
-					Success = (p.ExitCode == 0),
-					Output = string.IsNullOrWhiteSpace(combined) ? "(命令已执行，无输出)" : Truncate(combined, 3000),
-					SummaryLine = string.Format("执行 `{0}` (ExitCode={1})", Truncate(cmd, 50), p.ExitCode)
-				};
+				return new ToolExecutionResult { ToolName = "run_shell", Success = (p.ExitCode == 0), Output = string.IsNullOrWhiteSpace(combined) ? "(命令已执行，无输出)" : Truncate(combined, 3000), SummaryLine = string.Format("执行 `{0}` (ExitCode={1})", Truncate(cmd, 50), p.ExitCode) };
 			}
+		}
+
+		private static string RunBundledPython(string pyExe, string[] argv, int timeoutMs)
+		{
+			StringBuilder argLine = new StringBuilder("-I -B");
+			foreach (string a in argv) argLine.Append(" \"").Append((a ?? "").Replace("\"", "\\\"")).Append('"');
+			using (ProcessJob job = new ProcessJob())
+			using (Process p = new Process())
+			{
+				p.StartInfo = new ProcessStartInfo { FileName = pyExe, Arguments = argLine.ToString(), UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
+				p.StartInfo.EnvironmentVariables["PYTHONDONTWRITEBYTECODE"] = "1";
+				p.StartInfo.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+				p.Start();
+				job.Assign(p);
+				string stdout = p.StandardOutput.ReadToEnd();
+				string stderr = p.StandardError.ReadToEnd();
+				if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } throw new TimeoutException("Python 工具执行超时。"); }
+				if (p.ExitCode != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr.Trim());
+				return stdout.Trim();
+			}
+		}
+
+		private static string[] SplitCsvLine(string line)
+		{
+			List<string> cols = new List<string>();
+			StringBuilder cur = new StringBuilder();
+			bool inQuotes = false;
+			for (int i = 0; i < line.Length; i++)
+			{
+				char ch = line[i];
+				if (ch == '"')
+				{
+					if (inQuotes && i + 1 < line.Length && line[i + 1] == '"') { cur.Append('"'); i++; }
+					else inQuotes = !inQuotes;
+				}
+				else if (ch == ',' && !inQuotes) { cols.Add(cur.ToString().Trim()); cur.Length = 0; }
+				else cur.Append(ch);
+			}
+			cols.Add(cur.ToString().Trim());
+			return cols.ToArray();
+		}
+
+		private static string PrettyFormatJson(string raw)
+		{
+			StringBuilder sb = new StringBuilder();
+			int indent = 0;
+			bool inString = false;
+			for (int i = 0; i < raw.Length; i++)
+			{
+				char ch = raw[i];
+				if (ch == '"' && (i == 0 || raw[i - 1] != '\\')) inString = !inString;
+				if (!inString)
+				{
+					if (ch == '{' || ch == '[') { sb.Append(ch).AppendLine().Append(' ', ++indent * 2); continue; }
+					if (ch == '}' || ch == ']') { sb.AppendLine().Append(' ', Math.Max(0, --indent) * 2).Append(ch); continue; }
+					if (ch == ',') { sb.Append(ch).AppendLine().Append(' ', indent * 2); continue; }
+					if (ch == ':') { sb.Append(": "); continue; }
+				}
+				sb.Append(ch);
+			}
+			return sb.ToString();
 		}
 
 		private static string GetStr(Dictionary<string, object> obj, string key)
@@ -516,11 +1186,14 @@ else:
 		private static int GetInt(Dictionary<string, object> obj, string key, int fallback)
 		{
 			object v;
-			if (obj != null && obj.TryGetValue(key, out v) && v != null)
-			{
-				int n;
-				if (int.TryParse(Convert.ToString(v), out n)) return n;
-			}
+			if (obj != null && obj.TryGetValue(key, out v) && v != null) { int n; if (int.TryParse(Convert.ToString(v), out n)) return n; }
+			return fallback;
+		}
+
+		private static bool GetBool(Dictionary<string, object> obj, string key, bool fallback)
+		{
+			object v;
+			if (obj != null && obj.TryGetValue(key, out v) && v != null) { if (v is bool) return (bool)v; bool b; if (bool.TryParse(Convert.ToString(v), out b)) return b; }
 			return fallback;
 		}
 
@@ -530,20 +1203,11 @@ else:
 			return s.Substring(0, max) + "...";
 		}
 
-		// =========================================================================
-		// 零风险安全数学递归下降求值器（支持 + - * / ^ ( ) sqrt abs sin cos tan log ln pow min max pi e）
-		// =========================================================================
 		private sealed class SafeMathEvaluator
 		{
 			private readonly string text;
 			private int pos;
-
-			private SafeMathEvaluator(string expr)
-			{
-				text = (expr ?? "").Replace(" ", "").Replace("\t", "");
-				pos = 0;
-			}
-
+			private SafeMathEvaluator(string expr) { text = (expr ?? "").Replace(" ", "").Replace("\t", ""); pos = 0; }
 			public static double Evaluate(string expr)
 			{
 				if (string.IsNullOrWhiteSpace(expr)) throw new InvalidOperationException("数学表达式为空。");
@@ -552,67 +1216,14 @@ else:
 				if (ev.pos < ev.text.Length) throw new InvalidOperationException("表达式存在无法解析的字符：" + ev.text.Substring(ev.pos));
 				return val;
 			}
-
-			private double ParseExpression()
-			{
-				double x = ParseTerm();
-				while (pos < text.Length)
-				{
-					if (text[pos] == '+') { pos++; x += ParseTerm(); }
-					else if (text[pos] == '-') { pos++; x -= ParseTerm(); }
-					else break;
-				}
-				return x;
-			}
-
-			private double ParseTerm()
-			{
-				double x = ParsePower();
-				while (pos < text.Length)
-				{
-					if (text[pos] == '*') { pos++; x *= ParsePower(); }
-					else if (text[pos] == '/')
-					{
-						pos++;
-						double d = ParsePower();
-						if (Math.Abs(d) < 1e-15) throw new DivideByZeroException("除数不能为 0。");
-						x /= d;
-					}
-					else if (text[pos] == '%') { pos++; x %= ParsePower(); }
-					else break;
-				}
-				return x;
-			}
-
-			private double ParsePower()
-			{
-				double x = ParseUnary();
-				if (pos < text.Length && text[pos] == '^')
-				{
-					pos++;
-					x = Math.Pow(x, ParsePower());
-				}
-				return x;
-			}
-
-			private double ParseUnary()
-			{
-				if (pos < text.Length && text[pos] == '+') { pos++; return ParseUnary(); }
-				if (pos < text.Length && text[pos] == '-') { pos++; return -ParseUnary(); }
-				return ParsePrimary();
-			}
-
+			private double ParseExpression() { double x = ParseTerm(); while (pos < text.Length) { if (text[pos] == '+') { pos++; x += ParseTerm(); } else if (text[pos] == '-') { pos++; x -= ParseTerm(); } else break; } return x; }
+			private double ParseTerm() { double x = ParsePower(); while (pos < text.Length) { if (text[pos] == '*') { pos++; x *= ParsePower(); } else if (text[pos] == '/') { pos++; double d = ParsePower(); if (Math.Abs(d) < 1e-15) throw new DivideByZeroException("除数不能为 0。"); x /= d; } else if (text[pos] == '%') { pos++; x %= ParsePower(); } else break; } return x; }
+			private double ParsePower() { double x = ParseUnary(); if (pos < text.Length && text[pos] == '^') { pos++; x = Math.Pow(x, ParsePower()); } return x; }
+			private double ParseUnary() { if (pos < text.Length && text[pos] == '+') { pos++; return ParseUnary(); } if (pos < text.Length && text[pos] == '-') { pos++; return -ParseUnary(); } return ParsePrimary(); }
 			private double ParsePrimary()
 			{
 				if (pos >= text.Length) throw new InvalidOperationException("表达式不完整。");
-				if (text[pos] == '(')
-				{
-					pos++;
-					double v = ParseExpression();
-					if (pos >= text.Length || text[pos] != ')') throw new InvalidOperationException("缺少右括号。");
-					pos++;
-					return v;
-				}
+				if (text[pos] == '(') { pos++; double v = ParseExpression(); if (pos >= text.Length || text[pos] != ')') throw new InvalidOperationException("缺少右括号。"); pos++; return v; }
 				if (char.IsLetter(text[pos]))
 				{
 					int start = pos;
@@ -646,10 +1257,7 @@ else:
 				int numStart = pos;
 				while (pos < text.Length && (char.IsDigit(text[pos]) || text[pos] == '.')) pos++;
 				double num;
-				if (!double.TryParse(text.Substring(numStart, pos - numStart), NumberStyles.Float, CultureInfo.InvariantCulture, out num))
-				{
-					throw new InvalidOperationException("无效数字：" + text.Substring(numStart));
-				}
+				if (!double.TryParse(text.Substring(numStart, pos - numStart), NumberStyles.Float, CultureInfo.InvariantCulture, out num)) throw new InvalidOperationException("无效数字：" + text.Substring(numStart));
 				return num;
 			}
 		}
