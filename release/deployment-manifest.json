@@ -1,0 +1,169 @@
+{
+  "format": 1,
+  "package": "AiDesk-MinerU-Compact",
+  "model_sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+  "required_free_bytes": 12500000000,
+  "package_bytes": 10000000000,
+  "parts": [
+    {
+      "name": "AiDesk-Base.7z.001",
+      "size": 4089446400,
+      "sha256": "7bd4fa9c29edbdf6edbbaec33883324a632b0c0774f5f784515dc709b29ae0f8"
+    },
+    {
+      "name": "AiDesk-Base.7z.002",
+      "size": 1400029593,
+      "sha256": "7e5095592548abe468c3422ea774ca0d33eadf69a526f9d30e32c6bb7b13b234"
+    }
+  ],
+  "tools": {
+    "seven_zip": {
+      "url": "https://www.7-zip.org/a/7z2604-extra.7z",
+      "sha256": "15d4c788c148e3677e2fc1c4a01f191fb6669eba4f6acf8a465f0f1a6f1e1260"
+    }
+  },
+  "patch": {
+    "file": "aidesk-update.zip",
+    "sha256": "fcb4ae030427b7a750c773bf087581fd34dc6c586f5c293e7986c5548738817e",
+    "files": [
+      {
+        "path": "AiDesk.exe",
+        "sha256": "3aa332a1f2168d1ababa841fb2a5e422a3fd80508c9ebd1d90cbb8e93c55fb18"
+      },
+      {
+        "path": "config.json",
+        "sha256": "c2c8c35b9e65fd264b768b4375beca23067378e2c6eda9983f2d19f0389bbe90"
+      },
+      {
+        "path": "README.txt",
+        "sha256": "88968ff79644ceca6fd497dc4010f179efee7503623bbac66c6de40c3d6266cd"
+      },
+      {
+        "path": "runtime/mineru/offline_bootstrap.py",
+        "sha256": "cf6903aebb7057f0a81de5eb5a68e7dae75d3b0f5023b1ee8451725a6236df9a"
+      },
+      {
+        "path": "runtime/llama/ggml-base.dll",
+        "sha256": "633ce8e13af008c71ad9f9ae6923437180b405e0c2f4c805e1587d1b2baa0e05"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-alderlake.dll",
+        "sha256": "e8c1ebfd9a84b7fe24298a86eda317d0c62312c2632b9916242e3fabaafb9578"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-cannonlake.dll",
+        "sha256": "4c47a0c9f831eda43bf7f930e6fc809d526c609aaf7f3db266c18a9ed167b044"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-cascadelake.dll",
+        "sha256": "7dcb6ec8b093be1cddb2ff7decf90bb08732e293edac64d1d53410362832ebc1"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-cooperlake.dll",
+        "sha256": "0ef443b1505ab9017c406cd27635d2f5c1c1cdf2d09459f0da265931ce8be596"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-haswell.dll",
+        "sha256": "9ab9519fbb356e64c642daee99abc267a19c0faefe7990f7d52e6a2647cb8632"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-icelake.dll",
+        "sha256": "896f1d9bd1b028746aad74fa60fd590b737848c5b169230bff280c9527da4801"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-ivybridge.dll",
+        "sha256": "def94565705ecacfe26aaa014036b0fcf523655275b3f6067ff8e16f412cad8f"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-piledriver.dll",
+        "sha256": "42668729d4283708da5ff5d730472b52733719e8192f81fad7bb1303afe8d1eb"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-sandybridge.dll",
+        "sha256": "a0019a2d14f2e76c87a3fbe49c6b4647046f9e373177e92b0aa145a8824a574b"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-sapphirerapids.dll",
+        "sha256": "3fcc41ed51fc5727ffc0aaff296f8506627d0e2faf6a59a158b3e46b1467b66c"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-skylakex.dll",
+        "sha256": "d8d78fa425b7fc8809e099f200f15b003fddb05457883a05f60b8000c9071428"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-sse42.dll",
+        "sha256": "58abaa7397cd0b945ad131cb89f9d4e4373aeaacbbcedb882bdcc3c309676bba"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-x64.dll",
+        "sha256": "99a2a93e06feaff56fb438bda933c741b0770576af417c26e818385221e4e980"
+      },
+      {
+        "path": "runtime/llama/ggml-cpu-zen4.dll",
+        "sha256": "3b070805a5fd4d349d97a1af631971533abcd0749c81c4d8e3619ba2c3442280"
+      },
+      {
+        "path": "runtime/llama/ggml-vulkan.dll",
+        "sha256": "da9ecbf6f479192bf90cb0ff559ebba2980d2e848a3d335d9e3079d75b23d89c"
+      },
+      {
+        "path": "runtime/llama/ggml.dll",
+        "sha256": "0b4304bb66a5395909bc6e9634fc4cd9139de4c0eb3351aa18bc7af3e31cfb53"
+      },
+      {
+        "path": "runtime/llama/libomp.dll",
+        "sha256": "1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40"
+      },
+      {
+        "path": "runtime/llama/LICENSE-LLVM-OpenMP",
+        "sha256": "fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4"
+      },
+      {
+        "path": "runtime/llama/llama-common.dll",
+        "sha256": "2630e6d7cca5c9d5549ac32248f38d0e3b3b29ddb79e261727ed6fd27aec4998"
+      },
+      {
+        "path": "runtime/llama/llama-server-impl.dll",
+        "sha256": "57a9f854c4fd99b50e922beadfd99d166ded9bc0e35d580b17682bc0b854e9c6"
+      },
+      {
+        "path": "runtime/llama/llama-server.exe",
+        "sha256": "30abb7b698d7adf6d7f881a6ab04e1925507b9c8ece231ec045ea106073acecd"
+      },
+      {
+        "path": "runtime/llama/llama.dll",
+        "sha256": "97fd2618d63a50572ec8d49c3b17174e001898583017918cc34b955d1b6df47e"
+      },
+      {
+        "path": "runtime/llama/mtmd.dll",
+        "sha256": "df793b96e12d96d7891dc2a1bfea14c4fcb672238fca26aa8f5b0445c1ae4f78"
+      }
+    ],
+    "remove_runtime_llama_except": [
+      "ggml-base.dll",
+      "ggml-cpu-alderlake.dll",
+      "ggml-cpu-cannonlake.dll",
+      "ggml-cpu-cascadelake.dll",
+      "ggml-cpu-cooperlake.dll",
+      "ggml-cpu-haswell.dll",
+      "ggml-cpu-icelake.dll",
+      "ggml-cpu-ivybridge.dll",
+      "ggml-cpu-piledriver.dll",
+      "ggml-cpu-sandybridge.dll",
+      "ggml-cpu-sapphirerapids.dll",
+      "ggml-cpu-skylakex.dll",
+      "ggml-cpu-sse42.dll",
+      "ggml-cpu-x64.dll",
+      "ggml-cpu-zen4.dll",
+      "ggml-vulkan.dll",
+      "ggml.dll",
+      "libomp.dll",
+      "LICENSE-LLVM-OpenMP",
+      "llama-common.dll",
+      "llama-server-impl.dll",
+      "llama-server.exe",
+      "llama.dll",
+      "mtmd.dll"
+    ]
+  }
+}

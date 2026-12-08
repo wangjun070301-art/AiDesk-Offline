@@ -1,0 +1,1831 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace AiDesk
+{
+	internal sealed class MainForm : Form
+	{
+		private sealed class WindowStateConfig
+		{
+			public int Width { get; set; }
+			public int Height { get; set; }
+			public int Left { get; set; }
+			public int Top { get; set; }
+			public bool Maximized { get; set; }
+			public float FontSize { get; set; }
+		}
+
+		private static Mutex instanceMutex;
+
+		private readonly string root;
+
+		private readonly AppConfig config;
+
+		private readonly LlamaService llama;
+
+		private readonly ChatClient chat;
+
+		private readonly CancellationTokenSource closing = new CancellationTokenSource();
+
+		private readonly List<PendingAttachment> attachments = new List<PendingAttachment>();
+
+		private readonly HashSet<PendingAttachment> edited = new HashSet<PendingAttachment>();
+
+		private readonly System.Windows.Forms.Timer streamTimer = new System.Windows.Forms.Timer
+		{
+			Interval = 50
+		};
+
+		private readonly object streamLock = new object();
+
+		private readonly StringBuilder streamBuffer = new StringBuilder();
+
+		private string lastRenderedStream = "";
+
+		private readonly SemaphoreSlim ocrSemaphore = new SemaphoreSlim(1, 1);
+
+		private string conversationSystemPrompt;
+
+		private List<string> lastTurnAttachmentPaths = new List<string>();
+
+		private string lastGeneratedOfficeFile;
+
+		private ChatMessageView streamBubble;
+
+		private readonly string[] templates = new string[8] { "直接提问", "生成/改Office", "编写爬虫", "生成代码", "修复 Bug", "解释代码", "分析报错", "代码审查" };
+
+		private CancellationTokenSource requestCancellation;
+
+		private readonly Dictionary<PendingAttachment, CancellationTokenSource> ocrTasks = new Dictionary<PendingAttachment, CancellationTokenSource>();
+
+		private StoredConversation conversation;
+
+		private bool busy;
+
+		private bool loadingSessions;
+
+		private bool autoFollowScroll = true;
+
+		private float chatFontSize = 9.5f;
+
+		private Label titleLabel;
+
+		private Label modelLabel;
+
+		private ComboBox sessionSelector;
+
+		private Button exportButton;
+
+		private Button newChatButton;
+
+		private Panel messageHost;
+
+		private FlowLayoutPanel messageList;
+
+		private Button scrollBottomButton;
+
+		private TextBox input;
+
+		private Label inputPlaceholder;
+
+		private Button sendButton;
+
+		private Button stopButton;
+
+		private Button regenerateButton;
+
+		private Button previewResultButton;
+
+		private Button previewAttachmentButton;
+
+		private Button captureButton;
+
+		private Button attachButton;
+
+		private Button projectButton;
+
+		private Label statusLabel;
+
+		private Label contextMeterLabel;
+
+		private Panel attachmentBar;
+
+		private ComboBox attachmentList;
+
+		private TextBox attachmentEditor;
+
+		private bool loadingAttachment;
+
+		private ComboBox promptTemplate;
+
+		private Button removeAttachmentButton;
+
+		private Button clearAttachmentsButton;
+
+		private Button retryButton;
+
+		private string lastUserInput;
+
+		private bool canRetry;
+
+		private static readonly Color PageColor = Color.FromArgb(245, 246, 248);
+
+		private static readonly Color HeaderColor = Color.White;
+
+		private static readonly Color BorderColor = Color.FromArgb(222, 226, 232);
+
+		private static readonly Color TextColor = Color.FromArgb(35, 39, 45);
+
+		private static readonly Color MutedColor = Color.FromArgb(100, 107, 118);
+
+		private static readonly Color AccentColor = Color.FromArgb(36, 88, 193);
+
+		internal int AttachmentCount
+		{
+			get
+			{
+				return attachments.Count;
+			}
+		}
+
+		internal string InputText
+		{
+			get
+			{
+				return input.Text;
+			}
+		}
+
+		public MainForm()
+		{
+			root = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) + Path.DirectorySeparatorChar;
+			Environment.CurrentDirectory = root;
+			config = AppConfig.Load(root);
+			if (!MinerU.Available(root))
+			{
+				throw new InvalidOperationException("离线识别组件不完整，请保留整个 runtime 目录，不要只复制 AiDesk.exe。");
+			}
+			string name = "Local\\AiDesk-" + root.Replace('\\', '_').GetHashCode().ToString("X8");
+			bool createdNew;
+			instanceMutex = new Mutex(true, name, out createdNew);
+			if (!createdNew)
+			{
+				throw new InvalidOperationException("这个离线包已经在运行，请使用已打开的窗口。");
+			}
+			llama = new LlamaService(root, config);
+			chat = new ChatClient(llama.Port, config.MaxTokens, llama.ApiKey);
+			AllowDrop = true;
+			DragEnter += OnDragEnter;
+			DragDrop += OnDragDrop;
+
+			base.Shown += async delegate
+			{
+				Task unused = Task.Run(delegate { ConversationStore.CleanupTempFiles(root, 7); });
+				busy = true;
+				SetBusy(true);
+				SetStatus("正在加载 " + config.CodeModelName + "...");
+				try
+				{
+					await llama.EnsureRunningAsync("code", closing.Token);
+					SetStatus("就绪 · " + llama.ActiveBackend);
+				}
+				catch (Exception ex)
+				{
+					SetStatus("模型加载失败：" + ex.Message);
+				}
+				finally
+				{
+					busy = false;
+					SetBusy(false);
+					UpdateSendState();
+				}
+			};
+			using (Graphics g = CreateGraphics())
+			{
+				dpiScale = Math.Max(1f, g.DpiX / 96f);
+			}
+			Text = config.PackageName;
+			base.StartPosition = FormStartPosition.CenterScreen;
+			MinimumSize = new Size(S(820), S(540));
+			base.ClientSize = new Size(S(1020), S(700));
+			BackColor = PageColor;
+			Font = new Font("Microsoft YaHei UI", 9f);
+			streamTimer.Tick += delegate
+			{
+				if (streamBubble != null)
+				{
+					string snapshot;
+					lock (streamLock)
+					{
+						snapshot = streamBuffer.ToString();
+					}
+					if (!string.Equals(snapshot, lastRenderedStream, StringComparison.Ordinal))
+					{
+						lastRenderedStream = snapshot;
+						streamBubble.SetStreamingText(snapshot);
+						if (autoFollowScroll)
+						{
+							ScrollToBottom();
+						}
+					}
+				}
+			};
+			BuildLayout();
+			RestoreWindowState();
+			base.FormClosing += OnFormClosing;
+			RefreshSessionSelector(null);
+			LoadConversation("code");
+			UpdateSendState();
+			UpdateContextMeter();
+		}
+
+		private float dpiScale = 1f;
+
+		private int S(int px)
+		{
+			return (int)Math.Round(px * dpiScale);
+		}
+
+		private void BuildLayout()
+		{
+			Panel header = new Panel
+			{
+				Dock = DockStyle.Top,
+				Height = S(50),
+				BackColor = HeaderColor,
+				Padding = new Padding(S(16), S(8), S(16), S(8))
+			};
+			header.Paint += delegate(object s, PaintEventArgs e)
+			{
+				using (Pen pen = new Pen(BorderColor))
+				{
+					e.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1);
+				}
+			};
+			titleLabel = new Label
+			{
+				Text = "离线 AI 助手",
+				AutoSize = true,
+				Font = new Font(Font.FontFamily, 11.5f, FontStyle.Bold),
+				ForeColor = TextColor,
+				Location = new Point(S(14), S(11))
+			};
+			modelLabel = new Label
+			{
+				AutoSize = true,
+				ForeColor = MutedColor,
+				Location = new Point(S(150), S(15)),
+				Text = config.CodeModelName + " · 极速离线"
+			};
+			sessionSelector = new ComboBox
+			{
+				Width = S(196),
+				Height = S(28),
+				DropDownStyle = ComboBoxStyle.DropDownList,
+				Anchor = AnchorStyles.Top | AnchorStyles.Right,
+				AccessibleName = "历史会话"
+			};
+			sessionSelector.SelectedIndexChanged += OnSessionSelected;
+			exportButton = MakeFlatButton("导出", 62, OnExportMarkdown);
+			exportButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+			newChatButton = MakeFlatButton("新对话", 76, OnNewChat);
+			newChatButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+			header.Controls.Add(titleLabel);
+			header.Controls.Add(modelLabel);
+			header.Controls.Add(sessionSelector);
+			header.Controls.Add(exportButton);
+			header.Controls.Add(newChatButton);
+			Action layoutHeader = delegate
+			{
+				titleLabel.Left = S(14);
+				titleLabel.Top = Math.Max(4, (header.Height - titleLabel.Height) / 2);
+				modelLabel.Left = titleLabel.Right + S(12);
+				modelLabel.Top = Math.Max(4, (header.Height - modelLabel.Height) / 2 + S(1));
+				newChatButton.Left = header.ClientSize.Width - newChatButton.Width - S(14);
+				exportButton.Left = newChatButton.Left - exportButton.Width - S(8);
+				sessionSelector.Left = exportButton.Left - sessionSelector.Width - S(10);
+				newChatButton.Top = Math.Max(4, (header.Height - newChatButton.Height) / 2);
+				exportButton.Top = Math.Max(4, (header.Height - exportButton.Height) / 2);
+				sessionSelector.Top = Math.Max(4, (header.Height - sessionSelector.Height) / 2);
+				modelLabel.Visible = sessionSelector.Left - modelLabel.Left > S(140);
+			};
+			header.Resize += delegate { layoutHeader(); };
+			header.HandleCreated += delegate { layoutHeader(); };
+
+			Panel footer = new Panel
+			{
+				Dock = DockStyle.Bottom,
+				Height = S(152),
+				BackColor = HeaderColor,
+				Padding = new Padding(S(12), S(8), S(12), S(8))
+			};
+			footer.Paint += delegate(object s, PaintEventArgs e)
+			{
+				using (Pen pen = new Pen(BorderColor))
+				{
+					e.Graphics.DrawLine(pen, 0, 0, footer.Width, 0);
+				}
+			};
+			attachmentBar = new Panel
+			{
+				Dock = DockStyle.Top,
+				Height = S(136),
+				BackColor = HeaderColor,
+				Padding = new Padding(0, 0, 0, S(6)),
+				Visible = false
+			};
+			Panel attachTopRow = new Panel
+			{
+				Dock = DockStyle.Top,
+				Height = S(32)
+			};
+			attachmentList = new ComboBox
+			{
+				Dock = DockStyle.Fill,
+				DropDownStyle = ComboBoxStyle.DropDownList,
+				Height = S(28),
+				AccessibleName = "待发送附件"
+			};
+			attachmentList.SelectedIndexChanged += delegate
+			{
+				ShowSelectedAttachment();
+			};
+			previewAttachmentButton = MakeFlatButton("预览附件", 84, OnPreviewAttachment);
+			previewAttachmentButton.Dock = DockStyle.Right;
+			previewAttachmentButton.Height = S(28);
+			attachTopRow.Controls.Add(attachmentList);
+			attachTopRow.Controls.Add(previewAttachmentButton);
+			attachmentEditor = new TextBox
+			{
+				Dock = DockStyle.Fill,
+				Multiline = true,
+				ScrollBars = ScrollBars.Vertical,
+				BorderStyle = BorderStyle.FixedSingle,
+				Font = new Font("Consolas", 9f),
+				AccessibleName = "图片识别文字或代码内容"
+			};
+			attachmentEditor.TextChanged += delegate
+			{
+				PendingAttachment pendingAttachment = SelectedAttachment();
+				if (!loadingAttachment && pendingAttachment != null && attachmentEditor.Focused)
+				{
+					pendingAttachment.SetText(attachmentEditor.Text);
+					edited.Add(pendingAttachment);
+					UpdateSendState();
+					UpdateContextMeter();
+				}
+			};
+			attachmentBar.Controls.Add(attachmentEditor);
+			attachmentBar.Controls.Add(attachTopRow);
+
+			TableLayoutPanel toolbar = new TableLayoutPanel
+			{
+				Dock = DockStyle.Bottom,
+				Height = S(38),
+				ColumnCount = 12,
+				Padding = new Padding(0, S(2), 0, 0),
+				Margin = new Padding(0)
+			};
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 截图
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 添加文件
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 添加项目
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 移除
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 清空
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 模板
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f)); // 弹性留白
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 预览结果
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 重答
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 停止
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 发送
+			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 重试
+
+			captureButton = MakeFlatButton("截图", 58, OnCaptureScreen);
+			attachButton = MakeFlatButton("添加文件", 78, OnAttach);
+			projectButton = MakeFlatButton("添加项目", 78, OnProject);
+			removeAttachmentButton = MakeFlatButton("移除", 54, OnRemoveAttachment);
+			clearAttachmentsButton = MakeFlatButton("清空", 54, OnClearAttachments);
+			previewResultButton = MakeFlatButton("预览结果", 78, OnPreviewGenerated);
+			previewResultButton.Enabled = false;
+			regenerateButton = MakeFlatButton("重答", 56, OnRegenerate);
+			stopButton = MakeFlatButton("停止", 54, OnStop);
+			stopButton.Enabled = false;
+			sendButton = MakeFlatButton("发送", 68, OnSend);
+			sendButton.BackColor = AccentColor;
+			sendButton.ForeColor = Color.White;
+			sendButton.FlatAppearance.BorderSize = 0;
+			retryButton = MakeFlatButton("重试", 54, OnRetry);
+			retryButton.Visible = false;
+
+			promptTemplate = new ComboBox
+			{
+				Width = S(124),
+				Height = S(30),
+				Margin = new Padding(0, S(3), S(6), 0),
+				DropDownStyle = ComboBoxStyle.DropDownList,
+				AccessibleName = "提问模板"
+			};
+			promptTemplate.Items.AddRange(templates);
+			promptTemplate.SelectedIndex = 0;
+			promptTemplate.SelectedIndexChanged += OnTemplate;
+
+			toolbar.Controls.Add(captureButton, 0, 0);
+			toolbar.Controls.Add(attachButton, 1, 0);
+			toolbar.Controls.Add(projectButton, 2, 0);
+			toolbar.Controls.Add(removeAttachmentButton, 3, 0);
+			toolbar.Controls.Add(clearAttachmentsButton, 4, 0);
+			toolbar.Controls.Add(promptTemplate, 5, 0);
+			toolbar.Controls.Add(previewResultButton, 7, 0);
+			toolbar.Controls.Add(regenerateButton, 8, 0);
+			toolbar.Controls.Add(stopButton, 9, 0);
+			toolbar.Controls.Add(sendButton, 10, 0);
+			toolbar.Controls.Add(retryButton, 11, 0);
+
+			Panel statusPanel = new Panel
+			{
+				Dock = DockStyle.Bottom,
+				Height = S(26)
+			};
+			statusLabel = new Label
+			{
+				AutoSize = false,
+				Dock = DockStyle.Fill,
+				TextAlign = ContentAlignment.MiddleLeft,
+				AutoEllipsis = true,
+				Font = new Font("Microsoft YaHei UI", 8.5f),
+				ForeColor = MutedColor,
+				Text = "就绪"
+			};
+			contextMeterLabel = new Label
+			{
+				AutoSize = false,
+				Dock = DockStyle.Right,
+				Width = S(210),
+				TextAlign = ContentAlignment.MiddleRight,
+				Font = new Font("Microsoft YaHei UI", 8.5f),
+				ForeColor = MutedColor,
+				Text = "字数 0 / 32000"
+			};
+			statusPanel.Controls.Add(statusLabel);
+			statusPanel.Controls.Add(contextMeterLabel);
+
+			Panel inputBorder = new Panel
+			{
+				Dock = DockStyle.Fill,
+				Padding = new Padding(1),
+				BackColor = Color.FromArgb(249, 250, 252)
+			};
+			inputBorder.Paint += delegate(object s, PaintEventArgs e)
+			{
+				ControlPaint.DrawBorder(e.Graphics, inputBorder.ClientRectangle, BorderColor, ButtonBorderStyle.Solid);
+			};
+			Panel inputInner = new Panel
+			{
+				Dock = DockStyle.Fill,
+				Padding = new Padding(10, 7, 10, 6),
+				BackColor = Color.FromArgb(249, 250, 252)
+			};
+			input = new TextBox
+			{
+				Dock = DockStyle.Fill,
+				Multiline = true,
+				AcceptsReturn = true,
+				ScrollBars = ScrollBars.Vertical,
+				BorderStyle = BorderStyle.None,
+				Font = new Font("Microsoft YaHei UI", 10f),
+				BackColor = Color.FromArgb(249, 250, 252),
+				ForeColor = TextColor,
+				AccessibleName = "聊天输入"
+			};
+			inputPlaceholder = new Label
+			{
+				Text = "输入问题（Enter 发送 / Shift+Enter 换行），支持直接拖拽或 Ctrl+V 粘贴截图、Word、PDF、代码…",
+				AutoSize = false,
+				Dock = DockStyle.Fill,
+				Font = new Font("Microsoft YaHei UI", 9.5f),
+				ForeColor = Color.FromArgb(148, 155, 166),
+				BackColor = Color.FromArgb(249, 250, 252),
+				Cursor = Cursors.IBeam
+			};
+			inputPlaceholder.Click += delegate
+			{
+				input.Focus();
+			};
+			input.KeyDown += OnInputKeyDown;
+			input.TextChanged += delegate
+			{
+				inputPlaceholder.Visible = input.TextLength == 0;
+				UpdateSendState();
+				UpdateContextMeter();
+			};
+			inputInner.Controls.Add(input);
+			inputInner.Controls.Add(inputPlaceholder);
+			inputPlaceholder.BringToFront();
+			inputBorder.Controls.Add(inputInner);
+
+			Panel middlePanel = new Panel
+			{
+				Dock = DockStyle.Fill,
+				Padding = new Padding(0, 4, 0, 0)
+			};
+			middlePanel.Controls.Add(inputBorder);
+			middlePanel.Controls.Add(statusPanel);
+
+			footer.Controls.Add(middlePanel);
+			footer.Controls.Add(toolbar);
+			footer.Controls.Add(attachmentBar);
+			footer.Resize += delegate
+			{
+				UpdateFooterHeight();
+			};
+
+			messageHost = new Panel
+			{
+				Dock = DockStyle.Fill,
+				AutoScroll = true,
+				BackColor = PageColor,
+				Padding = new Padding(14, 8, 14, 8)
+			};
+			messageList = new FlowLayoutPanel
+			{
+				Dock = DockStyle.Top,
+				AutoSize = true,
+				AutoSizeMode = AutoSizeMode.GrowAndShrink,
+				FlowDirection = FlowDirection.TopDown,
+				WrapContents = false,
+				BackColor = PageColor,
+				Margin = new Padding(0),
+				Padding = new Padding(0)
+			};
+			messageHost.Controls.Add(messageList);
+			messageHost.Scroll += delegate
+			{
+				UpdateScrollFollowState();
+			};
+			messageHost.MouseWheel += OnMessageHostMouseWheel;
+			messageHost.Resize += delegate
+			{
+				LayoutTranscript();
+				PositionScrollButton();
+			};
+
+			scrollBottomButton = new Button
+			{
+				Text = "↓ 回到底部",
+				Width = S(104),
+				Height = S(32),
+				FlatStyle = FlatStyle.Flat,
+				BackColor = Color.White,
+				ForeColor = AccentColor,
+				Font = new Font("Microsoft YaHei UI", 8.5f),
+				Visible = false,
+				Cursor = Cursors.Hand
+			};
+			scrollBottomButton.FlatAppearance.BorderColor = BorderColor;
+			scrollBottomButton.Click += delegate
+			{
+				autoFollowScroll = true;
+				ScrollToBottom();
+				scrollBottomButton.Visible = false;
+			};
+
+			base.Controls.Add(messageHost);
+			base.Controls.Add(scrollBottomButton);
+			scrollBottomButton.BringToFront();
+			base.Controls.Add(footer);
+			base.Controls.Add(header);
+		}
+
+		private void PositionScrollButton()
+		{
+			if (scrollBottomButton != null && messageHost != null)
+			{
+				scrollBottomButton.Location = new Point(
+					Math.Max(12, messageHost.Right - scrollBottomButton.Width - 28),
+					Math.Max(60, messageHost.Bottom - scrollBottomButton.Height - 12));
+				scrollBottomButton.BringToFront();
+			}
+		}
+
+		private void UpdateScrollFollowState()
+		{
+			if (messageHost == null || !messageHost.VerticalScroll.Visible)
+			{
+				autoFollowScroll = true;
+				if (scrollBottomButton != null)
+				{
+					scrollBottomButton.Visible = false;
+				}
+				return;
+			}
+			int viewBottom = messageHost.VerticalScroll.Value + messageHost.ClientSize.Height;
+			bool nearBottom = viewBottom >= messageHost.VerticalScroll.Maximum - 60;
+			autoFollowScroll = nearBottom;
+			if (scrollBottomButton != null)
+			{
+				scrollBottomButton.Visible = !nearBottom;
+				PositionScrollButton();
+			}
+		}
+
+		private void OnMessageHostMouseWheel(object sender, MouseEventArgs e)
+		{
+			if ((Control.ModifierKeys & Keys.Control) == Keys.Control)
+			{
+				float next = chatFontSize + (e.Delta > 0 ? 0.5f : -0.5f);
+				next = Math.Max(8f, Math.Min(16f, next));
+				if (Math.Abs(next - chatFontSize) > 0.05f)
+				{
+					chatFontSize = next;
+					foreach (Control ctrl in messageList.Controls)
+					{
+						ChatMessageView view = ctrl as ChatMessageView;
+						if (view != null)
+						{
+							view.SetFontSize(chatFontSize);
+						}
+					}
+					LayoutTranscript();
+					SetStatus("字体大小：" + chatFontSize.ToString("F1") + " pt（Ctrl+滚轮可调）");
+				}
+			}
+			else
+			{
+				BeginInvoke(new Action(UpdateScrollFollowState));
+			}
+		}
+
+		private Button MakeFlatButton(string text, int width, EventHandler onClick)
+		{
+			Button button = new Button();
+			button.Text = text;
+			int measured = TextRenderer.MeasureText(text, Font).Width + S(20);
+			button.Width = Math.Max(S(width), measured);
+			button.Height = S(32);
+			button.Padding = new Padding(0);
+			button.FlatStyle = FlatStyle.Flat;
+			button.BackColor = HeaderColor;
+			button.ForeColor = TextColor;
+			button.Margin = new Padding(0, 0, S(6), 0);
+			button.FlatAppearance.BorderColor = BorderColor;
+			button.Click += onClick;
+			return button;
+		}
+
+		private void UpdateFooterHeight()
+		{
+			attachmentBar.Parent.Height = (attachmentBar.Visible ? attachmentBar.Height : 0) + S(152);
+		}
+
+		private void RefreshSessionSelector(string selectId)
+		{
+			if (sessionSelector == null)
+			{
+				return;
+			}
+			loadingSessions = true;
+			try
+			{
+				List<StoredConversation> sessions = ConversationStore.ListSessions(root);
+				if (conversation != null && !sessions.Exists(delegate(StoredConversation s) { return string.Equals(s.Id, conversation.Id, StringComparison.Ordinal); }))
+				{
+					sessions.Insert(0, conversation);
+				}
+				sessionSelector.BeginUpdate();
+				sessionSelector.DataSource = null;
+				sessionSelector.DataSource = sessions;
+				string targetId = selectId ?? (conversation != null ? conversation.Id : null);
+				for (int i = 0; i < sessions.Count; i++)
+				{
+					if (string.Equals(sessions[i].Id, targetId, StringComparison.Ordinal))
+					{
+						sessionSelector.SelectedIndex = i;
+						break;
+					}
+				}
+				sessionSelector.EndUpdate();
+			}
+			finally
+			{
+				loadingSessions = false;
+			}
+		}
+
+		private void OnSessionSelected(object sender, EventArgs e)
+		{
+			if (loadingSessions || busy)
+			{
+				return;
+			}
+			StoredConversation selected = sessionSelector.SelectedItem as StoredConversation;
+			if (selected != null && (conversation == null || !string.Equals(selected.Id, conversation.Id, StringComparison.Ordinal)))
+			{
+				conversation = selected;
+				conversationSystemPrompt = null;
+				RenderCurrentConversation();
+				SetStatus("已切换到历史会话：" + selected.ToString());
+			}
+		}
+
+		private void RenderCurrentConversation()
+		{
+			ClearMessageControls();
+			foreach (StoredMessage message in conversation.Messages)
+			{
+				AddBubble(message);
+			}
+			if (conversation.Messages.Count == 0)
+			{
+				AddEmptyState();
+			}
+			LayoutTranscript();
+			autoFollowScroll = true;
+			ScrollToBottom();
+			UpdateContextMeter();
+			UpdateRegenerateState();
+		}
+
+		private void ClearMessageControls()
+		{
+			for (int i = messageList.Controls.Count - 1; i >= 0; i--)
+			{
+				Control ctrl = messageList.Controls[i];
+				messageList.Controls.RemoveAt(i);
+				ctrl.Dispose();
+			}
+		}
+
+		private void RemoveEmptyStateIfPresent()
+		{
+			for (int i = messageList.Controls.Count - 1; i >= 0; i--)
+			{
+				if (messageList.Controls[i] is Label)
+				{
+					Control ctrl = messageList.Controls[i];
+					messageList.Controls.RemoveAt(i);
+					ctrl.Dispose();
+				}
+			}
+		}
+
+		private void LoadConversation(string mode)
+		{
+			conversation = ConversationStore.Load(root, "code");
+			conversationSystemPrompt = null;
+			RefreshSessionSelector(conversation.Id);
+			RenderCurrentConversation();
+		}
+
+		private void AddEmptyState()
+		{
+			messageList.Controls.Add(new Label
+			{
+				Text = "直接提问，或拖入 / 粘贴 / 截图题目、Word、PDF、代码文件，即刻离线作答。",
+				AutoSize = true,
+				ForeColor = MutedColor,
+				Margin = new Padding(4, 20, 4, 20)
+			});
+		}
+
+		private void AddBubble(StoredMessage message)
+		{
+			int num = Math.Max(260, messageHost.ClientSize.Width - 32);
+			ChatMessageView chatMessageView = new ChatMessageView(message.Role == "assistant", message.Content ?? "", num, chatFontSize);
+			chatMessageView.CopySucceeded += SetStatus;
+			messageList.Controls.Add(chatMessageView);
+			LayoutTranscript();
+		}
+
+		private void LayoutTranscript()
+		{
+			if (messageHost == null)
+			{
+				return;
+			}
+			int num = Math.Max(180, messageHost.ClientSize.Width - messageHost.Padding.Horizontal - (messageHost.VerticalScroll.Visible ? SystemInformation.VerticalScrollBarWidth : 0));
+			messageList.Width = num;
+			foreach (Control control in messageList.Controls)
+			{
+				control.Width = num;
+				ChatMessageView view = control as ChatMessageView;
+				if (view != null)
+				{
+					view.SetWidth(num);
+				}
+			}
+		}
+
+		private void OnNewChat(object sender, EventArgs e)
+		{
+			if (busy)
+			{
+				return;
+			}
+			if (conversation != null && conversation.Messages.Count > 0)
+			{
+				ConversationStore.Save(root, conversation);
+			}
+			conversation = new StoredConversation { Mode = "code" };
+			conversationSystemPrompt = null;
+			ClearAttachments();
+			RefreshSessionSelector(conversation.Id);
+			RenderCurrentConversation();
+			SetStatus("已新建对话（旧对话已自动保存）");
+			input.Focus();
+		}
+
+		private void OnExportMarkdown(object sender, EventArgs e)
+		{
+			if (conversation == null || conversation.Messages.Count == 0)
+			{
+				SetStatus("当前对话为空，无需导出");
+				return;
+			}
+			ContextMenuStrip menu = new ContextMenuStrip();
+			menu.Items.Add("导出最后回答为 Word (.docx)", null, delegate { ExportLatestOffice(".docx"); });
+			menu.Items.Add("导出最后回答为 Excel (.xlsx)", null, delegate { ExportLatestOffice(".xlsx"); });
+			menu.Items.Add("导出最后回答为 PPT (.pptx)", null, delegate { ExportLatestOffice(".pptx"); });
+			menu.Items.Add(new ToolStripSeparator());
+			menu.Items.Add("导出完整对话为 Word (.docx)", null, delegate { ExportFullConversation(".docx"); });
+			menu.Items.Add("导出完整对话为 Markdown (.md)", null, delegate { ExportFullConversation(".md"); });
+			menu.Show(exportButton, new Point(0, exportButton.Height));
+		}
+
+		private string GetLatestAssistantContent()
+		{
+			if (conversation == null || conversation.Messages == null) return "";
+			for (int i = conversation.Messages.Count - 1; i >= 0; i--)
+			{
+				if (string.Equals(conversation.Messages[i].Role, "assistant", StringComparison.OrdinalIgnoreCase) &&
+					!string.IsNullOrWhiteSpace(conversation.Messages[i].Content))
+				{
+					return conversation.Messages[i].Content;
+				}
+			}
+			return "";
+		}
+
+		private void ExportLatestOffice(string ext)
+		{
+			string content = GetLatestAssistantContent();
+			if (string.IsNullOrWhiteSpace(content))
+			{
+				SetStatus("没有可导出的助手回答");
+				return;
+			}
+			string filter = (ext == ".docx") ? "Word 文档|*.docx" : ((ext == ".xlsx") ? "Excel 表格|*.xlsx" : "PowerPoint 演示文稿|*.pptx");
+			using (SaveFileDialog dlg = new SaveFileDialog
+			{
+				Title = "导出为 " + ext.ToUpperInvariant(),
+				Filter = filter,
+				FileName = "AiDesk-" + DateTime.Now.ToString("yyyyMMdd-HHmm") + ext
+			})
+			{
+				if (dlg.ShowDialog(this) == DialogResult.OK)
+				{
+					if (ext == ".docx")
+					{
+						OfficeSuite.ExportMarkdownToDocx(conversation.Title, content, dlg.FileName);
+					}
+					else if (ext == ".xlsx")
+					{
+						OfficeSuite.ExportMarkdownTablesToXlsx(content, dlg.FileName);
+					}
+					else
+					{
+						OfficeSuite.ExportOutlineToPptx(conversation.Title, content, dlg.FileName);
+					}
+					lastGeneratedOfficeFile = dlg.FileName;
+					UpdateRegenerateState();
+					SetStatus("已导出：" + Path.GetFileName(dlg.FileName));
+				}
+			}
+		}
+
+		private void OnPreviewAttachment(object sender, EventArgs e)
+		{
+			PendingAttachment sel = SelectedAttachment();
+			if (sel != null && !string.IsNullOrEmpty(sel.Path) && File.Exists(sel.Path))
+			{
+				using (PreviewForm pf = new PreviewForm(root, sel.Path))
+				{
+					pf.ShowDialog(this);
+				}
+			}
+		}
+
+		private void OnPreviewGenerated(object sender, EventArgs e)
+		{
+			if (!string.IsNullOrEmpty(lastGeneratedOfficeFile) && File.Exists(lastGeneratedOfficeFile))
+			{
+				using (PreviewForm pf = new PreviewForm(root, lastGeneratedOfficeFile))
+				{
+					pf.ShowDialog(this);
+				}
+			}
+		}
+
+		private void ExportFullConversation(string ext)
+		{
+			using (SaveFileDialog dlg = new SaveFileDialog
+			{
+				Title = "导出完整对话",
+				Filter = (ext == ".docx") ? "Word 文档|*.docx" : "Markdown 文档|*.md|文本文件|*.txt",
+				FileName = "AiDesk-对话记录-" + DateTime.Now.ToString("yyyyMMdd-HHmm") + ext
+			})
+			{
+				if (dlg.ShowDialog(this) == DialogResult.OK)
+				{
+					string md = ConversationStore.ExportMarkdown(conversation);
+					if (ext == ".docx")
+					{
+						OfficeSuite.ExportMarkdownToDocx(conversation.Title, md, dlg.FileName);
+					}
+					else
+					{
+						File.WriteAllText(dlg.FileName, md, new UTF8Encoding(false));
+					}
+					SetStatus("已导出：" + Path.GetFileName(dlg.FileName));
+				}
+			}
+		}
+
+		private async void OnCaptureScreen(object sender, EventArgs e)
+		{
+			if (busy)
+			{
+				return;
+			}
+			FormWindowState prevState = WindowState;
+			Opacity = 0;
+			await Task.Delay(180);
+			string captured = null;
+			try
+			{
+				using (ScreenCaptureForm cap = new ScreenCaptureForm())
+				{
+					if (cap.ShowDialog() == DialogResult.OK)
+					{
+						captured = cap.CapturedPath;
+					}
+				}
+			}
+			finally
+			{
+				Opacity = 1;
+				WindowState = prevState;
+				Activate();
+			}
+			if (!string.IsNullOrEmpty(captured))
+			{
+				await AddAttachment(captured);
+			}
+		}
+
+		private void OnDragEnter(object sender, DragEventArgs e)
+		{
+			if (!busy && e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+			{
+				e.Effect = DragDropEffects.Copy;
+			}
+			else
+			{
+				e.Effect = DragDropEffects.None;
+			}
+		}
+
+		private async void OnDragDrop(object sender, DragEventArgs e)
+		{
+			if (busy || e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop))
+			{
+				return;
+			}
+			string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
+			if (files == null || files.Length == 0)
+			{
+				return;
+			}
+			foreach (string file in files)
+			{
+				if (File.Exists(file))
+				{
+					await AddAttachment(file);
+				}
+			}
+		}
+
+		private async void OnSend(object sender, EventArgs e)
+		{
+			await SendAsync();
+		}
+
+		private async void OnRegenerate(object sender, EventArgs e)
+		{
+			if (busy || conversation == null || conversation.Messages.Count == 0)
+			{
+				return;
+			}
+			// 若最后一条是助手消息，移除它并重新生成上一条用户消息的回复
+			int lastIdx = conversation.Messages.Count - 1;
+			if (string.Equals(conversation.Messages[lastIdx].Role, "assistant", StringComparison.OrdinalIgnoreCase))
+			{
+				conversation.Messages.RemoveAt(lastIdx);
+				if (messageList.Controls.Count > 0)
+				{
+					Control lastCtrl = messageList.Controls[messageList.Controls.Count - 1];
+					messageList.Controls.RemoveAt(messageList.Controls.Count - 1);
+					lastCtrl.Dispose();
+				}
+			}
+			if (conversation.Messages.Count == 0)
+			{
+				return;
+			}
+			StoredMessage lastUser = conversation.Messages[conversation.Messages.Count - 1];
+			if (string.Equals(lastUser.Role, "assistant", StringComparison.OrdinalIgnoreCase))
+			{
+				return;
+			}
+			string prompt = lastUser.Content + (string.IsNullOrWhiteSpace(lastUser.Attachment) ? "" : ("\r\n" + lastUser.Attachment));
+			await RunModelTurnAsync(prompt, !string.IsNullOrWhiteSpace(lastUser.Attachment), null, null);
+		}
+
+		private async void OnRetry(object sender, EventArgs e)
+		{
+			if (!busy && canRetry && !string.IsNullOrWhiteSpace(lastUserInput))
+			{
+				input.Text = lastUserInput;
+				canRetry = false;
+				retryButton.Visible = false;
+				await SendAsync();
+			}
+		}
+
+		private void UpdateSendState()
+		{
+			if (!busy && sendButton != null)
+			{
+				bool flag = (!string.IsNullOrWhiteSpace(input.Text) || attachments.Exists((PendingAttachment a) => a.Ready)) && !attachments.Exists((PendingAttachment a) => !a.Ready);
+				sendButton.Enabled = flag;
+				sendButton.BackColor = (flag ? AccentColor : Color.FromArgb(201, 207, 218));
+				sendButton.ForeColor = (flag ? Color.White : Color.FromArgb(244, 246, 249));
+			}
+			UpdateRegenerateState();
+		}
+
+		private void UpdateRegenerateState()
+		{
+			if (regenerateButton != null)
+			{
+				regenerateButton.Enabled = !busy && conversation != null && conversation.Messages.Count > 0;
+			}
+			if (previewResultButton != null)
+			{
+				previewResultButton.Enabled = !string.IsNullOrEmpty(lastGeneratedOfficeFile) && File.Exists(lastGeneratedOfficeFile);
+			}
+		}
+
+		private void UpdateContextMeter()
+		{
+			if (contextMeterLabel == null)
+			{
+				return;
+			}
+			int len = input != null ? input.TextLength : 0;
+			foreach (PendingAttachment item in attachments)
+			{
+				if (item != null && !string.IsNullOrEmpty(item.Text))
+				{
+					len += item.Text.Length;
+				}
+			}
+			int budget = PromptComposer.MaxContextCharacters;
+			try
+			{
+				budget = PromptComposer.RequestCharacterBudget(config.ContextSize, config.MaxTokens);
+			}
+			catch
+			{
+			}
+			contextMeterLabel.Text = "本次约 " + len + " / " + budget + " 字符";
+			contextMeterLabel.ForeColor = (len > budget * 0.9) ? Color.FromArgb(186, 56, 40) : MutedColor;
+		}
+
+		internal async void OnInputKeyDown(object sender, KeyEventArgs e)
+		{
+			if (e.Control && e.KeyCode == Keys.V)
+			{
+				e.SuppressKeyPress = true;
+				e.Handled = true;
+				input.Focus();
+				if (!(await TryPasteImage()))
+				{
+					input.Paste();
+				}
+			}
+			else if (e.KeyCode == Keys.Return && !e.Shift)
+			{
+				e.SuppressKeyPress = true;
+				e.Handled = true;
+				await SendAsync();
+			}
+		}
+
+		protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+		{
+			if (keyData == (Keys.V | Keys.Control) && !(base.ActiveControl is TextBox))
+			{
+				OnInputKeyDown(this, new KeyEventArgs(keyData));
+				return true;
+			}
+			return base.ProcessCmdKey(ref msg, keyData);
+		}
+
+		private async Task<bool> TryPasteImage()
+		{
+			string text;
+			try
+			{
+				text = ClipboardImages.SaveIfPresent(root);
+			}
+			catch (Exception ex)
+			{
+				SetStatus("剪贴板图片读取失败：" + ex.Message);
+				return true;
+			}
+			if (string.IsNullOrWhiteSpace(text))
+			{
+				return false;
+			}
+			await AddAttachment(text);
+			return true;
+		}
+
+		private async Task AddAttachment(string path)
+		{
+			bool isImage = IsImageFile(path);
+			PendingAttachment item = new PendingAttachment
+			{
+				Path = path,
+				Name = Path.GetFileName(path),
+				DisplayName = Path.GetFileName(path),
+				IsImage = isImage
+			};
+			attachments.Add(item);
+			RefreshAttachments(item);
+			if (item.IsDocument)
+			{
+				CancellationTokenSource mineruCancellation = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+				ocrTasks.Add(item, mineruCancellation);
+				int queuePos = ocrTasks.Count;
+				SetStatus(queuePos > 1 ? ("已加入识别队列：" + item.Name) : ("正在识别 " + item.Name));
+				UpdateSendState();
+				bool acquired = false;
+				try
+				{
+					await ocrSemaphore.WaitAsync(mineruCancellation.Token);
+					acquired = true;
+					if (!attachments.Contains(item))
+					{
+						return;
+					}
+					SetStatus("正在识别 " + item.Name);
+					System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+					string text = await Task.Run(() => MinerU.ConvertToMarkdown(root, path, mineruCancellation.Token), mineruCancellation.Token);
+					sw.Stop();
+					if (attachments.Contains(item))
+					{
+						item.SetText(text);
+						edited.Remove(item);
+						SetStatus("识别完成（" + sw.ElapsedMilliseconds + "ms），可查看和编辑");
+					}
+					return;
+				}
+				catch (OperationCanceledException)
+				{
+					item.Error = "识别已取消，请重新添加文件";
+					item.OcrFailed = true;
+					return;
+				}
+				catch (Exception ex2)
+				{
+					item.Error = ex2.Message;
+					item.OcrFailed = true;
+					SetStatus("识别失败：" + ex2.Message);
+					return;
+				}
+				finally
+				{
+					if (acquired)
+					{
+						ocrSemaphore.Release();
+					}
+					ocrTasks.Remove(item);
+					mineruCancellation.Dispose();
+					RefreshAttachments(attachments.Contains(item) ? item : SelectedAttachment());
+					UpdateSendState();
+					UpdateContextMeter();
+				}
+			}
+			try
+			{
+				item.SetText(InputFiles.ReadTextFile(path));
+				item.DisplayName = Path.Combine(Path.GetFileName(Path.GetDirectoryName(path)), Path.GetFileName(path));
+				item.Name = item.DisplayName;
+			}
+			catch (Exception ex3)
+			{
+				item.Error = ex3.Message;
+			}
+			RefreshAttachments(item);
+			UpdateContextMeter();
+			SetStatus(item.Ready ? "文本已添加" : item.Error);
+		}
+
+		private PendingAttachment SelectedAttachment()
+		{
+			return attachmentList.SelectedItem as PendingAttachment;
+		}
+
+		private void ShowSelectedAttachment()
+		{
+			loadingAttachment = true;
+			PendingAttachment pendingAttachment = SelectedAttachment();
+			attachmentEditor.Text = ((pendingAttachment == null) ? "" : (pendingAttachment.Error ?? pendingAttachment.Text ?? ""));
+			attachmentEditor.ReadOnly = pendingAttachment == null || !pendingAttachment.Ready;
+			loadingAttachment = false;
+		}
+
+		private void RefreshAttachments(PendingAttachment selected)
+		{
+			if (selected == null || !attachments.Contains(selected))
+			{
+				selected = SelectedAttachment();
+			}
+			if (selected == null || !attachments.Contains(selected))
+			{
+				selected = ((attachments.Count > 0) ? attachments[attachments.Count - 1] : null);
+			}
+			attachmentList.BeginUpdate();
+			attachmentList.DataSource = null;
+			attachmentList.DataSource = attachments.ToArray();
+			attachmentList.SelectedItem = selected;
+			attachmentList.EndUpdate();
+			attachmentBar.Visible = attachments.Count > 0;
+			UpdateFooterHeight();
+			ShowSelectedAttachment();
+		}
+
+		private void ClearAttachments()
+		{
+			CancelOcrTasks();
+			attachments.Clear();
+			edited.Clear();
+			RefreshAttachments(null);
+			UpdateContextMeter();
+		}
+
+		private void OnClearAttachments(object sender, EventArgs e)
+		{
+			if (!busy && attachments.Count > 0)
+			{
+				ClearAttachments();
+				UpdateSendState();
+				SetStatus("已清空所有附件");
+			}
+		}
+
+		private void OnRemoveAttachment(object sender, EventArgs e)
+		{
+			PendingAttachment pendingAttachment = SelectedAttachment();
+			if (pendingAttachment != null)
+			{
+				attachments.Remove(pendingAttachment);
+				edited.Remove(pendingAttachment);
+				RefreshAttachments((attachments.Count > 0) ? attachments[attachments.Count - 1] : null);
+				UpdateSendState();
+				UpdateContextMeter();
+			}
+		}
+
+		private void CancelOcrTasks()
+		{
+			foreach (KeyValuePair<PendingAttachment, CancellationTokenSource> ocrTask in ocrTasks)
+			{
+				ocrTask.Value.Cancel();
+				ocrTask.Key.Error = "识别已取消，请重新添加文件";
+				ocrTask.Key.OcrFailed = true;
+			}
+			ocrTasks.Clear();
+		}
+
+		private async void OnAttach(object sender, EventArgs e)
+		{
+			using (OpenFileDialog dialog = new OpenFileDialog
+			{
+				Title = "选择题目截图、Office 文档(Word/Excel/PPT)、PDF 或代码文件",
+				Multiselect = true,
+				Filter = "文档、表格、PPT、图片和代码|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.pdf;*.docx;*.doc;*.xlsx;*.xls;*.pptx;*.ppt;*.csv;*.txt;*.md;*.py;*.c;*.h;*.cpp;*.hpp;*.java;*.js;*.jsx;*.ts;*.tsx;*.html;*.css;*.json;*.xml;*.yaml;*.yml;*.sql;*.cs;*.go;*.rs;*.sh;*.bat;*.ps1;*.vue|所有文件|*.*"
+			})
+			{
+				if (dialog.ShowDialog(this) == DialogResult.OK)
+				{
+					string[] fileNames = dialog.FileNames;
+					foreach (string path in fileNames)
+					{
+						await AddAttachment(path);
+					}
+				}
+			}
+		}
+
+		private async void OnProject(object sender, EventArgs e)
+		{
+			using (FolderBrowserDialog dialog = new FolderBrowserDialog
+			{
+				Description = "选择代码文件夹；仅添加前 20 个相关文件"
+			})
+			{
+				if (dialog.ShowDialog(this) != DialogResult.OK)
+				{
+					return;
+				}
+				string[] extensions = new string[21]
+				{
+					".cs", ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".c", ".h", ".cpp",
+					".hpp", ".go", ".rs", ".json", ".xml", ".yaml", ".yml", ".sql", ".html", ".css",
+					".vue"
+				};
+				int count = 0;
+				foreach (string path in Directory.EnumerateFiles(dialog.SelectedPath, "*", SearchOption.AllDirectories))
+				{
+					if (path.IndexOf("\\.git\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\bin\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\obj\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) < 0 && Array.IndexOf(extensions, Path.GetExtension(path).ToLowerInvariant()) >= 0 && !attachments.Exists((PendingAttachment a) => string.Equals(a.Path, path, StringComparison.OrdinalIgnoreCase)))
+					{
+						await AddAttachment(path);
+						count++;
+						if (count >= 20)
+						{
+							SetStatus("已添加前 20 个代码文件，请移除无关文件");
+							break;
+						}
+					}
+				}
+				if (count == 0)
+				{
+					SetStatus("没有找到可添加的代码文件");
+				}
+			}
+		}
+
+		private void OnTemplate(object sender, EventArgs e)
+		{
+			string text = "";
+			switch (promptTemplate.SelectedIndex)
+			{
+			case 1:
+				text = "请帮我生成或修改 Office 文件（可直接拖入 .docx / .xlsx / .pptx 附件）：\r\n要求：";
+				break;
+			case 2:
+				text = "请用 Python 编写一个完整可运行的网页爬虫代码：\r\n目标网址或页面类型：\r\n需要提取的字段：\r\n（如有网页 HTML 片段可直接粘贴在下方）\r\n";
+				break;
+			case 3:
+				text = "请根据下面的需求编写完整、可运行的代码并附上简要使用说明：\r\n";
+				break;
+			case 4:
+				text = "请定位并修复下面代码的问题，给出修改后的完整代码和原因：\r\n";
+				break;
+			case 5:
+				text = "请解释下面代码的功能、输入输出和关键逻辑：\r\n";
+				break;
+			case 6:
+				text = "请根据下面的代码和错误日志定位原因，给出修复方法：\r\n";
+				break;
+			case 7:
+				text = "请审查下面的代码，优先指出可复现的错误和边界问题，并给出最小修改：\r\n";
+				break;
+			}
+			if (text.Length > 0)
+			{
+				input.Text = text + input.Text;
+				input.Focus();
+				input.SelectionStart = input.TextLength;
+				promptTemplate.SelectedIndex = 0;
+			}
+		}
+
+		private async Task SendAsync()
+		{
+			if (busy)
+			{
+				return;
+			}
+			string prompt;
+			string display;
+			try
+			{
+				prompt = PromptComposer.Compose(input.Text, attachments, false, false, out display);
+			}
+			catch (Exception ex)
+			{
+				SetStatus(ex.Message);
+				return;
+			}
+			lastUserInput = input.Text;
+			canRetry = false;
+			retryButton.Visible = false;
+			List<PendingAttachment> attachmentSnapshot = new List<PendingAttachment>(attachments);
+			if (attachmentSnapshot.Count > 0)
+			{
+				lastTurnAttachmentPaths = new List<string>();
+				foreach (PendingAttachment att in attachmentSnapshot)
+				{
+					if (!string.IsNullOrEmpty(att.Path)) lastTurnAttachmentPaths.Add(att.Path);
+				}
+			}
+			StoredMessage userMessage = new StoredMessage
+			{
+				Role = "user",
+				Content = display,
+				Attachment = prompt.Substring(display.Length).Trim(),
+				AttachmentType = "context"
+			};
+			conversation.Messages.Add(userMessage);
+			RemoveEmptyStateIfPresent();
+			AddBubble(userMessage);
+			autoFollowScroll = true;
+			ScrollToBottom();
+			input.Clear();
+			ClearAttachments();
+			await RunModelTurnAsync(prompt, attachmentSnapshot.Count > 0, userMessage, attachmentSnapshot);
+		}
+
+		private async Task RunModelTurnAsync(string prompt, bool hasAttachment, StoredMessage rollbackUserMessage, List<PendingAttachment> rollbackAttachments)
+		{
+			busy = true;
+			requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+			SetBusy(true);
+			StoredMessage assistantMessage = new StoredMessage
+			{
+				Role = "assistant",
+				Content = ""
+			};
+			conversation.Messages.Add(assistantMessage);
+			ChatMessageView bubble = (streamBubble = AddStreamingBubble());
+			lock (streamLock)
+			{
+				streamBuffer.Clear();
+			}
+			lastRenderedStream = "";
+			streamTimer.Start();
+			bubble.SetStatus("生成中");
+			try
+			{
+				SetStatus((llama.ActiveMode == "code") ? "正在回答..." : ("正在加载" + config.CodeModelName + "..."));
+				await llama.EnsureRunningAsync("code", requestCancellation.Token);
+				UserIntent turnIntent = PromptComposer.ClassifyIntent(hasAttachment, prompt);
+				if (string.IsNullOrEmpty(conversationSystemPrompt) || hasAttachment || turnIntent != UserIntent.General)
+				{
+					conversationSystemPrompt = PromptComposer.SelectSystemInstruction(hasAttachment, prompt);
+				}
+				int budget = PromptComposer.RequestCharacterBudget(config.ContextSize, config.MaxTokens);
+				if (prompt.Length + 100 > budget)
+				{
+					throw new InvalidOperationException("当前问题、代码和图片转写超过模型上下文，请减少内容后重试。");
+				}
+				List<Dictionary<string, object>> messagesPayload = PromptComposer.BuildMessages(
+					conversation.Messages.Take(conversation.Messages.Count - 2),
+					prompt,
+					budget,
+					conversationSystemPrompt);
+				double temperature = (turnIntent == UserIntent.StrictFormat) ? 0.1 : ((hasAttachment || turnIntent == UserIntent.Quiz || turnIntent == UserIntent.CodeFix) ? 0.15 : 0.22);
+				StreamStats stats = await chat.StreamAsync(messagesPayload, null, temperature, delegate(string t)
+				{
+					lock (streamLock)
+					{
+						streamBuffer.Append(t);
+					}
+				}, null, requestCancellation.Token);
+				string answer;
+				lock (streamLock)
+				{
+					answer = streamBuffer.ToString();
+				}
+				if (string.IsNullOrWhiteSpace(answer))
+				{
+					throw new InvalidOperationException("模型没有返回答案，请重试。");
+				}
+				streamTimer.Stop();
+				List<string> generatedOfficeFiles;
+				string processedAnswer = OfficeSuite.ProcessModelResponseActions(root, answer, lastTurnAttachmentPaths, out generatedOfficeFiles);
+				if (generatedOfficeFiles.Count > 0)
+				{
+					lastGeneratedOfficeFile = generatedOfficeFiles[generatedOfficeFiles.Count - 1];
+				}
+				assistantMessage.Content = processedAnswer;
+				bubble.SetContent(processedAnswer);
+				bubble.SetStatus("");
+				messageList.PerformLayout();
+				messageHost.PerformLayout();
+				if (autoFollowScroll)
+				{
+					ScrollToBottom();
+				}
+				ConversationStore.Save(root, conversation);
+				RefreshSessionSelector(conversation.Id);
+				string speedInfo = (stats != null && stats.CompletionTokens > 0)
+					? (" · 首字 " + stats.FirstTokenMs + "ms · " + stats.TokensPerSecond.ToString("F1") + " t/s")
+					: "";
+				string officeInfo = (generatedOfficeFiles.Count > 0) ? (" · 已生成 " + Path.GetFileName(lastGeneratedOfficeFile)) : "";
+				SetStatus("就绪 · " + (llama.ActiveBackend ?? "CPU") + speedInfo + officeInfo);
+			}
+			catch (OperationCanceledException)
+			{
+				streamTimer.Stop();
+				string answer;
+				lock (streamLock)
+				{
+					answer = streamBuffer.ToString();
+				}
+				assistantMessage.Content = answer;
+				bubble.SetContent(answer);
+				bubble.SetStatus("已停止");
+				ConversationStore.Save(root, conversation);
+				RefreshSessionSelector(conversation.Id);
+				SetStatus("已停止，模型保持加载");
+			}
+			catch (Exception ex3)
+			{
+				conversation.Messages.Remove(assistantMessage);
+				if (rollbackUserMessage != null)
+				{
+					conversation.Messages.Remove(rollbackUserMessage);
+				}
+				RenderCurrentConversation();
+				if (rollbackUserMessage != null && lastUserInput != null)
+				{
+					input.Text = lastUserInput;
+				}
+				if (rollbackAttachments != null && rollbackAttachments.Count > 0)
+				{
+					attachments.AddRange(rollbackAttachments);
+					RefreshAttachments(rollbackAttachments[0]);
+				}
+				AddErrorBubble("出错：" + ex3.Message);
+				canRetry = rollbackUserMessage != null;
+				retryButton.Visible = canRetry;
+				SetStatus("出错：内容已保留，可重试发送");
+			}
+			finally
+			{
+				streamTimer.Stop();
+				streamBubble = null;
+				CancellationTokenSource cancellationTokenSource = requestCancellation;
+				if (cancellationTokenSource != null)
+				{
+					cancellationTokenSource.Dispose();
+				}
+				requestCancellation = null;
+				busy = false;
+				SetBusy(false);
+				UpdateSendState();
+				UpdateContextMeter();
+				input.Focus();
+			}
+		}
+
+		private ChatMessageView AddStreamingBubble()
+		{
+			ChatMessageView chatMessageView = new ChatMessageView(true, "思考中...", Math.Max(260, messageHost.ClientSize.Width - 32), chatFontSize);
+			chatMessageView.CopySucceeded += SetStatus;
+			chatMessageView.SetStreamingText("思考中...");
+			messageList.Controls.Add(chatMessageView);
+			if (autoFollowScroll)
+			{
+				ScrollToBottom();
+			}
+			return chatMessageView;
+		}
+
+		private void AddErrorBubble(string text)
+		{
+			RichTextBox value = new RichTextBox
+			{
+				Text = text,
+				ReadOnly = true,
+				BorderStyle = BorderStyle.None,
+				ScrollBars = RichTextBoxScrollBars.None,
+				WordWrap = true,
+				DetectUrls = false,
+				BackColor = Color.FromArgb(255, 243, 240),
+				ForeColor = Color.FromArgb(171, 62, 44),
+				Font = new Font("Microsoft YaHei UI", 9.5f),
+				Width = Math.Max(180, messageHost.ClientSize.Width - messageHost.Padding.Horizontal - 24),
+				Height = 64,
+				Margin = new Padding(0, 6, 0, 8)
+			};
+			messageList.Controls.Add(value);
+			ScrollToBottom();
+		}
+
+		private static bool IsImageFile(string path)
+		{
+			string text = Path.GetExtension(path).ToLowerInvariant();
+			switch (text)
+			{
+			default:
+				return text == ".webp";
+			case ".png":
+			case ".jpg":
+			case ".jpeg":
+			case ".bmp":
+			case ".gif":
+				return true;
+			}
+		}
+
+		private void OnStop(object sender, EventArgs e)
+		{
+			CancellationTokenSource cancellationTokenSource = requestCancellation;
+			if (cancellationTokenSource != null)
+			{
+				cancellationTokenSource.Cancel();
+			}
+			SetStatus("正在停止回答，模型保持加载");
+		}
+
+		private void SetBusy(bool value)
+		{
+			sendButton.Enabled = !value;
+			if (!value)
+			{
+				UpdateSendState();
+			}
+			stopButton.Enabled = value;
+			captureButton.Enabled = !value;
+			attachButton.Enabled = !value;
+			projectButton.Enabled = !value;
+			newChatButton.Enabled = !value;
+			sessionSelector.Enabled = !value;
+			clearAttachmentsButton.Enabled = !value;
+			removeAttachmentButton.Enabled = !value;
+			input.Enabled = !value;
+			attachmentEditor.Enabled = !value;
+			UpdateRegenerateState();
+		}
+
+		private void SetStatus(string text)
+		{
+			statusLabel.Text = text;
+			statusLabel.AccessibleName = text;
+		}
+
+		private void ScrollToBottom()
+		{
+			messageHost.AutoScrollPosition = new Point(0, messageHost.VerticalScroll.Maximum);
+			if (scrollBottomButton != null)
+			{
+				scrollBottomButton.Visible = false;
+			}
+		}
+
+		private void RestoreWindowState()
+		{
+			try
+			{
+				string path = Path.Combine(root, "data", "window.json");
+				if (!File.Exists(path))
+				{
+					return;
+				}
+				WindowStateConfig state = new JavaScriptSerializer().Deserialize<WindowStateConfig>(File.ReadAllText(path, Encoding.UTF8));
+				if (state == null)
+				{
+					return;
+				}
+				if (state.FontSize >= 8f && state.FontSize <= 16f)
+				{
+					chatFontSize = state.FontSize;
+				}
+				if (state.Width >= MinimumSize.Width && state.Height >= MinimumSize.Height)
+				{
+					Rectangle rect = new Rectangle(state.Left, state.Top, state.Width, state.Height);
+					bool onScreen = false;
+					foreach (Screen scr in Screen.AllScreens)
+					{
+						if (scr.WorkingArea.IntersectsWith(rect))
+						{
+							onScreen = true;
+							break;
+						}
+					}
+					if (onScreen)
+					{
+						base.StartPosition = FormStartPosition.Manual;
+						base.Bounds = rect;
+					}
+				}
+				if (state.Maximized)
+				{
+					WindowState = FormWindowState.Maximized;
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private void SaveWindowState()
+		{
+			try
+			{
+				Rectangle bounds = (WindowState == FormWindowState.Normal) ? base.Bounds : base.RestoreBounds;
+				WindowStateConfig state = new WindowStateConfig
+				{
+					Width = bounds.Width,
+					Height = bounds.Height,
+					Left = bounds.Left,
+					Top = bounds.Top,
+					Maximized = (WindowState == FormWindowState.Maximized),
+					FontSize = chatFontSize
+				};
+				string dir = Path.Combine(root, "data");
+				Directory.CreateDirectory(dir);
+				File.WriteAllText(Path.Combine(dir, "window.json"), new JavaScriptSerializer().Serialize(state), Encoding.UTF8);
+			}
+			catch
+			{
+			}
+		}
+
+		private void OnFormClosing(object sender, FormClosingEventArgs e)
+		{
+			try { streamTimer.Stop(); } catch { }
+			try { SaveWindowState(); } catch { }
+			try { closing.Cancel(); } catch { }
+			try { CancelOcrTasks(); } catch { }
+			try { MinerU.Shutdown(); } catch { }
+			try { llama.Dispose(); } catch { }
+			KillResidualAppProcesses(root);
+			if (instanceMutex != null)
+			{
+				try { instanceMutex.ReleaseMutex(); } catch { }
+				try { instanceMutex.Dispose(); } catch { }
+				instanceMutex = null;
+			}
+		}
+
+		private static void KillResidualAppProcesses(string appRoot)
+		{
+			if (string.IsNullOrWhiteSpace(appRoot))
+			{
+				return;
+			}
+			string normalizedRoot = Path.GetFullPath(appRoot).TrimEnd('\\') + "\\";
+			string[] names = new string[] { "llama-server", "python", "pythonw", "soffice", "soffice.bin" };
+			foreach (string name in names)
+			{
+				System.Diagnostics.Process[] procs;
+				try
+				{
+					procs = System.Diagnostics.Process.GetProcessesByName(name);
+				}
+				catch
+				{
+					continue;
+				}
+				foreach (System.Diagnostics.Process p in procs)
+				{
+					try
+					{
+						string exePath = null;
+						try { exePath = p.MainModule != null ? p.MainModule.FileName : null; } catch { }
+						if (!string.IsNullOrEmpty(exePath) && exePath.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+						{
+							if (!p.HasExited)
+							{
+								p.Kill();
+								p.WaitForExit(1500);
+							}
+						}
+					}
+					catch
+					{
+					}
+					finally
+					{
+						try { p.Dispose(); } catch { }
+					}
+				}
+			}
+		}
+	}
+}

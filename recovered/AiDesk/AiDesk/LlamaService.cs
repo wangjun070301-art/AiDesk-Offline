@@ -1,0 +1,509 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace AiDesk
+{
+	internal sealed class LlamaService : IDisposable
+	{
+		private readonly string root;
+
+		private readonly AppConfig config;
+
+		private readonly int port;
+
+		private readonly string apiKey;
+
+		private readonly ProcessJob processJob;
+
+		private Process process;
+
+		private bool healthy;
+
+		private string activeMode;
+
+		private string activeBackend;
+
+		private bool disposed;
+
+		public string ActiveBackend
+		{
+			get { return activeBackend; }
+		}
+
+		public string ActiveMode
+		{
+			get
+			{
+				return activeMode;
+			}
+		}
+
+		public int Port
+		{
+			get
+			{
+				return port;
+			}
+		}
+
+		public string ApiKey
+		{
+			get
+			{
+				return apiKey;
+			}
+		}
+
+		public LlamaService(string root, AppConfig config)
+		{
+			this.root = root;
+			this.config = config;
+			port = FindAvailablePort(config.Port);
+			apiKey = GenerateApiKey();
+			processJob = new ProcessJob();
+		}
+
+		public async Task EnsureRunningAsync(string mode, CancellationToken cancellationToken)
+		{
+			await EnsureRunningAsync(mode, cancellationToken, null).ConfigureAwait(false);
+		}
+
+		internal async Task EnsureRunningAsync(string mode, CancellationToken cancellationToken, List<KeyValuePair<string, string>> candidates)
+		{
+			string requestedDevice = null;
+			if (candidates != null && candidates.Count > 0)
+			{
+				requestedDevice = candidates[0].Value;
+			}
+			if (healthy && string.Equals(activeMode, mode, StringComparison.OrdinalIgnoreCase) && (candidates == null || activeBackend == requestedDevice) && process != null && !process.HasExited)
+			{
+				return;
+			}
+			Stop();
+			activeMode = mode;
+			string runtimeDir = Path.Combine(root, "runtime", "llama");
+			string serverExe = Path.Combine(runtimeDir, "llama-server.exe");
+			if (!File.Exists(serverExe))
+			{
+				throw new FileNotFoundException("缺少模型运行程序。", serverExe);
+			}
+			string modelPath = (string.Equals(mode, "vision", StringComparison.OrdinalIgnoreCase) ? Path.Combine(root, config.VisionModel) : Path.Combine(root, config.CodeModel));
+			if (!File.Exists(modelPath))
+			{
+				throw new FileNotFoundException("模型文件不完整。", modelPath);
+			}
+			string logDir = Path.Combine(root, "logs");
+			Directory.CreateDirectory(logDir);
+			string logFile = Path.Combine(logDir, "llama.log");
+
+			StringBuilder baseArgs = new StringBuilder();
+			baseArgs.Append("--model \"").Append(modelPath).Append("\" ");
+			if (string.Equals(mode, "vision", StringComparison.OrdinalIgnoreCase))
+			{
+				string mmprojPath = Path.Combine(root, config.Mmproj);
+				if (!File.Exists(mmprojPath))
+				{
+					throw new FileNotFoundException("视觉模型文件不完整。", mmprojPath);
+				}
+				baseArgs.Append("--mmproj \"").Append(mmprojPath).Append("\" ");
+				baseArgs.Append("--no-mmproj-offload ");
+				baseArgs.Append("--image-min-tokens 1024 ");
+			}
+			baseArgs.Append("--host 127.0.0.1 --port ").Append(port).Append(' ');
+			baseArgs.Append("--api-key ").Append(apiKey).Append(' ');
+			baseArgs.Append("--ctx-size ").Append(config.ContextSize).Append(' ');
+			baseArgs.Append("--batch-size 2048 --ubatch-size 512 ");
+			baseArgs.Append("--parallel 1 --no-webui --no-warmup --cache-prompt ");
+
+			bool usedCache = false;
+			List<KeyValuePair<string, string>> devices;
+			if (candidates != null)
+			{
+				devices = new List<KeyValuePair<string, string>>(candidates);
+			}
+			else
+			{
+				devices = DetectGpuCandidatesWithCache(serverExe, runtimeDir, out usedCache);
+			}
+			if (!devices.Exists(delegate(KeyValuePair<string, string> device) { return string.IsNullOrEmpty(device.Key); }))
+			{
+				devices.Add(new KeyValuePair<string, string>(null, "CPU"));
+			}
+
+			int gpuThreads = Math.Max(2, Math.Min(4, Environment.ProcessorCount));
+			Exception lastError = null;
+
+			for (int i = 0; i < devices.Count; i++)
+			{
+				KeyValuePair<string, string> device = devices[i];
+				bool isGpu = !string.IsNullOrEmpty(device.Key);
+
+				// GPU 模式先尝试高性能参数（FA + KV Q8 + fit），若驱动不兼容则降级为基础 GPU 参数，再失败才切下一个设备
+				int maxAttempts = isGpu ? 2 : 1;
+				for (int attempt = 0; attempt < maxAttempts; attempt++)
+				{
+					Stop();
+					activeMode = mode;
+					activeBackend = device.Value;
+					StringBuilder arguments = new StringBuilder(baseArgs.ToString());
+					if (isGpu)
+					{
+						arguments.Append("--threads ").Append(gpuThreads).Append(' ');
+						arguments.Append("--threads-batch ").Append(gpuThreads).Append(' ');
+						arguments.Append("--device ").Append(device.Key).Append(" --gpu-layers all ");
+						if (attempt == 0)
+						{
+							arguments.Append("--flash-attn auto --fit off ");
+						}
+					}
+					else
+					{
+						arguments.Append("--threads ").Append(config.Threads).Append(' ');
+						arguments.Append("--threads-batch ").Append(config.Threads).Append(' ');
+					}
+					arguments.Append("--log-file \"").Append(logFile).Append("\" ");
+
+					try
+					{
+						StartProcess(serverExe, runtimeDir, arguments.ToString());
+						await WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
+						return;
+					}
+					catch (OperationCanceledException)
+					{
+						throw;
+					}
+					catch (Exception ex)
+					{
+						lastError = ex;
+						if (isGpu && usedCache)
+						{
+							InvalidateGpuCache();
+							usedCache = false;
+						}
+						if (!isGpu)
+						{
+							throw;
+						}
+					}
+				}
+			}
+			throw lastError ?? new InvalidOperationException("无法启动本地模型。");
+		}
+
+		private void StartProcess(string server, string workingDirectory, string arguments)
+		{
+			ProcessStartInfo startInfo = new ProcessStartInfo
+			{
+				FileName = server,
+				Arguments = arguments,
+				WorkingDirectory = workingDirectory,
+				UseShellExecute = false,
+				CreateNoWindow = true,
+				WindowStyle = ProcessWindowStyle.Hidden
+			};
+			// 禁用 Vulkan Cooperative Matrix，避免部分 NVIDIA/AMD 驱动在 Prefill 阶段出现数值精度损坏与读错 Token
+			startInfo.EnvironmentVariables["GGML_VK_DISABLE_COOPMAT"] = "1";
+			startInfo.EnvironmentVariables["GGML_VK_DISABLE_COOPMAT2"] = "1";
+			process = Process.Start(startInfo);
+			if (process == null)
+			{
+				throw new InvalidOperationException("无法启动本地模型进程。");
+			}
+			processJob.Assign(process);
+			string runDirectory = Path.Combine(root, "run");
+			Directory.CreateDirectory(runDirectory);
+			WritePidFile(Path.Combine(runDirectory, "server.pid"), process.Id);
+		}
+
+		private List<KeyValuePair<string, string>> DetectGpuCandidatesWithCache(string server, string workingDirectory, out bool fromCache)
+		{
+			fromCache = false;
+			string cachePath = Path.Combine(root, "run", "gpu-devices.cache");
+			string signature = BuildBinarySignature(server);
+			try
+			{
+				if (File.Exists(cachePath))
+				{
+					string[] lines = File.ReadAllLines(cachePath, Encoding.UTF8);
+					if (lines.Length >= 1 && string.Equals(lines[0], signature, StringComparison.Ordinal))
+					{
+						List<KeyValuePair<string, string>> cached = new List<KeyValuePair<string, string>>();
+						for (int i = 1; i < lines.Length; i++)
+						{
+							int tab = lines[i].IndexOf('\t');
+							if (tab > 0)
+							{
+								cached.Add(new KeyValuePair<string, string>(lines[i].Substring(0, tab), lines[i].Substring(tab + 1)));
+							}
+						}
+						fromCache = true;
+						return cached;
+					}
+				}
+			}
+			catch
+			{
+			}
+
+			List<KeyValuePair<string, string>> detected = DetectGpuCandidates(server, workingDirectory);
+			try
+			{
+				string runDir = Path.Combine(root, "run");
+				Directory.CreateDirectory(runDir);
+				List<string> outLines = new List<string>();
+				outLines.Add(signature);
+				foreach (KeyValuePair<string, string> item in detected)
+				{
+					outLines.Add(item.Key + "\t" + item.Value);
+				}
+				File.WriteAllLines(cachePath, outLines.ToArray(), new UTF8Encoding(false));
+			}
+			catch
+			{
+			}
+			return detected;
+		}
+
+		private void InvalidateGpuCache()
+		{
+			try
+			{
+				string cachePath = Path.Combine(root, "run", "gpu-devices.cache");
+				if (File.Exists(cachePath))
+				{
+					File.Delete(cachePath);
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private static string BuildBinarySignature(string serverPath)
+		{
+			try
+			{
+				FileInfo info = new FileInfo(serverPath);
+				return info.Length + "|" + info.LastWriteTimeUtc.Ticks + "|" + Environment.MachineName;
+			}
+			catch
+			{
+				return Environment.MachineName;
+			}
+		}
+
+		private static List<KeyValuePair<string, string>> DetectGpuCandidates(string server, string workingDirectory)
+		{
+			try
+			{
+				ProcessStartInfo startInfo = new ProcessStartInfo
+				{
+					FileName = server,
+					Arguments = "--list-devices",
+					WorkingDirectory = workingDirectory,
+					UseShellExecute = false,
+					CreateNoWindow = true,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true
+				};
+				using (Process probe = Process.Start(startInfo))
+				{
+					Task<string> outTask = probe.StandardOutput.ReadToEndAsync();
+					Task<string> errTask = probe.StandardError.ReadToEndAsync();
+					if (!probe.WaitForExit(30000))
+					{
+						probe.Kill();
+						return new List<KeyValuePair<string, string>>();
+					}
+					string output = outTask.GetAwaiter().GetResult() + "\n" + errTask.GetAwaiter().GetResult();
+					return probe.HasExited && probe.ExitCode == 0 ? SelectGpuCandidates(output) : new List<KeyValuePair<string, string>>();
+				}
+			}
+			catch
+			{
+				return new List<KeyValuePair<string, string>>();
+			}
+		}
+
+		internal static List<KeyValuePair<string, string>> SelectGpuCandidates(string output)
+		{
+			List<KeyValuePair<string, string>> nvidia = new List<KeyValuePair<string, string>>();
+			List<KeyValuePair<string, string>> amd = new List<KeyValuePair<string, string>>();
+			foreach (string line in (output ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+			{
+				int separator = line.IndexOf(':');
+				if (separator < 0 || !line.Substring(0, separator).Trim().StartsWith("Vulkan", StringComparison.Ordinal))
+				{
+					continue;
+				}
+				string id = line.Substring(0, separator).Trim();
+				if (line.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					nvidia.Add(new KeyValuePair<string, string>(id, "NVIDIA GPU"));
+				}
+				else if (line.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					amd.Add(new KeyValuePair<string, string>(id, "AMD GPU"));
+				}
+			}
+			nvidia.AddRange(amd);
+			return nvidia;
+		}
+
+		private async Task WaitUntilReadyAsync(CancellationToken cancellationToken)
+		{
+			using (HttpClient client = new HttpClient(new HttpClientHandler
+			{
+				UseProxy = false
+			}))
+			{
+				client.Timeout = TimeSpan.FromSeconds(2.0);
+				client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+				string endpoint = "http://127.0.0.1:" + port + "/health";
+				DateTime deadline = DateTime.UtcNow.AddMinutes(6.0);
+				int attempt = 0;
+				while (DateTime.UtcNow < deadline)
+				{
+					cancellationToken.ThrowIfCancellationRequested();
+					if (process == null || process.HasExited)
+					{
+						throw new InvalidOperationException("模型进程提前退出。请查看 logs\\llama.log。");
+					}
+					try
+					{
+						using (HttpResponseMessage httpResponseMessage = await client.GetAsync(endpoint).ConfigureAwait(false))
+						{
+							if (httpResponseMessage.IsSuccessStatusCode)
+							{
+								healthy = true;
+								return;
+							}
+						}
+					}
+					catch (HttpRequestException)
+					{
+					}
+					catch (TaskCanceledException)
+					{
+					}
+					attempt++;
+					int delayMs = (attempt <= 20) ? 50 : 150;
+					await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+				}
+			}
+			Stop();
+			throw new TimeoutException("模型加载超过 6 分钟，已停止。请检查内存和日志。");
+		}
+
+		private static string GenerateApiKey()
+		{
+			byte[] bytes = new byte[16];
+			using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+			{
+				rng.GetBytes(bytes);
+			}
+			StringBuilder sb = new StringBuilder(32);
+			for (int i = 0; i < bytes.Length; i++)
+			{
+				sb.Append(bytes[i].ToString("x2"));
+			}
+			return sb.ToString();
+		}
+
+		private static int FindAvailablePort(int preferred)
+		{
+			int num = ((preferred > 0 && preferred <= 65535) ? preferred : 18082);
+			for (int i = num; i <= Math.Min(65535, num + 100); i++)
+			{
+				TcpListener tcpListener = new TcpListener(IPAddress.Loopback, i);
+				try
+				{
+					tcpListener.Start();
+					return i;
+				}
+				catch (SocketException)
+				{
+				}
+				finally
+				{
+					tcpListener.Stop();
+				}
+			}
+			throw new InvalidOperationException("没有可用的本机模型端口，请关闭不再使用的模型程序后重试。");
+		}
+
+		public void Stop()
+		{
+			activeMode = null;
+			healthy = false;
+			if (process == null)
+			{
+				return;
+			}
+			try
+			{
+				if (!process.HasExited)
+				{
+					process.Kill();
+					process.WaitForExit(5000);
+				}
+			}
+			catch
+			{
+			}
+			finally
+			{
+				process.Dispose();
+				process = null;
+				string path = Path.Combine(root, "run", "server.pid");
+				if (File.Exists(path))
+				{
+					try
+					{
+						File.Delete(path);
+					}
+					catch
+					{
+					}
+				}
+			}
+		}
+
+		private static void WritePidFile(string path, int pid)
+		{
+			for (int i = 0; i < 20; i++)
+			{
+				try
+				{
+					File.WriteAllText(path, pid.ToString());
+					break;
+				}
+				catch (IOException)
+				{
+					Thread.Sleep(100);
+				}
+			}
+		}
+
+		public void Dispose()
+		{
+			if (!disposed)
+			{
+				disposed = true;
+				Stop();
+				processJob.Dispose();
+			}
+		}
+	}
+}

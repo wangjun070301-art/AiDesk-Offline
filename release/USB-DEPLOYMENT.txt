@@ -1,0 +1,23 @@
+AiDesk U 盘部署
+
+准备：Windows 10/11 x64，U 盘至少 16 GB 可用空间；系统临时目录还需约 6 GB 空间。
+
+只复制本目录中的以下文件到 U 盘根目录，保持文件名不变（不包含 AiDesk-MinerU-Compact 子目录）：
+  一键部署离线助手.cmd
+  Deploy-AiDesk.ps1
+  deployment-manifest.json
+  AiDesk-Base.7z.001
+  AiDesk-Base.7z.002
+  aidesk-update.zip
+  7za.exe
+
+双击“一键部署离线助手.cmd”，完成后运行 AiDesk-MinerU-Compact\START.cmd。
+所有分卷均小于 4 GB，可存入 FAT32。不要只复制其中一个分卷。
+部署需要约 13 GB 临时及目标空间。首次需要联网；所需工具随包提供，也可断网重试。
+
+运行后完全离线，无需安装 Python、Office、7-Zip 或 NVIDIA CUDA。
+自动优先 NVIDIA GPU，其次 AMD GPU，不可用时使用 CPU。
+目标电脑需要支持 Vulkan 的显卡驱动；驱动不可用时自动回退 CPU。
+
+校验：deployment-manifest.json 固定了每个分卷、补丁及原模型的 SHA-256。
+开发目录中的 backups 是旧版回退，不要复制到 U 盘。

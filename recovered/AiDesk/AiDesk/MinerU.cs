@@ -1,0 +1,818 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Packaging;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Xml;
+
+namespace AiDesk
+{
+	internal static class MinerU
+	{
+		private const string CacheVersion = "v2";
+
+		private static readonly object OcrServerLock = new object();
+		private static Process ocrServerProcess;
+		private static ProcessJob ocrServerJob;
+		private static int ocrServerPort;
+		private static string ocrServerToken;
+
+		public static bool Available(string root)
+		{
+			if (File.Exists(Path.Combine(root, "runtime", "mineru", "python", "python.exe")))
+			{
+				return Directory.Exists(Path.Combine(root, "runtime", "mineru", "models", "models", "OCR", "paddleocr_torch"));
+			}
+			return false;
+		}
+
+		public static void Shutdown()
+		{
+			lock (OcrServerLock)
+			{
+				try
+				{
+					if (ocrServerProcess != null && !ocrServerProcess.HasExited)
+					{
+						ocrServerProcess.Kill();
+						ocrServerProcess.WaitForExit(3000);
+					}
+				}
+				catch
+				{
+				}
+				finally
+				{
+					if (ocrServerProcess != null)
+					{
+						ocrServerProcess.Dispose();
+						ocrServerProcess = null;
+					}
+					if (ocrServerJob != null)
+					{
+						ocrServerJob.Dispose();
+						ocrServerJob = null;
+					}
+				}
+			}
+		}
+
+		public static string ConvertToMarkdown(string root, string path, CancellationToken token)
+		{
+			if (!File.Exists(path))
+			{
+				throw new FileNotFoundException("待识别的文件不存在。", path);
+			}
+			if (new FileInfo(path).Length > 52428800)
+			{
+				throw new InvalidOperationException("单个图片或 PDF 不能超过 50MB。");
+			}
+
+			string extension = (Path.GetExtension(path) ?? "").ToLowerInvariant();
+			string cacheKey = ComputeFileHash(path);
+			string cached = TryReadCache(root, cacheKey);
+			if (!string.IsNullOrEmpty(cached))
+			{
+				return cached;
+			}
+
+			// 快路径 1：纯文字/表格/代码 .docx 直接用 .NET 原生 OpenXML 解析（带段落编号，支持模型直接修改）
+			if (extension == ".docx")
+			{
+				string indexedDocx = OfficeSuite.ReadDocxIndexed(path);
+				if (!string.IsNullOrWhiteSpace(indexedDocx))
+				{
+					TryWriteCache(root, cacheKey, indexedDocx);
+					return indexedDocx;
+				}
+				string fastDocx = TryExtractDocxFast(path);
+				if (!string.IsNullOrWhiteSpace(fastDocx))
+				{
+					TryWriteCache(root, cacheKey, fastDocx);
+					return fastDocx;
+				}
+			}
+
+			// 快路径 1.5：Excel (.xlsx/.xls) 与 PowerPoint (.pptx/.ppt) 直接走 OfficeSuite 解析
+			if (extension == ".xlsx" || extension == ".xls" || extension == ".pptx" || extension == ".ppt")
+			{
+				string officeMd = OfficeSuite.ExtractToMarkdown(root, path, token);
+				if (!string.IsNullOrWhiteSpace(officeMd))
+				{
+					TryWriteCache(root, cacheKey, officeMd);
+					return officeMd;
+				}
+			}
+
+			// 快路径 2：图片优先走常驻轻量 PaddleOCR 微服（第 2 张起 ~150ms 秒出）
+			if (IsImageExtension(extension) && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AIDESK_FORCE_MINERU")))
+			{
+				string fastImg = TryOcrViaResidentServer(root, path, token);
+				if (!string.IsNullOrWhiteSpace(fastImg))
+				{
+					TryWriteCache(root, cacheKey, fastImg);
+					return fastImg;
+				}
+			}
+
+			string runtimeDir = Path.Combine(root, "runtime", "mineru");
+			string pythonExe = Path.Combine(runtimeDir, "python", "python.exe");
+			string modelsDir = Path.Combine(runtimeDir, "models");
+			if (!File.Exists(pythonExe) || !Directory.Exists(modelsDir))
+			{
+				throw new InvalidOperationException("MinerU 运行环境不完整，请保留整个 runtime 目录。");
+			}
+			string workDir = Path.Combine(root, "data", "mineru", Guid.NewGuid().ToString("N"));
+			Directory.CreateDirectory(workDir);
+			string fileNameWithoutExtension = Path.GetFileNameWithoutExtension(path);
+			try
+			{
+				if (extension == ".docx" || extension == ".doc")
+				{
+					path = ConvertWord(root, path, workDir, token);
+				}
+				else if (!IsImageOrPdf(extension))
+				{
+					throw new InvalidOperationException("MinerU 仅处理图片、PDF 和 Word 文档。");
+				}
+				string ftLangDir = ResolveLanguageModelDir(runtimeDir);
+				string mineruConfigPath = Path.Combine(workDir, "mineru.json");
+				File.WriteAllText(mineruConfigPath, new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
+				{
+					"models-dir",
+					new Dictionary<string, object> { { "pipeline", modelsDir } }
+				} }), new UTF8Encoding(false));
+				ProcessStartInfo startInfo = new ProcessStartInfo();
+				startInfo.FileName = pythonExe;
+				startInfo.Arguments = Quote(Path.Combine(runtimeDir, "offline_bootstrap.py")) + " -p " + Quote(path) + " -o " + Quote(workDir) + " -b pipeline -d cpu --source local -l ch --f_draw_layout_bbox false --f_draw_span_bbox false --f_dump_orig_pdf false --f_dump_middle_json false --f_dump_model_output false --f_dump_content_list false";
+				ConfigurePythonEnv(startInfo, runtimeDir, workDir, ftLangDir, mineruConfigPath);
+				using (ProcessJob job = new ProcessJob())
+				{
+					Process process = Process.Start(startInfo);
+					try
+					{
+						if (process == null)
+						{
+							throw new InvalidOperationException("MinerU 启动失败。");
+						}
+						job.Assign(process);
+						Task<string> stderrTask = process.StandardError.ReadToEndAsync();
+						Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
+						using (token.Register(delegate
+						{
+							Kill(process);
+						}))
+						{
+							process.WaitForExit();
+						}
+						token.ThrowIfCancellationRequested();
+						string stderr = stderrTask.GetAwaiter().GetResult().Trim();
+						stdoutTask.GetAwaiter().GetResult();
+						if (process.ExitCode != 0)
+						{
+							throw new InvalidOperationException("MinerU 识别失败：" + stderr);
+						}
+						string mdPath = Path.Combine(workDir, fileNameWithoutExtension, "auto", fileNameWithoutExtension + ".md");
+						if (!File.Exists(mdPath))
+						{
+							throw new InvalidOperationException("MinerU 没有生成 Markdown：" + stderr);
+						}
+						string markdown = File.ReadAllText(mdPath, Encoding.UTF8).Trim();
+						if (markdown.Length == 0)
+						{
+							throw new InvalidOperationException("没有识别到可读文字，请换一张更清晰的图片或 PDF。");
+						}
+						TryWriteCache(root, cacheKey, markdown);
+						return markdown;
+					}
+					finally
+					{
+						if (process != null)
+						{
+							((IDisposable)process).Dispose();
+						}
+					}
+				}
+			}
+			finally
+			{
+				TryDelete(workDir);
+			}
+		}
+
+		private static string TryOcrViaResidentServer(string root, string imagePath, CancellationToken token)
+		{
+			try
+			{
+				int port;
+				string authToken;
+				if (!EnsureOcrServerRunning(root, token, out port, out authToken))
+				{
+					return null;
+				}
+				using (HttpClient client = new HttpClient(new HttpClientHandler { UseProxy = false }))
+				{
+					client.Timeout = TimeSpan.FromSeconds(30);
+					client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", authToken);
+					JavaScriptSerializer ser = new JavaScriptSerializer();
+					string bodyJson = ser.Serialize(new Dictionary<string, object> { { "path", imagePath } });
+					using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + port + "/ocr"))
+					{
+						req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
+						using (token.Register(delegate { client.CancelPendingRequests(); }))
+						{
+							HttpResponseMessage resp = client.SendAsync(req, token).GetAwaiter().GetResult();
+							if (!resp.IsSuccessStatusCode)
+							{
+								return null;
+							}
+							string respJson = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+							Dictionary<string, object> dict = ser.DeserializeObject(respJson) as Dictionary<string, object>;
+							object textObj;
+							if (dict != null && dict.TryGetValue("text", out textObj) && textObj != null)
+							{
+								string txt = textObj.ToString().Trim();
+								return txt.Length > 0 ? txt : null;
+							}
+						}
+					}
+				}
+			}
+			catch (OperationCanceledException)
+			{
+				throw;
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		private static bool EnsureOcrServerRunning(string root, CancellationToken token, out int port, out string authToken)
+		{
+			lock (OcrServerLock)
+			{
+				if (ocrServerProcess != null && !ocrServerProcess.HasExited)
+				{
+					port = ocrServerPort;
+					authToken = ocrServerToken;
+					return true;
+				}
+				ShutdownUnlocked();
+				string runtimeDir = Path.Combine(root, "runtime", "mineru");
+				string pythonExe = Path.Combine(runtimeDir, "python", "python.exe");
+				string bootstrap = Path.Combine(runtimeDir, "offline_bootstrap.py");
+				if (!File.Exists(pythonExe) || !File.Exists(bootstrap))
+				{
+					port = 0;
+					authToken = null;
+					return false;
+				}
+				string workDir = Path.Combine(root, "data", "ocr-server");
+				Directory.CreateDirectory(workDir);
+				string modelsDir = Path.Combine(runtimeDir, "models");
+				string mineruConfigPath = Path.Combine(workDir, "mineru.json");
+				File.WriteAllText(mineruConfigPath, new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
+				{
+					"models-dir",
+					new Dictionary<string, object> { { "pipeline", modelsDir } }
+				} }), new UTF8Encoding(false));
+				string ftLangDir = ResolveLanguageModelDir(runtimeDir);
+				port = FindFreePort(18280);
+				authToken = GenerateToken();
+
+				ProcessStartInfo startInfo = new ProcessStartInfo();
+				startInfo.FileName = pythonExe;
+				startInfo.Arguments = Quote(bootstrap) + " --ocr-server --port " + port + " --token " + authToken;
+				ConfigurePythonEnv(startInfo, runtimeDir, workDir, ftLangDir, mineruConfigPath);
+				startInfo.RedirectStandardOutput = false;
+				startInfo.RedirectStandardError = false;
+
+				ocrServerJob = new ProcessJob();
+				ocrServerProcess = Process.Start(startInfo);
+				if (ocrServerProcess == null)
+				{
+					port = 0;
+					authToken = null;
+					return false;
+				}
+				ocrServerJob.Assign(ocrServerProcess);
+				ocrServerPort = port;
+				ocrServerToken = authToken;
+			}
+
+			using (HttpClient client = new HttpClient(new HttpClientHandler { UseProxy = false }))
+			{
+				client.Timeout = TimeSpan.FromSeconds(1.5);
+				client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", authToken);
+				DateTime deadline = DateTime.UtcNow.AddSeconds(25);
+				while (DateTime.UtcNow < deadline)
+				{
+					token.ThrowIfCancellationRequested();
+					if (ocrServerProcess == null || ocrServerProcess.HasExited)
+					{
+						return false;
+					}
+					try
+					{
+						HttpResponseMessage resp = client.GetAsync("http://127.0.0.1:" + port + "/health", token).GetAwaiter().GetResult();
+						if (resp.IsSuccessStatusCode)
+						{
+							return true;
+						}
+					}
+					catch
+					{
+					}
+					Thread.Sleep(80);
+				}
+			}
+			return false;
+		}
+
+		private static void ShutdownUnlocked()
+		{
+			try
+			{
+				if (ocrServerProcess != null && !ocrServerProcess.HasExited)
+				{
+					ocrServerProcess.Kill();
+					ocrServerProcess.WaitForExit(2000);
+				}
+			}
+			catch
+			{
+			}
+			if (ocrServerProcess != null)
+			{
+				ocrServerProcess.Dispose();
+				ocrServerProcess = null;
+			}
+			if (ocrServerJob != null)
+			{
+				ocrServerJob.Dispose();
+				ocrServerJob = null;
+			}
+		}
+
+		private static void ConfigurePythonEnv(ProcessStartInfo startInfo, string runtimeDir, string workDir, string ftLangDir, string mineruConfigPath)
+		{
+			startInfo.WorkingDirectory = runtimeDir;
+			startInfo.UseShellExecute = false;
+			startInfo.CreateNoWindow = true;
+			startInfo.RedirectStandardOutput = true;
+			startInfo.RedirectStandardError = true;
+			if (!string.IsNullOrEmpty(mineruConfigPath))
+			{
+				Set(startInfo, "MINERU_TOOLS_CONFIG_JSON", mineruConfigPath);
+			}
+			Set(startInfo, "MINERU_MODEL_SOURCE", "local");
+			Set(startInfo, "MINERU_VIRTUAL_VRAM_SIZE", "1");
+			Set(startInfo, "MINERU_DEVICE_MODE", "cpu");
+			Set(startInfo, "HF_HUB_OFFLINE", "1");
+			Set(startInfo, "TRANSFORMERS_OFFLINE", "1");
+			Set(startInfo, "HF_HUB_DISABLE_TELEMETRY", "1");
+			Set(startInfo, "DO_NOT_TRACK", "1");
+			Set(startInfo, "NO_ALBUMENTATIONS_UPDATE", "1");
+			Set(startInfo, "PYTHONUTF8", "1");
+			Set(startInfo, "PYTHONDONTWRITEBYTECODE", "1");
+			Set(startInfo, "TEMP", workDir);
+			Set(startInfo, "TMP", workDir);
+			Set(startInfo, "HOME", workDir);
+			Set(startInfo, "USERPROFILE", workDir);
+			Set(startInfo, "XDG_CACHE_HOME", Path.Combine(workDir, "cache"));
+			Set(startInfo, "FTLANG_CACHE", ftLangDir);
+			Set(startInfo, "YOLO_CONFIG_DIR", Path.Combine(workDir, "ultralytics"));
+			Set(startInfo, "PATH", Path.Combine(runtimeDir, "python") + ";" + Path.Combine(runtimeDir, "python", "Scripts") + ";" + Path.Combine(runtimeDir, "python", "Library", "bin") + ";C:\\Windows\\System32;C:\\Windows");
+			Set(startInfo, "PYTHONPATH", runtimeDir + ";" + Path.Combine(runtimeDir, "python", "Lib", "site-packages"));
+		}
+
+		private static int FindFreePort(int preferred)
+		{
+			for (int p = preferred; p < preferred + 100; p++)
+			{
+				TcpListener listener = new TcpListener(IPAddress.Loopback, p);
+				try
+				{
+					listener.Start();
+					return p;
+				}
+				catch (SocketException)
+				{
+				}
+				finally
+				{
+					listener.Stop();
+				}
+			}
+			return preferred;
+		}
+
+		private static string GenerateToken()
+		{
+			byte[] bytes = new byte[16];
+			using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+			{
+				rng.GetBytes(bytes);
+			}
+			StringBuilder sb = new StringBuilder(32);
+			for (int i = 0; i < bytes.Length; i++)
+			{
+				sb.Append(bytes[i].ToString("x2"));
+			}
+			return sb.ToString();
+		}
+
+		/// <summary>
+		/// 纯 C# 零外部依赖解析 .docx。若检测到嵌入图片、数学公式或嵌入式对象，返回 null 自动回退到 LibreOffice + MinerU。
+		/// </summary>
+		internal static string TryExtractDocxFast(string docxPath)
+		{
+			try
+			{
+				using (Package package = Package.Open(docxPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+				{
+					foreach (PackagePart part in package.GetParts())
+					{
+						string uri = part.Uri.ToString();
+						if (uri.StartsWith("/word/media/", StringComparison.OrdinalIgnoreCase) ||
+							uri.StartsWith("/word/embeddings/", StringComparison.OrdinalIgnoreCase))
+						{
+							return null;
+						}
+					}
+					Uri docUri = new Uri("/word/document.xml", UriKind.Relative);
+					if (!package.PartExists(docUri))
+					{
+						return null;
+					}
+					PackagePart docPart = package.GetPart(docUri);
+					XmlDocument xml = new XmlDocument();
+					xml.XmlResolver = null;
+					using (Stream stream = docPart.GetStream(FileMode.Open, FileAccess.Read))
+					{
+						xml.Load(stream);
+					}
+					if (xml.GetElementsByTagName("oMath", "http://schemas.openxmlformats.org/officeDocument/2006/math").Count > 0 ||
+						xml.GetElementsByTagName("oMathPara", "http://schemas.openxmlformats.org/officeDocument/2006/math").Count > 0 ||
+						xml.GetElementsByTagName("drawing", "http://schemas.openxmlformats.org/wordprocessingml/2006/main").Count > 0 ||
+						xml.GetElementsByTagName("pict", "http://schemas.openxmlformats.org/wordprocessingml/2006/main").Count > 0)
+					{
+						return null;
+					}
+					XmlNamespaceManager ns = new XmlNamespaceManager(xml.NameTable);
+					ns.AddNamespace("w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main");
+					XmlNode body = xml.SelectSingleNode("/w:document/w:body", ns);
+					if (body == null)
+					{
+						return null;
+					}
+					StringBuilder sb = new StringBuilder();
+					foreach (XmlNode child in body.ChildNodes)
+					{
+						if (child.LocalName == "p")
+						{
+							string line = ExtractParagraphText(child, ns);
+							if (!string.IsNullOrWhiteSpace(line))
+							{
+								sb.AppendLine(line);
+							}
+						}
+						else if (child.LocalName == "tbl")
+						{
+							string tableMd = ExtractTableMarkdown(child, ns);
+							if (!string.IsNullOrWhiteSpace(tableMd))
+							{
+								sb.AppendLine();
+								sb.AppendLine(tableMd);
+							}
+						}
+					}
+					string result = sb.ToString().Trim();
+					return result.Length > 0 ? result : null;
+				}
+			}
+			catch
+			{
+				return null;
+			}
+		}
+
+		private static string ExtractParagraphText(XmlNode paragraph, XmlNamespaceManager ns)
+		{
+			StringBuilder sb = new StringBuilder();
+			XmlNode styleNode = paragraph.SelectSingleNode("w:pPr/w:pStyle", ns);
+			string prefix = "";
+			if (styleNode != null && styleNode.Attributes != null)
+			{
+				XmlAttribute valAttr = styleNode.Attributes["w:val"] ?? styleNode.Attributes["val"];
+				if (valAttr != null)
+				{
+					string style = valAttr.Value ?? "";
+					if (style.StartsWith("Heading", StringComparison.OrdinalIgnoreCase) && style.Length > 7)
+					{
+						int level;
+						if (int.TryParse(style.Substring(7), out level) && level >= 1 && level <= 6)
+						{
+							prefix = new string('#', level) + " ";
+						}
+					}
+				}
+			}
+			XmlNodeList nodes = paragraph.SelectNodes(".//w:t | .//w:tab | .//w:br", ns);
+			if (nodes != null)
+			{
+				foreach (XmlNode node in nodes)
+				{
+					if (node.LocalName == "t")
+					{
+						sb.Append(node.InnerText);
+					}
+					else if (node.LocalName == "tab")
+					{
+						sb.Append('\t');
+					}
+					else if (node.LocalName == "br")
+					{
+						sb.Append('\n');
+					}
+				}
+			}
+			string text = sb.ToString().Trim();
+			return text.Length > 0 ? (prefix + text) : "";
+		}
+
+		private static string ExtractTableMarkdown(XmlNode table, XmlNamespaceManager ns)
+		{
+			XmlNodeList rows = table.SelectNodes("w:tr", ns);
+			if (rows == null || rows.Count == 0)
+			{
+				return "";
+			}
+			StringBuilder sb = new StringBuilder();
+			bool headerDone = false;
+			foreach (XmlNode row in rows)
+			{
+				XmlNodeList cells = row.SelectNodes("w:tc", ns);
+				if (cells == null || cells.Count == 0)
+				{
+					continue;
+				}
+				sb.Append('|');
+				for (int i = 0; i < cells.Count; i++)
+				{
+					StringBuilder cellText = new StringBuilder();
+					XmlNodeList ps = cells[i].SelectNodes("w:p", ns);
+					if (ps != null)
+					{
+						foreach (XmlNode p in ps)
+						{
+							string t = ExtractParagraphText(p, ns);
+							if (t.Length > 0)
+							{
+								if (cellText.Length > 0)
+								{
+									cellText.Append(' ');
+								}
+								cellText.Append(t.Replace("|", "\\|").Replace("\r", "").Replace("\n", " "));
+							}
+						}
+					}
+					sb.Append(' ').Append(cellText.ToString()).Append(" |");
+				}
+				sb.AppendLine();
+				if (!headerDone)
+				{
+					sb.Append('|');
+					for (int i = 0; i < cells.Count; i++)
+					{
+						sb.Append(" --- |");
+					}
+					sb.AppendLine();
+					headerDone = true;
+				}
+			}
+			return sb.ToString().Trim();
+		}
+
+		private static string ComputeFileHash(string path)
+		{
+			try
+			{
+				using (SHA256 sha = SHA256.Create())
+				using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+				{
+					byte[] hash = sha.ComputeHash(fs);
+					StringBuilder sb = new StringBuilder(hash.Length * 2);
+					for (int i = 0; i < hash.Length; i++)
+					{
+						sb.Append(hash[i].ToString("x2"));
+					}
+					return sb.ToString();
+				}
+			}
+			catch
+			{
+				return null;
+			}
+		}
+
+		private static string TryReadCache(string root, string hash)
+		{
+			if (string.IsNullOrEmpty(hash))
+			{
+				return null;
+			}
+			try
+			{
+				string cacheFile = Path.Combine(root, "data", "ocr-cache", CacheVersion + "-" + hash + ".md");
+				if (File.Exists(cacheFile))
+				{
+					string content = File.ReadAllText(cacheFile, Encoding.UTF8).Trim();
+					if (content.Length > 0)
+					{
+						return content;
+					}
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		private static void TryWriteCache(string root, string hash, string markdown)
+		{
+			if (string.IsNullOrEmpty(hash) || string.IsNullOrWhiteSpace(markdown))
+			{
+				return;
+			}
+			try
+			{
+				string cacheDir = Path.Combine(root, "data", "ocr-cache");
+				Directory.CreateDirectory(cacheDir);
+				string cacheFile = Path.Combine(cacheDir, CacheVersion + "-" + hash + ".md");
+				File.WriteAllText(cacheFile, markdown, new UTF8Encoding(false));
+			}
+			catch
+			{
+			}
+		}
+
+		private static string ResolveLanguageModelDir(string runtime)
+		{
+			string srcFile = Path.Combine(runtime, "python", "Lib", "site-packages", "fast_langdetect", "ft_detect", "resources", "lid.176.ftz");
+			if (!File.Exists(srcFile))
+			{
+				throw new InvalidOperationException("MinerU 语言识别模型不完整，请保留整个 runtime 目录。");
+			}
+			string cacheDir = Path.Combine(Path.GetTempPath(), "aidesk-ft-cache");
+			Directory.CreateDirectory(cacheDir);
+			string dstFile = Path.Combine(cacheDir, "lid.176.ftz");
+			if (!File.Exists(dstFile) || new FileInfo(dstFile).Length != new FileInfo(srcFile).Length)
+			{
+				File.Copy(srcFile, dstFile, true);
+			}
+			return cacheDir;
+		}
+
+		private static void Set(ProcessStartInfo start, string name, string value)
+		{
+			start.EnvironmentVariables[name] = value;
+		}
+
+		private static bool IsImageExtension(string ext)
+		{
+			switch (ext)
+			{
+			case ".png":
+			case ".jpg":
+			case ".jpeg":
+			case ".bmp":
+			case ".gif":
+			case ".webp":
+				return true;
+			default:
+				return false;
+			}
+		}
+
+		private static bool IsImageOrPdf(string extension)
+		{
+			string ext = (extension ?? "").ToLowerInvariant();
+			return IsImageExtension(ext) || ext == ".pdf";
+		}
+
+		private static string ConvertWord(string root, string path, string output, CancellationToken token)
+		{
+			string text = Path.Combine(root, "runtime", "libreoffice", "program");
+			string text2 = Path.Combine(text, "soffice.com");
+			if (!File.Exists(text2))
+			{
+				text2 = Path.Combine(text, "soffice.exe");
+			}
+			if (!File.Exists(text2))
+			{
+				throw new InvalidOperationException("缺少内置 Word 转换程序。");
+			}
+			string text3 = Path.Combine(output, "office-profile").Replace("\\", "/");
+			ProcessStartInfo processStartInfo = new ProcessStartInfo();
+			processStartInfo.FileName = text2;
+			processStartInfo.Arguments = "-env:UserInstallation=file:///" + text3 + " --headless --convert-to pdf --outdir " + Quote(output) + " " + Quote(path);
+			processStartInfo.WorkingDirectory = text;
+			processStartInfo.UseShellExecute = false;
+			processStartInfo.CreateNoWindow = true;
+			processStartInfo.RedirectStandardOutput = true;
+			processStartInfo.RedirectStandardError = true;
+			Set(processStartInfo, "TEMP", output);
+			Set(processStartInfo, "TMP", output);
+			Set(processStartInfo, "HOME", output);
+			Set(processStartInfo, "USERPROFILE", output);
+			Set(processStartInfo, "SAL_DISABLE_OPENCL", "1");
+			Set(processStartInfo, "SAL_USE_VCLPLUGIN", "svp");
+			using (ProcessJob job = new ProcessJob())
+			{
+				Process process = Process.Start(processStartInfo);
+				try
+				{
+					if (process == null)
+					{
+						throw new InvalidOperationException("Word 转换程序启动失败。");
+					}
+					job.Assign(process);
+					Task<string> task = process.StandardError.ReadToEndAsync();
+					Task<string> task2 = process.StandardOutput.ReadToEndAsync();
+					using (token.Register(delegate
+					{
+						Kill(process);
+					}))
+					{
+						process.WaitForExit();
+					}
+					token.ThrowIfCancellationRequested();
+					string text4 = (task2.GetAwaiter().GetResult() + "\r\n" + task.GetAwaiter().GetResult()).Trim();
+					string text5 = Path.Combine(output, Path.GetFileNameWithoutExtension(path) + ".pdf");
+					if (process.ExitCode != 0 || !File.Exists(text5))
+					{
+						throw new InvalidOperationException("Word 转 PDF 失败：" + text4);
+					}
+					return text5;
+				}
+				finally
+				{
+					if (process != null)
+					{
+						((IDisposable)process).Dispose();
+					}
+				}
+			}
+		}
+
+		private static string Quote(string value)
+		{
+			string input = Regex.Replace(value, "(\\\\*)\"", "$1$1\\\"");
+			return "\"" + Regex.Replace(input, "(\\\\+)$", "$1$1") + "\"";
+		}
+
+		private static void Kill(Process process)
+		{
+			try
+			{
+				if (!process.HasExited)
+				{
+					process.Kill();
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private static void TryDelete(string path)
+		{
+			try
+			{
+				if (Directory.Exists(path))
+				{
+					Directory.Delete(path, true);
+				}
+			}
+			catch (IOException)
+			{
+			}
+			catch (UnauthorizedAccessException)
+			{
+			}
+		}
+	}
+}

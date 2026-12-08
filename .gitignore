@@ -1,0 +1,27 @@
+# Large binaries, models, archives & runtime payloads (distributed via GitHub Releases)
+release/AiDesk-MinerU-Compact/
+release/AiDesk-Base.7z.*
+release/AiDesk-Portable.7z.*
+release/aidesk-update.zip
+release/7za.exe
+release/github-release-stage/
+
+# Build outputs & verification recordings
+recovered/AiDesk/AiDesk/bin/
+recovered/AiDesk/AiDesk/obj/
+recovered/AiDesk/FocusedTests.exe
+verification/
+_work/
+backups/
+.learnings/
+AiDesk测试题.docx
+*.gguf
+*.safetensors
+*.onnx
+*.bin
+*.mp4
+*.mkv
+*.log
+__pycache__/
+*.pyc
+.vs/

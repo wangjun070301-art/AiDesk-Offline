@@ -1,0 +1,234 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Packaging;
+using System.Text;
+using AiDesk;
+
+internal static class FocusedTests
+{
+    private static void Main()
+    {
+        try
+        {
+            TestGpuSelection();
+            TestPromptAndMultiTurn();
+            TestDocxFastPath();
+            TestMarkdownAndSessions();
+            TestOfficeSuite();
+            Console.WriteLine("All FocusedTests passed.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("FAIL: " + ex.GetType().FullName + ": " + ex.Message);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void TestGpuSelection()
+    {
+        var devices = LlamaService.SelectGpuCandidates(@"Available devices:
+  Vulkan0: AMD Radeon 780M Graphics (16278 MiB, 15464 MiB free)
+  Vulkan1: NVIDIA GeForce RTX 4060 Laptop GPU (7957 MiB, 7189 MiB free)
+");
+        Assert(devices.Count == 2, "Both supported GPU vendors must be considered");
+        Assert(devices[0].Key == "Vulkan1", "NVIDIA wins based on measured performance, not enumeration order");
+        Assert(devices[1].Key == "Vulkan0", "AMD remains available as fallback");
+        devices = LlamaService.SelectGpuCandidates("  Vulkan0: AMD Radeon Graphics\n");
+        Assert(devices.Count == 1 && devices[0].Key == "Vulkan0", "AMD-only computers must use AMD");
+        devices = LlamaService.SelectGpuCandidates("No GPU devices available");
+        Assert(devices.Count == 0, "Missing or unknown GPU devices must fall back to CPU");
+        Console.WriteLine("  [PASS] GPU selection & CPU fallback");
+    }
+
+    private static void TestPromptAndMultiTurn()
+    {
+        string strict = PromptComposer.SelectSystemInstruction(false, "只回复四个字：界面正常");
+        Assert(strict == PromptComposer.StrictFormatInstruction(), "Short strict format prompt must route to StrictFormatInstruction");
+        Assert(strict.IndexOf("/no_think", StringComparison.Ordinal) < 0, "Instructions must not contain /no_think");
+
+        string general = PromptComposer.SelectSystemInstruction(false, "今天天气真不错，聊聊人工智能的发展");
+        Assert(general == PromptComposer.GeneralInstruction(), "Normal chat must route to GeneralInstruction");
+
+        string withAttach = PromptComposer.SelectSystemInstruction(true, "请解答");
+        Assert(withAttach == PromptComposer.AnswerInstruction(), "Attachments with 解答 must use AnswerInstruction");
+
+        string docSum = PromptComposer.SelectSystemInstruction(true, "请帮我总结一下这份文档的核心内容");
+        Assert(docSum == PromptComposer.DocSummaryInstruction(), "Document summary must route to DocSummaryInstruction");
+
+        string officeEdit = PromptComposer.SelectSystemInstruction(true, "帮我修改这个 Word 文档的第2段");
+        Assert(officeEdit == PromptComposer.OfficeAgentInstruction(), "Office edit request must route to OfficeAgentInstruction");
+
+        string officeCreate = PromptComposer.SelectSystemInstruction(false, "帮我生成一份员工考勤表 Excel");
+        Assert(officeCreate == PromptComposer.OfficeAgentInstruction(), "Office create request must route to OfficeAgentInstruction");
+
+        string crawler = PromptComposer.SelectSystemInstruction(false, "写一个 Python 网页爬虫抓取新闻列表");
+        Assert(crawler == PromptComposer.CodingInstruction(), "Crawler request must route to CodingInstruction");
+
+        string codeFix = PromptComposer.SelectSystemInstruction(false, "这段代码报错 TypeError 帮我修复一下");
+        Assert(codeFix == PromptComposer.AnswerInstruction(), "Code fix must route to AnswerInstruction");
+
+        string cleaned = PromptComposer.CleanOcrText("A.200 OK B.301\n\n\n\nC.404");
+        Assert(cleaned.IndexOf("B. 301", StringComparison.Ordinal) >= 0 && cleaned.IndexOf("\n\n\n", StringComparison.Ordinal) < 0, "OCR cleaner must normalize spacing and blank lines");
+
+        var history = new List<StoredMessage>
+        {
+            new StoredMessage { Role = "assistant", Content = "孤立的旧回复" },
+            new StoredMessage { Role = "user", Content = "第一问" },
+            new StoredMessage { Role = "assistant", Content = "第一答" }
+        };
+        var messages = PromptComposer.BuildMessages(history, "第二问", 4000, general);
+        Assert(messages.Count == 4, "Standard multi-turn messages must keep system + user + assistant + current user");
+        Assert((string)messages[0]["role"] == "system", "Message 0 must be system");
+        Assert((string)messages[1]["role"] == "user" && (string)messages[1]["content"] == "第一问", "Leading orphan assistant must be stripped");
+        Assert((string)messages[2]["role"] == "assistant" && (string)messages[2]["content"] == "第一答", "History assistant preserved");
+        Assert((string)messages[3]["role"] == "user" && (string)messages[3]["content"] == "第二问", "Current user prompt last");
+        Console.WriteLine("  [PASS] Prompt routing & standard multi-turn messages");
+    }
+
+    private static void TestDocxFastPath()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "aidesk-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string textDocx = Path.Combine(tempDir, "sample.docx");
+            CreateTestDocx(textDocx, false);
+            string extracted = MinerU.TryExtractDocxFast(textDocx);
+            Assert(!string.IsNullOrEmpty(extracted), "Plain text .docx must succeed in fast path");
+            Assert(extracted.IndexOf("# 测试标题", StringComparison.Ordinal) >= 0, "Heading must map to Markdown");
+            Assert(extracted.IndexOf("Hello AiDesk", StringComparison.Ordinal) >= 0, "Paragraph text must be extracted");
+            Assert(extracted.IndexOf("| 列1 | 列2 |", StringComparison.Ordinal) >= 0, "Table must map to Markdown");
+
+            string imgDocx = Path.Combine(tempDir, "with-image.docx");
+            CreateTestDocx(imgDocx, true);
+            string fallback = MinerU.TryExtractDocxFast(imgDocx);
+            Assert(fallback == null, "Docx with embedded media must return null to fall back to MinerU");
+            Console.WriteLine("  [PASS] Docx native fast-path & media fallback");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private static void CreateTestDocx(string path, bool includeMedia)
+    {
+        using (Package pkg = Package.Open(path, FileMode.Create))
+        {
+            PackagePart docPart = pkg.CreatePart(new Uri("/word/document.xml", UriKind.Relative), "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
+            string xml = @"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>
+<w:document xmlns:w=""http://schemas.openxmlformats.org/wordprocessingml/2006/main"">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val=""Heading1""/></w:pPr><w:r><w:t>测试标题</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Hello AiDesk</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr><w:tc><w:p><w:r><w:t>列1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>列2</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>值A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>值B</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>";
+            byte[] bytes = Encoding.UTF8.GetBytes(xml);
+            using (Stream s = docPart.GetStream())
+            {
+                s.Write(bytes, 0, bytes.Length);
+            }
+            if (includeMedia)
+            {
+                PackagePart media = pkg.CreatePart(new Uri("/word/media/image1.png", UriKind.Relative), "image/png");
+                using (Stream ms = media.GetStream())
+                {
+                    ms.Write(new byte[] { 137, 80, 78, 71 }, 0, 4);
+                }
+            }
+        }
+    }
+
+    private static void TestMarkdownAndSessions()
+    {
+        var method = typeof(ChatMessageView).GetMethod("ParseInlineMarkdown", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+        object[] args = new object[] { "### 标题\n这是**加粗**和`代码`测试", null };
+        string display = (string)method.Invoke(null, args);
+        Assert(display == "标题\n这是加粗和代码测试", "Markdown symbols must be stripped cleanly");
+
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "aidesk-sess-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpRoot);
+        try
+        {
+            var conv = new StoredConversation();
+            conv.Messages.Add(new StoredMessage { Role = "user", Content = "第一条测试问题" });
+            conv.Messages.Add(new StoredMessage { Role = "assistant", Content = "第一条测试回答" });
+            ConversationStore.Save(tmpRoot, conv);
+            var list = ConversationStore.ListSessions(tmpRoot);
+            Assert(list.Count == 1 && list[0].Title == "第一条测试问题", "Session must persist and derive title");
+            string md = ConversationStore.ExportMarkdown(list[0]);
+            Assert(md.IndexOf("## 你", StringComparison.Ordinal) >= 0 && md.IndexOf("第一条测试回答", StringComparison.Ordinal) >= 0, "Markdown export must contain messages");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpRoot, true); } catch { }
+        }
+        Console.WriteLine("  [PASS] Rich Markdown parsing & multi-session store");
+    }
+
+    private static void TestOfficeSuite()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "aidesk-office-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            // 1. Word 导出与回读
+            string docxPath = Path.Combine(tmpDir, "out.docx");
+            OfficeSuite.ExportMarkdownToDocx("测试报告", "## 第一部分\n包含**加粗**和`code`\n\n| 姓名 | 分数 |\n| --- | --- |\n| 张三 | 95 |", docxPath);
+            string docxRead = MinerU.TryExtractDocxFast(docxPath);
+            Assert(!string.IsNullOrEmpty(docxRead) && docxRead.IndexOf("张三", StringComparison.Ordinal) >= 0, "Word export/read roundtrip failed");
+
+            // 2. Excel 写入（含公式）与回读
+            string xlsxPath = Path.Combine(tmpDir, "out.xlsx");
+            var rows = new List<List<string>>
+            {
+                new List<string> { "项目", "金额" },
+                new List<string> { "显卡", "2500" },
+                new List<string> { "内存", "500" },
+                new List<string> { "合计", "=SUM(B2:B3)" }
+            };
+            OfficeSuite.WriteSimpleXlsx(xlsxPath, "预算表", rows);
+            string xlsxRead = OfficeSuite.ReadXlsxAsMarkdown(xlsxPath);
+            Assert(xlsxRead.IndexOf("预算表", StringComparison.Ordinal) >= 0 && xlsxRead.IndexOf("=SUM(B2:B3)", StringComparison.Ordinal) >= 0, "Excel export/read roundtrip failed");
+
+            // 3. PowerPoint 生成与回读
+            string pptxPath = Path.Combine(tmpDir, "out.pptx");
+            OfficeSuite.ExportOutlineToPptx("离线助手汇报", "## 核心优势\n- 极速本地推理\n- 完整 Office 支持\n## 部署方式\n- 单文件 U 盘免安装", pptxPath);
+            string pptxRead = OfficeSuite.ReadPptxAsMarkdown(pptxPath);
+            Assert(pptxRead.IndexOf("核心优势", StringComparison.Ordinal) >= 0 && pptxRead.IndexOf("部署方式", StringComparison.Ordinal) >= 0, "PowerPoint export/read roundtrip failed");
+
+            // 4. 模型动作自动执行器闭环测试（edit_docx / edit_xlsx / edit_pptx / create_*）
+            string actionResp = "已按要求修改 Word、Excel 和 PPT：\n" +
+                "<office_action>{\"action\":\"edit_docx\",\"edits\":[{\"paragraph\":2,\"mode\":\"replace\",\"text\":\"这是AI改写后的第二段\"}],\"append\":[\"这是AI追加的结论\"]}</office_action>\n" +
+                "<office_action>{\"action\":\"edit_xlsx\",\"cells\":[{\"sheet\":\"预算表\",\"cell\":\"C1\",\"value\":\"备注\"},{\"sheet\":\"预算表\",\"cell\":\"C2\",\"value\":\"核心硬件\"}]}</office_action>\n" +
+                "<office_action>{\"action\":\"edit_pptx\",\"edits\":[{\"slide\":2,\"box\":1,\"text\":\"全新硬件优势\"}],\"add_slides\":[{\"title\":\"AI新增总结页\",\"bullets\":[\"自动修改成功\",\"支持公式与排版\"]}]}</office_action>";
+            List<string> outFiles;
+            string cleanedResp = OfficeSuite.ProcessModelResponseActions(tmpDir, actionResp, new string[] { docxPath, xlsxPath, pptxPath }, out outFiles);
+            Assert(outFiles.Count == 3, "All 3 Office edit actions must succeed, got " + outFiles.Count);
+            Assert(cleanedResp.IndexOf("已生成/更新 Office 文件", StringComparison.Ordinal) >= 0, "Receipt must be shown");
+
+            string editedDocx = OfficeSuite.ReadDocxIndexed(outFiles[0]);
+            Assert(editedDocx.IndexOf("这是AI改写后的第二段", StringComparison.Ordinal) >= 0 && editedDocx.IndexOf("这是AI追加的结论", StringComparison.Ordinal) >= 0, "Edited docx must reflect changes");
+            string editedXlsx = OfficeSuite.ReadXlsxAsMarkdown(outFiles[1]);
+            Assert(editedXlsx.IndexOf("核心硬件", StringComparison.Ordinal) >= 0 && editedXlsx.IndexOf("2500", StringComparison.Ordinal) >= 0, "Edited xlsx must preserve old cells and apply new ones");
+            string editedPptx = OfficeSuite.ReadPptxAsMarkdown(outFiles[2]);
+            Assert(editedPptx.IndexOf("全新硬件优势", StringComparison.Ordinal) >= 0 && editedPptx.IndexOf("AI新增总结页", StringComparison.Ordinal) >= 0, "Edited pptx must update existing slide and add new slide");
+
+            Console.WriteLine("  [PASS] Office suite (Word/Excel/PPT) read, patch & model-action export");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+}
