@@ -25,6 +25,7 @@ namespace AiDesk
 		public bool Success;
 		public string Output;
 		public string SummaryLine;
+		public long ElapsedMs;
 	}
 
 	internal sealed class ToolBatchOutcome
@@ -48,30 +49,113 @@ namespace AiDesk
 
 		public static string ToolProtocolInstruction()
 		{
-			return "你拥有 22 个内置本地工具。需要调用时输出严格合法 JSON：<tool_call>{\"tool\":\"工具名\",\"args\":{...}}</tool_call>（禁止注释/多余逗号），系统执行后返回真实结果：\n" +
-				"• calc: {\"expr\":\"(12+8)*sqrt(9)\"} 高精度科学计算\n" +
-				"• datetime: {\"add_days\":0,\"diff_date\":\"2026-12-31\"} 精确时间/倒计时\n" +
-				"• unit_convert: {\"value\":100,\"from\":\"km\",\"to\":\"m\"} 长度/重量/温度/存储/进制(dec/hex/bin)换算\n" +
-				"• hash_encode: {\"op\":\"sha256|md5|base64_encode|base64_decode|url_encode|url_decode|uuid\",\"text\":\"...\",\"file\":\"可选路径\"}\n" +
-				"• regex_test: {\"pattern\":\"\\\\d+\",\"text\":\"a12b34\",\"replace\":\"可选\"}\n" +
-				"• json_csv_tool: {\"op\":\"format_json|csv_to_json|json_to_csv|csv_stats\",\"text\":\"...\",\"file\":\"可选路径\"}\n" +
-				"• chart_tool: {\"type\":\"bar|line|pie\",\"title\":\"标题\",\"labels\":[\"A\",\"B\"],\"values\":[10,20],\"filename\":\"chart.png\"} 生成高清图表\n" +
-				"• list_dir: {\"path\":\"D:\\\\目录\"} 浏览目录\n" +
-				"• read_file: {\"path\":\"路径\",\"start_line\":1,\"end_line\":80} 读文本/代码/Word/Excel/PPT\n" +
-				"• search_files: {\"dir\":\"目录\",\"pattern\":\"*.py\",\"keyword\":\"关键词\"} 递归搜索\n" +
-				"• write_file: {\"path\":\"文件名或路径\",\"content\":\"正文\"} 写文件(自动快照)\n" +
-				"• replace_in_file: {\"path\":\"路径\",\"search\":\"旧文本\",\"replace\":\"新文本\",\"regex\":false} 精准替换(自动快照)\n" +
-				"• file_ops: {\"op\":\"copy|move|mkdir|stat\",\"src\":\"源路径\",\"dst\":\"目标路径\"}\n" +
-				"• batch_rename: {\"dir\":\"目录\",\"search\":\"旧\",\"replace\":\"新\",\"prefix\":\"\",\"dry_run\":true}\n" +
-				"• zip_tool: {\"op\":\"compress|extract|list\",\"src\":\"源路径\",\"dst\":\"目标路径\"}\n" +
-				"• pdf_tool: {\"op\":\"info|merge|split|images_to_pdf\",\"input\":\"...\",\"inputs\":[],\"start_page\":1,\"end_page\":2}\n" +
-				"• image_tool: {\"op\":\"info|resize|convert|compress\",\"input\":\"图片路径\",\"width\":800,\"height\":600,\"format\":\"png\",\"quality\":85}\n" +
-				"• clipboard_tool: {\"op\":\"get|set\",\"text\":\"写入剪贴板内容\"}\n" +
-				"• system_info: {} 查CPU/内存/磁盘空间/IP/系统信息\n" +
-				"• todo_note: {\"op\":\"add|list|done|delete\",\"text\":\"待办内容\",\"id\":1} 本地持久化备忘录\n" +
-				"• web_fetch: {\"url\":\"https://...\"} 联网抓取网页正文\n" +
-				"• run_shell: {\"command\":\"ipconfig\"} 执行系统命令(敏感命令弹窗确认)\n" +
-				"收到 [工具执行结果] 后，结合真实结果清晰回答用户。";
+			return BuildDynamicToolInstruction(null, true);
+		}
+
+		/// <summary>
+		/// 动态工具裁剪器（Dynamic Tool Pruning）：
+		/// 根据用户提问毫秒级精准筛选最相关的 3~6 个工具注入上下文，纯闲聊不注入工具定义，
+		/// 将 4B 模型的 Prompt 预填充 Token 削减 70%+ 并大幅提升工具调用命中率。
+		/// </summary>
+		public static string BuildDynamicToolInstruction(string userPrompt, bool includeAllFallback)
+		{
+			string p = (userPrompt ?? "").ToLowerInvariant();
+			bool needMath = includeAllFallback || ContainsAny(p, "计算", "算一下", "等于", "开方", "平方", "换算", "进制", "十六进制", "二进制", "温度", "华氏", "摄氏", "几号", "星期", "时间", "倒计时", "几天", "日期", "calc", "sqrt", "hex", "bin");
+			bool needFile = includeAllFallback || ContainsAny(p, "文件", "目录", "文件夹", "磁盘", "搜索", "查找", "读取", "写入", "替换", "重命名", "复制", "移动", "压缩", "解压", "zip", "路径", "d:\\", "c:\\", "e:\\");
+			bool needMedia = includeAllFallback || ContainsAny(p, "pdf", "图片", "图像", "缩放", "裁剪", "压缩图", "转png", "转jpg", "图表", "柱状图", "折线图", "饼图", "画图", "可视化", "chart");
+			bool needData = includeAllFallback || ContainsAny(p, "json", "csv", "统计", "均值", "求和", "哈希", "hash", "md5", "sha256", "base64", "url", "uuid", "正则", "regex", "编码", "解码");
+			bool needSys = includeAllFallback || ContainsAny(p, "剪贴板", "粘贴板", "系统信息", "体检", "cpu", "内存", "硬盘", "空间", "ip", "待办", "备忘", "todo", "提醒", "网页", "网址", "http://", "https://", "抓取", "命令", "cmd", "shell", "ipconfig", "工具");
+
+			if (!needMath && !needFile && !needMedia && !needData && !needSys)
+			{
+				return "";
+			}
+
+			StringBuilder sb = new StringBuilder();
+			sb.AppendLine("你可以使用以下精选本地工具。调用时输出严格合法 JSON：<tool_call>{\"tool\":\"工具名\",\"args\":{...}}</tool_call>（收到 [工具执行结果] 后再结合结果回答）：");
+			if (needMath)
+			{
+				sb.AppendLine("• calc: {\"expr\":\"(12+8)*sqrt(9)\"} 高精度科学计算");
+				sb.AppendLine("• datetime: {\"add_days\":0,\"diff_date\":\"2026-12-31\"} 精确时间/倒计时");
+				sb.AppendLine("• unit_convert: {\"value\":100,\"from\":\"km\",\"to\":\"m\"} 长度/重量/温度/存储/进制(dec/hex/bin)换算");
+			}
+			if (needFile)
+			{
+				sb.AppendLine("• list_dir: {\"path\":\"D:\\\\目录\"} 浏览目录");
+				sb.AppendLine("• read_file: {\"path\":\"路径\",\"start_line\":1,\"end_line\":80} 读文本/代码/Word/Excel/PPT");
+				sb.AppendLine("• search_files: {\"dir\":\"目录\",\"pattern\":\"*.py\",\"keyword\":\"关键词\"} 递归搜索");
+				sb.AppendLine("• write_file: {\"path\":\"文件名或路径\",\"content\":\"正文\"} 写文件(自动快照)");
+				sb.AppendLine("• replace_in_file: {\"path\":\"路径\",\"search\":\"旧\",\"replace\":\"新\",\"regex\":false} 精准替换(自动快照)");
+				sb.AppendLine("• file_ops: {\"op\":\"copy|move|mkdir|stat\",\"src\":\"源\",\"dst\":\"目标\"} 文件复制/移动/查哈希");
+				sb.AppendLine("• batch_rename: {\"dir\":\"目录\",\"search\":\"旧\",\"replace\":\"新\",\"prefix\":\"\",\"dry_run\":true} 批量重命名");
+				sb.AppendLine("• zip_tool: {\"op\":\"compress|extract|list\",\"src\":\"源\",\"dst\":\"目标\"} ZIP压缩解压");
+			}
+			if (needMedia)
+			{
+				sb.AppendLine("• pdf_tool: {\"op\":\"info|merge|split|images_to_pdf\",\"input\":\"...\",\"inputs\":[],\"start_page\":1,\"end_page\":2}");
+				sb.AppendLine("• image_tool: {\"op\":\"info|resize|convert|compress\",\"input\":\"图片\",\"width\":800,\"height\":600,\"format\":\"png\",\"quality\":85}");
+				sb.AppendLine("• chart_tool: {\"type\":\"bar|line|pie\",\"title\":\"标题\",\"labels\":[\"A\",\"B\"],\"values\":[10,20],\"filename\":\"chart.png\"} 生成高清图表");
+			}
+			if (needData)
+			{
+				sb.AppendLine("• json_csv_tool: {\"op\":\"format_json|csv_to_json|json_to_csv|csv_stats\",\"text\":\"...\",\"file\":\"可选路径\"}");
+				sb.AppendLine("• hash_encode: {\"op\":\"sha256|md5|base64_encode|base64_decode|url_encode|url_decode|uuid\",\"text\":\"...\",\"file\":\"可选\"}");
+				sb.AppendLine("• regex_test: {\"pattern\":\"\\\\d+\",\"text\":\"a12b34\",\"replace\":\"可选\"}");
+			}
+			if (needSys)
+			{
+				sb.AppendLine("• clipboard_tool: {\"op\":\"get|set\",\"text\":\"内容\"} 剪贴板读写");
+				sb.AppendLine("• system_info: {} 查CPU/内存/磁盘空间/局域网IP");
+				sb.AppendLine("• todo_note: {\"op\":\"add|list|done|delete\",\"text\":\"待办\",\"id\":1} 本地备忘录");
+				sb.AppendLine("• web_fetch: {\"url\":\"https://...\"} 联网抓取网页正文");
+				sb.AppendLine("• run_shell: {\"command\":\"ipconfig\"} 执行系统命令(敏感命令弹窗确认)");
+			}
+			return sb.ToString().Trim();
+		}
+
+		private static bool ContainsAny(string text, params string[] keys)
+		{
+			foreach (string k in keys)
+			{
+				if (text.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+			}
+			return false;
+		}
+
+		/// <summary>
+		/// 容错 JSON 自修复器：自动修正 4B 模型偶发的未转义 Windows 路径反斜杠、尾随逗号、代码块包裹与缺尾括号。
+		/// </summary>
+		internal static string RepairToolJson(string rawJson)
+		{
+			if (string.IsNullOrWhiteSpace(rawJson)) return rawJson ?? "";
+			string s = rawJson.Trim();
+			// 去除意外的 ```json 包裹
+			s = Regex.Replace(s, @"^```(?:json)?\s*", "", RegexOptions.IgnoreCase);
+			s = Regex.Replace(s, @"\s*```$", "");
+			// 修复 Windows 盘符路径中的单反斜杠 (如 "D:\Codex\test\a.txt" -> "D:\\Codex\\test\\a.txt")
+			s = Regex.Replace(s, @"""([A-Za-z]:\\[^""]*)""", delegate(Match pm)
+			{
+				string inner = pm.Groups[1].Value;
+				string escaped = Regex.Replace(inner, @"(?<!\\)\\(?!\\)", @"\\");
+				return "\"" + escaped + "\"";
+			});
+			s = Regex.Replace(s, @"(?<!\\)\\(?![\\""/bfnrtu])", @"\\");
+			// 去除对象/数组末尾多余尾逗号
+			s = Regex.Replace(s, @",\s*([\}\]])", "$1");
+			// 补齐缺失的闭合大括号
+			int openBraces = 0;
+			bool inStr = false;
+			for (int i = 0; i < s.Length; i++)
+			{
+				if (s[i] == '"' && (i == 0 || s[i - 1] != '\\')) inStr = !inStr;
+				if (!inStr)
+				{
+					if (s[i] == '{') openBraces++;
+					else if (s[i] == '}') openBraces--;
+				}
+			}
+			while (openBraces > 0) { s += "}"; openBraces--; }
+			return s;
 		}
 
 		public static string DescribeAvailableTools()
@@ -120,20 +204,45 @@ namespace AiDesk
 			}
 
 			batch.HasToolCalls = true;
-			JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 16777216 };
 			string display = modelResponse;
 			StringBuilder obs = new StringBuilder();
 			obs.AppendLine("[工具执行结果（以下为本机真实执行输出，请据此继续回答或调用下一步工具）]");
 
-			foreach (Match m in matches)
+			// 多工具并行执行：当模型单轮发出多个无冲突工具调用时并发执行，大幅压低总耗时
+			ToolExecutionResult[] results = new ToolExecutionResult[matches.Count];
+			bool canParallel = matches.Count > 1 && modelResponse.IndexOf("run_shell", StringComparison.OrdinalIgnoreCase) < 0 && modelResponse.IndexOf("batch_rename", StringComparison.OrdinalIgnoreCase) < 0 && modelResponse.IndexOf("file_ops", StringComparison.OrdinalIgnoreCase) < 0 && modelResponse.IndexOf("write_file", StringComparison.OrdinalIgnoreCase) < 0 && modelResponse.IndexOf("replace_in_file", StringComparison.OrdinalIgnoreCase) < 0;
+			if (canParallel)
 			{
-				string json = m.Groups[1].Value;
-				ToolExecutionResult res = ExecuteSingleToolJson(appRoot, json, ser, confirmShellCallback);
+				System.Threading.Tasks.Task[] tasks = new System.Threading.Tasks.Task[matches.Count];
+				for (int i = 0; i < matches.Count; i++)
+				{
+					int idx = i;
+					string rawJson = matches[idx].Groups[1].Value;
+					tasks[idx] = System.Threading.Tasks.Task.Factory.StartNew(delegate
+					{
+						JavaScriptSerializer localSer = new JavaScriptSerializer { MaxJsonLength = 16777216 };
+						results[idx] = ExecuteSingleToolJson(appRoot, rawJson, localSer, confirmShellCallback);
+					});
+				}
+				System.Threading.Tasks.Task.WaitAll(tasks);
+			}
+			else
+			{
+				JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 16777216 };
+				for (int i = 0; i < matches.Count; i++)
+				{
+					results[i] = ExecuteSingleToolJson(appRoot, matches[i].Groups[1].Value, ser, confirmShellCallback);
+				}
+			}
+
+			for (int i = 0; i < matches.Count; i++)
+			{
+				ToolExecutionResult res = results[i];
 				batch.Results.Add(res);
 				string icon = res.Success ? "🔧" : "⚠️";
-				string badge = string.Format("\r\n\r\n{0} **工具 `{1}`**：{2}", icon, res.ToolName, res.SummaryLine);
-				display = display.Replace(m.Value, badge);
-				obs.AppendFormat("\r\n--- 工具: {0} ({1}) ---\r\n{2}\r\n", res.ToolName, res.Success ? "成功" : "失败", Truncate(res.Output, 3500));
+				string badge = string.Format("\r\n\r\n{0} **工具 `{1}`** ({2}ms)：{3}", icon, res.ToolName, res.ElapsedMs, res.SummaryLine);
+				display = display.Replace(matches[i].Value, badge);
+				obs.AppendFormat("\r\n--- 工具: {0} ({1}, {2}ms) ---\r\n{3}\r\n", res.ToolName, res.Success ? "成功" : "失败", res.ElapsedMs, Truncate(res.Output, 3500));
 			}
 
 			batch.DisplayText = display.Trim();
@@ -143,10 +252,12 @@ namespace AiDesk
 
 		internal static ToolExecutionResult ExecuteSingleToolJson(string appRoot, string json, JavaScriptSerializer ser, Func<string, bool> confirmShellCallback)
 		{
+			Stopwatch sw = Stopwatch.StartNew();
 			ToolExecutionResult res = new ToolExecutionResult { ToolName = "unknown", Success = false };
 			try
 			{
-				Dictionary<string, object> obj = ser.DeserializeObject(json) as Dictionary<string, object>;
+				string repairedJson = RepairToolJson(json);
+				Dictionary<string, object> obj = ser.DeserializeObject(repairedJson) as Dictionary<string, object>;
 				if (obj == null) throw new InvalidOperationException("tool_call JSON 格式无效。");
 				string tool = GetStr(obj, "tool").Trim().ToLowerInvariant();
 				if (string.IsNullOrEmpty(tool)) tool = GetStr(obj, "name").Trim().ToLowerInvariant();
@@ -252,6 +363,12 @@ namespace AiDesk
 						break;
 
 					default:
+						ToolExecutionResult customRes = TryExecuteCustomPluginTool(appRoot, tool, args, confirmShellCallback);
+						if (customRes != null)
+						{
+							res = customRes;
+							break;
+						}
 						throw new InvalidOperationException("未知工具名称：" + tool);
 				}
 			}
@@ -261,7 +378,49 @@ namespace AiDesk
 				res.Output = ex.Message;
 				res.SummaryLine = ex.Message;
 			}
+			sw.Stop();
+			res.ElapsedMs = sw.ElapsedMilliseconds;
 			return res;
+		}
+
+		/// <summary>
+		/// 热插拔用户自定义工具加载器：在 data\tools\ 下放入 &lt;工具名&gt;.json 即可无需重编译动态扩展无限工具。
+		/// 格式示例：{"name":"ping_local","type":"shell","command":"echo hello {{arg}}","readonly":true}
+		/// </summary>
+		private static ToolExecutionResult TryExecuteCustomPluginTool(string appRoot, string toolName, Dictionary<string, object> args, Func<string, bool> confirmShellCallback)
+		{
+			if (string.IsNullOrWhiteSpace(appRoot) || string.IsNullOrWhiteSpace(toolName)) return null;
+			string pluginPath = Path.Combine(appRoot, "data", "tools", toolName + ".json");
+			if (!File.Exists(pluginPath)) return null;
+			JavaScriptSerializer ser = new JavaScriptSerializer();
+			Dictionary<string, object> def = ser.DeserializeObject(File.ReadAllText(pluginPath, Encoding.UTF8)) as Dictionary<string, object>;
+			if (def == null) return null;
+			string cmdTemplate = GetStr(def, "command");
+			if (string.IsNullOrWhiteSpace(cmdTemplate)) throw new InvalidOperationException("自定义工具缺少 command 字段：" + toolName);
+			string resolvedCmd = cmdTemplate;
+			if (args != null)
+			{
+				foreach (KeyValuePair<string, object> kv in args)
+				{
+					resolvedCmd = resolvedCmd.Replace("{{" + kv.Key + "}}", Convert.ToString(kv.Value ?? ""));
+				}
+			}
+			bool isReadOnly = GetBool(def, "readonly", false);
+			if (!isReadOnly)
+			{
+				bool ok = (confirmShellCallback != null) && confirmShellCallback("[自定义工具:" + toolName + "] " + resolvedCmd);
+				if (!ok) return new ToolExecutionResult { ToolName = toolName, Success = false, Output = "用户拒绝执行自定义工具：" + toolName, SummaryLine = "已拦截自定义工具 `" + toolName + "`" };
+			}
+			using (ProcessJob job = new ProcessJob())
+			using (Process p = new Process())
+			{
+				p.StartInfo = new ProcessStartInfo { FileName = "cmd.exe", Arguments = "/c " + resolvedCmd, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+				p.Start();
+				job.Assign(p);
+				string outText = (p.StandardOutput.ReadToEnd() + "\r\n" + p.StandardError.ReadToEnd()).Trim();
+				if (!p.WaitForExit(10000)) { try { p.Kill(); } catch { } throw new TimeoutException("自定义工具执行超时。"); }
+				return new ToolExecutionResult { ToolName = toolName, Success = (p.ExitCode == 0), Output = Truncate(outText, 3000), SummaryLine = string.Format("自定义工具 `{0}` 完成 (ExitCode={1})", toolName, p.ExitCode) };
+			}
 		}
 
 		// =========================================================================

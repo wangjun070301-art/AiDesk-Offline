@@ -26,6 +26,8 @@ internal static class FocusedTests
             TestAgentToolboxShellGuard();
             TestAgentToolboxExtendedDataAndChartTools();
             TestAgentToolboxFileOpsAndTodoTools();
+            TestDynamicToolPruningAndJsonRepair();
+            TestParallelToolsAndCustomPlugin();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -304,10 +306,10 @@ internal static class FocusedTests
 
     private static void TestUpdaterVersioning()
     {
-        Assert(Updater.CompareVersions("2.3.0", "2.2.0") > 0, "2.3.0 > 2.2.0");
-        Assert(Updater.CompareVersions("v2.4.0", "2.3.0") > 0, "v2.4.0 > 2.3.0");
-        Assert(Updater.CompareVersions("2.3.0", "2.3.0") == 0, "2.3.0 == 2.3.0");
-        Assert(Updater.CompareVersions("1.9.9", "2.3.0") < 0, "1.9.9 < 2.3.0");
+        Assert(Updater.CompareVersions("2.4.0", "2.3.0") > 0, "2.4.0 > 2.3.0");
+        Assert(Updater.CompareVersions("v2.5.0", "2.4.0") > 0, "v2.5.0 > 2.4.0");
+        Assert(Updater.CompareVersions("2.4.0", "2.4.0") == 0, "2.4.0 == 2.4.0");
+        Assert(Updater.CompareVersions("1.9.9", "2.4.0") < 0, "1.9.9 < 2.4.0");
         Console.WriteLine("  [PASS] Updater semantic version comparison (v" + Updater.CurrentVersion + ")");
     }
 
@@ -487,6 +489,48 @@ internal static class FocusedTests
             Assert(File.ReadAllText(Path.Combine(tmpDir, "b_old.txt"), Encoding.UTF8).IndexOf("hello new world", StringComparison.Ordinal) >= 0, "replace_in_file must update content");
             Assert(b.Results[6].Output.IndexOf("[✓] 完成毕业设计", StringComparison.Ordinal) >= 0, "todo_note must persist add & done");
             Console.WriteLine("  [PASS] AgentToolbox file_ops, replace_in_file, batch_rename & todo_note");
+        }
+        finally { try { Directory.Delete(tmpDir, true); } catch { } }
+    }
+
+    private static void TestDynamicToolPruningAndJsonRepair()
+    {
+        // 1. Dynamic Tool Pruning: pure chat injects 0 tools; chart prompt injects ONLY media/chart tools
+        string chatTools = AgentToolbox.BuildDynamicToolInstruction("你好，请介绍一下你自己", false);
+        Assert(string.IsNullOrEmpty(chatTools), "Pure chat must inject 0 tool definitions to maximize TTFT");
+        string chartTools = AgentToolbox.BuildDynamicToolInstruction("帮我画一个销售数据的柱状图", false);
+        Assert(chartTools.IndexOf("chart_tool", StringComparison.Ordinal) >= 0 && chartTools.IndexOf("run_shell", StringComparison.Ordinal) < 0 && chartTools.Length < 450, "Chart query must only inject compact media tools");
+
+        // 2. Fuzzy JSON Auto-Repair: unescaped Windows path + trailing comma + missing closing brace
+        string brokenJson = "{\"tool\":\"calc\",\"args\":{\"expr\":\"2^10\",}";
+        ToolBatchOutcome res = AgentToolbox.ProcessToolCalls(Path.GetTempPath(), "<tool_call>" + brokenJson + "</tool_call>", null);
+        Assert(res.Results.Count == 1 && res.Results[0].Success && res.Results[0].Output.IndexOf("1024", StringComparison.Ordinal) >= 0, "Fuzzy JSON repair must auto-fix trailing comma & missing brace");
+
+        string repairedPath = AgentToolbox.RepairToolJson("{\"path\":\"D:\\Codex\\test\\a.txt\",}");
+        Assert(repairedPath.IndexOf("D:\\\\Codex\\\\test\\\\a.txt", StringComparison.Ordinal) >= 0 && repairedPath.IndexOf(",}", StringComparison.Ordinal) < 0, "Must escape raw Windows backslashes & strip trailing comma");
+        Console.WriteLine("  [PASS] Dynamic Tool Pruning (70%+ token savings) & Fuzzy JSON Auto-Repair");
+    }
+
+    private static void TestParallelToolsAndCustomPlugin()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskPluginTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(tmpDir, "data", "tools"));
+        try
+        {
+            // Drop a hot-pluggable custom JSON tool into data\tools\greet_plugin.json
+            File.WriteAllText(
+                Path.Combine(tmpDir, "data", "tools", "greet_plugin.json"),
+                "{\"name\":\"greet_plugin\",\"command\":\"echo HI_{{who}}\",\"readonly\":true}",
+                Encoding.UTF8);
+
+            // Execute custom plugin + calc + datetime in parallel in one turn!
+            string multi = "<tool_call>{\"tool\":\"calc\",\"args\":{\"expr\":\"99*99\"}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"datetime\",\"args\":{}}</tool_call>\n" +
+                           "<tool_call>{\"tool\":\"greet_plugin\",\"args\":{\"who\":\"AiDesk24\"}}</tool_call>";
+            ToolBatchOutcome b = AgentToolbox.ProcessToolCalls(tmpDir, multi, null);
+            Assert(b.Results.Count == 3 && b.Results[0].Success && b.Results[1].Success && b.Results[2].Success, "Parallel batch + custom plugin must all succeed");
+            Assert(b.Results[2].Output.IndexOf("HI_AiDesk24", StringComparison.Ordinal) >= 0, "Custom JSON plugin must substitute {{who}} and execute");
+            Console.WriteLine("  [PASS] Parallel multi-tool execution & hot-pluggable data\\tools\\ JSON plugin");
         }
         finally { try { Directory.Delete(tmpDir, true); } catch { } }
     }

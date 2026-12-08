@@ -189,8 +189,7 @@ namespace AiDesk
 
 		public static string GeneralInstruction()
 		{
-			return "你是本地离线 AI 助手。先准确把握用户真实意图再作答；多轮追问中若出现“它”、“上面”、“第2点”等指代，必须紧密结合前文回答。直接、清晰、准确，不寒暄、不编造。涉及代码时放入带语言标记的 Markdown 代码块。\n" +
-				AgentToolbox.ToolProtocolInstruction();
+			return "你是本地离线 AI 助手。先准确把握用户真实意图再作答；多轮追问中若出现“它”、“上面”、“第2点”等指代，必须紧密结合前文回答。直接、清晰、准确，不寒暄、不编造。涉及代码时放入带语言标记的 Markdown 代码块。";
 		}
 
 		public static string AnswerInstruction()
@@ -241,7 +240,11 @@ namespace AiDesk
 			case UserIntent.DocSummary:
 				return DocSummaryInstruction();
 			default:
-				return GeneralInstruction();
+				{
+					string baseInstr = GeneralInstruction();
+					string dynamicTools = AgentToolbox.BuildDynamicToolInstruction(userPrompt, false);
+					return string.IsNullOrEmpty(dynamicTools) ? baseInstr : (baseInstr + "\n" + dynamicTools);
+				}
 			}
 		}
 

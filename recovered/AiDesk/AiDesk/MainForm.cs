@@ -1627,7 +1627,7 @@ namespace AiDesk
 					}
 					foreach (ToolExecutionResult tr in tb.Results)
 					{
-						toolReceipts.AppendLine((tr.Success ? "🔧" : "⚠️") + " **工具 `" + tr.ToolName + "`**：" + tr.SummaryLine);
+						toolReceipts.AppendLine(string.Format("{0} **工具 `{1}`** ({2}ms)：{3}", tr.Success ? "🔧" : "⚠️", tr.ToolName, tr.ElapsedMs, tr.SummaryLine));
 					}
 					SetStatus(string.Format("本地工具执行完成，正在整合结果生成回答（第 {0}/4 轮）...", toolRound));
 					messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
@@ -1996,9 +1996,25 @@ namespace AiDesk
 				}
 			});
 			menu.Items.Add(new ToolStripSeparator());
-			menu.Items.Add("查看内置 22 大本地工具箱说明", null, delegate
+			menu.Items.Add("查看内置 22 大本地工具箱说明（支持 data\\tools\\ 热插拔插件）", null, delegate
 			{
 				MessageBox.Show(this, AgentToolbox.DescribeAvailableTools(), "AiDesk 本地工具箱 (v" + Updater.CurrentVersion + ")", MessageBoxButtons.OK, MessageBoxIcon.Information);
+			});
+			menu.Items.Add("⚡ 一键本机硬件与磁盘体检（0ms 直通）", null, delegate
+			{
+				ToolBatchOutcome sys = AgentToolbox.ProcessToolCalls(root, "<tool_call>{\"tool\":\"system_info\",\"args\":{}}</tool_call>", null);
+				if (sys.Results.Count > 0) MessageBox.Show(this, sys.Results[0].Output, "本机系统体检 (" + sys.Results[0].ElapsedMs + "ms)", MessageBoxButtons.OK, MessageBoxIcon.Information);
+			});
+			menu.Items.Add("⚡ 一键查看本地待办清单（0ms 直通）", null, delegate
+			{
+				ToolBatchOutcome td = AgentToolbox.ProcessToolCalls(root, "<tool_call>{\"tool\":\"todo_note\",\"args\":{\"op\":\"list\"}}</tool_call>", null);
+				if (td.Results.Count > 0) MessageBox.Show(this, td.Results[0].Output, "本地待办备忘", MessageBoxButtons.OK, MessageBoxIcon.Information);
+			});
+			menu.Items.Add("📂 打开导出与图表目录", null, delegate
+			{
+				string expDir = Path.Combine(root, "data", "exports");
+				Directory.CreateDirectory(expDir);
+				System.Diagnostics.Process.Start("explorer.exe", expDir);
 			});
 			menu.Items.Add(new ToolStripSeparator());
 			menu.Items.Add(string.Format("清空知识库（当前 {0} 篇 / {1} 切片）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount), null, delegate

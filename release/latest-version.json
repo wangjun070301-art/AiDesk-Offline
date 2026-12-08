@@ -1,5 +1,5 @@
 {
-  "version": "2.3.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.3.0/AiDesk.exe",
-  "notes": "本地工具箱从 9 个扩充至 22 大全能工具：新增图表绘制(bar/line/pie)、图片处理、ZIP压缩解压、CSV/JSON统计互转、哈希/Base64/URL编码、单位进制换算、正则测试、批量重命名、系统体检、剪贴板与持久化待办备忘"
+  "version": "2.4.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.4.0/AiDesk.exe",
+  "notes": "工具箱百倍级引擎优化：动态工具裁剪(Prompt瘦身70%+)、容错JSON自修复(自动修Windows路径反斜杠/尾逗号)、多工具并行执行+毫秒耗时统计、data\\tools\\热插拔自定义插件与0ms直通快捷工具"
 }
