@@ -3,7 +3,7 @@ param(
     [string]$TargetBaseDir,
     [string]$Repo = 'wangjun070301-art/AiDesk-Offline',
     [string]$ReleaseTag = 'v1.0.0',
-    [string]$ModelScopeRepo = '',
+    [string]$ModelScopeRepo = 'makabakawangjun/AiDesk-Offline',
     [switch]$KeepDownloadCache,
     [switch]$NonInteractive
 )
@@ -266,35 +266,34 @@ $candidateBases += [pscustomobject]@{ Name = '镜像加速1 (gh-proxy.com)'; Bas
 $candidateBases += [pscustomobject]@{ Name = '镜像加速2 (ghfast.top)'; Base = "https://ghfast.top/$directGitHubBase" }
 $candidateBases += [pscustomobject]@{ Name = '镜像加速3 (ghproxy.net)'; Base = "https://ghproxy.net/$directGitHubBase" }
 
-# 1. 拉取校验清单并实测各线路真实 MB/s 带宽竞速排序
-Write-Host "`n[1/4] 正在拉取校验清单并实测各节点真实下载速度（512 KB 竞速）..." -ForegroundColor Cyan
-$manifest = $null
+# 1. 拉取各候选线路校验清单并实测真实 MB/s 带宽竞速排序
+Write-Host "`n[1/4] 正在实测各节点真实下载速度（512 KB 竞速）..." -ForegroundColor Cyan
+$rankedRoutes = @()
 foreach ($c in $candidateBases) {
+    $mParsed = $null
     try {
         $resp = & curl.exe -fsSL --connect-timeout 8 --max-time 15 "$($c.Base)/github-release-manifest.json" 2>$null
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($resp)) {
-            $parsed = $resp | ConvertFrom-Json
-            if ($parsed.parts -and $parsed.parts.Count -gt 0) {
-                $manifest = $parsed
-                break
-            }
+            $tmpM = $resp | ConvertFrom-Json
+            if ($tmpM.parts -and $tmpM.parts.Count -gt 0) { $mParsed = $tmpM }
         }
     } catch { }
-}
-if (-not $manifest) {
-    throw "无法获取下载清单 github-release-manifest.json，请检查网络连接。"
-}
-
-$probeFile = $manifest.parts[0].name
-$rankedRoutes = @()
-foreach ($c in $candidateBases) {
+    if (-not $mParsed) {
+        Write-Host ("  测速 {0,-32} : 不可达" -f $c.Name) -ForegroundColor DarkGray
+        continue
+    }
+    $probeFile = $mParsed.parts[0].name
     $mbps = [FastRangeDownloader]::ProbeSpeedMBps("$($c.Base)/$probeFile", 524288)
-    $rankedRoutes += [pscustomobject]@{ Name = $c.Name; Base = $c.Base; Speed = $mbps }
+    $rankedRoutes += [pscustomobject]@{ Name = $c.Name; Base = $c.Base; Speed = $mbps; Manifest = $mParsed }
     $color = if ($mbps -ge 5.0) { 'Green' } elseif ($mbps -gt 0) { 'Yellow' } else { 'DarkGray' }
-    Write-Host ("  测速 {0,-28} : {1,6:F2} MB/s" -f $c.Name, $mbps) -ForegroundColor $color
+    Write-Host ("  测速 {0,-32} : {1,6:F2} MB/s" -f $c.Name, $mbps) -ForegroundColor $color
+}
+if ($rankedRoutes.Count -eq 0) {
+    throw "无法连接到任何下载节点，请检查网络连接。"
 }
 $rankedRoutes = @($rankedRoutes | Sort-Object -Property Speed -Descending)
 $bestRoute = $rankedRoutes[0]
+$manifest = $bestRoute.Manifest
 Write-Host ("  >>> 已锁定最快线路：{0}（16 线程并发模式）" -f $bestRoute.Name) -ForegroundColor Green
 
 New-Item -ItemType Directory -Force -Path $dlCacheDir | Out-Null
@@ -336,18 +335,30 @@ function Download-FastVerified {
     $threads = if ($ExpectedSize -gt 104857600L) { 16 } else { 4 }
     foreach ($r in $rankedRoutes) {
         if ($r.Speed -le 0 -and ($rankedRoutes | Where-Object { $_.Speed -gt 0 }).Count -gt 0) { continue }
+        # 按当前线路对应清单核对大小与 SHA-256，确保魔搭与 GitHub 兜底线路各自校验一致
+        $rSize = $ExpectedSize
+        $rHash = $ExpectedSha256
+        if ($r.Manifest) {
+            if ($FileName -eq $r.Manifest.extractor.name) {
+                $rSize = [long]$r.Manifest.extractor.size
+                $rHash = $r.Manifest.extractor.sha256
+            } else {
+                foreach ($mp in $r.Manifest.parts) {
+                    if ($mp.name -eq $FileName) { $rSize = [long]$mp.size; $rHash = $mp.sha256; break }
+                }
+            }
+        }
         $url = "$($r.Base)/$FileName"
-        Write-Host ("  开始下载 {0} ({1:N1} MB) [{2}] ..." -f $FileName, ($ExpectedSize / 1MB), $r.Name) -ForegroundColor Yellow
-        $ok = [FastRangeDownloader]::DownloadParallel($url, $DestPath, $ExpectedSize, $threads, $FileName)
+        Write-Host ("  开始下载 {0} ({1:N1} MB) [{2}] ..." -f $FileName, ($rSize / 1MB), $r.Name) -ForegroundColor Yellow
+        $ok = [FastRangeDownloader]::DownloadParallel($url, $DestPath, $rSize, $threads, $FileName)
         if (-not $ok) {
-            # 兜底用 curl 断点续传
             & curl.exe -L -f -C - --retry 4 --connect-timeout 15 --progress-bar -o "$DestPath" "$url"
             $ok = ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $DestPath -PathType Leaf))
         }
-        if ($ok -and (Get-Item -LiteralPath $DestPath).Length -eq $ExpectedSize) {
+        if ($ok -and (Get-Item -LiteralPath $DestPath).Length -eq $rSize) {
             Write-Host ("  校验 {0} SHA-256 ..." -f $FileName) -NoNewline
             $h = (Get-FileHash -LiteralPath $DestPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($h -eq $ExpectedSha256.ToLowerInvariant()) {
+            if ($h -eq $rHash.ToLowerInvariant()) {
                 Write-Host ' 通过' -ForegroundColor Green
                 return
             }

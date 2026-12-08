@@ -45,7 +45,24 @@ if (-not (Test-Path -LiteralPath (Join-Path $stageDir 'github-release-manifest.j
     & (Join-Path $releaseRoot '7za.exe') a -t7z -mx=1 -mmt=on -v1900m (Join-Path $stageDir 'AiDesk-Portable.7z') "$cleanMirror" | Select-Object -Last 6
     Remove-Item $cleanMirror -Recurse -Force
     Copy-Item (Join-Path $releaseRoot '7za.exe') -Destination (Join-Path $stageDir '7za.exe') -Force
-    & curl.exe -fsSL -o (Join-Path $stageDir 'github-release-manifest.json') 'https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v1.0.0/github-release-manifest.json'
+    $parts = @(Get-ChildItem -LiteralPath $stageDir -Filter 'AiDesk-Portable.7z.*' | Sort-Object Name)
+    $partList = @()
+    $totalBytes = [long]0
+    foreach ($p in $parts) {
+        $h = (Get-FileHash -LiteralPath $p.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $totalBytes += $p.Length
+        $partList += [ordered]@{ name = $p.Name; size = $p.Length; sha256 = $h }
+    }
+    $z7Hash = (Get-FileHash -LiteralPath (Join-Path $stageDir '7za.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifest = [ordered]@{
+        version = 'v2.1.0'
+        repo = $repoId
+        release_tag = 'master'
+        total_size = $totalBytes
+        extractor = [ordered]@{ name = '7za.exe'; size = (Get-Item (Join-Path $stageDir '7za.exe')).Length; sha256 = $z7Hash }
+        parts = $partList
+    }
+    $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $stageDir 'github-release-manifest.json') -Encoding UTF8
 }
 
 $pyScript = @"
