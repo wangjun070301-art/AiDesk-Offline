@@ -22,6 +22,8 @@ internal static class FocusedTests
             TestCodeAgentDiffSandboxAndUndo();
             TestErrorStackParserAndSlicer();
             TestRepoMapSkeleton();
+            TestAgentToolboxCoreTools();
+            TestAgentToolboxShellGuard();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -300,10 +302,10 @@ internal static class FocusedTests
 
     private static void TestUpdaterVersioning()
     {
-        Assert(Updater.CompareVersions("2.1.1", "2.1.0") > 0, "2.1.1 > 2.1.0");
-        Assert(Updater.CompareVersions("v2.2.0", "2.1.1") > 0, "v2.2.0 > 2.1.1");
-        Assert(Updater.CompareVersions("2.1.1", "2.1.1") == 0, "2.1.1 == 2.1.1");
-        Assert(Updater.CompareVersions("1.9.9", "2.1.1") < 0, "1.9.9 < 2.1.1");
+        Assert(Updater.CompareVersions("2.2.0", "2.1.1") > 0, "2.2.0 > 2.1.1");
+        Assert(Updater.CompareVersions("v2.3.0", "2.2.0") > 0, "v2.3.0 > 2.2.0");
+        Assert(Updater.CompareVersions("2.2.0", "2.2.0") == 0, "2.2.0 == 2.2.0");
+        Assert(Updater.CompareVersions("1.9.9", "2.2.0") < 0, "1.9.9 < 2.2.0");
         Console.WriteLine("  [PASS] Updater semantic version comparison (v" + Updater.CurrentVersion + ")");
     }
 
@@ -384,6 +386,49 @@ internal static class FocusedTests
             Assert(scanned >= 10 && !string.IsNullOrEmpty(map) && map.Length <= 3800 && map.IndexOf("CodeAgent.cs", StringComparison.OrdinalIgnoreCase) >= 0, "RepoMap must compactly summarize project symbols");
         }
         Console.WriteLine("  [PASS] RepoMap compact code skeleton generator");
+    }
+
+    private static void TestAgentToolboxCoreTools()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskToolTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string calcAndTime = "<tool_call>{\"tool\":\"calc\",\"args\":{\"expr\":\"(125.5*4+sqrt(144))/2\"}}</tool_call>\n" +
+                                 "<tool_call>{\"tool\":\"datetime\",\"args\":{\"add_days\":7}}</tool_call>";
+            ToolBatchOutcome b1 = AgentToolbox.ProcessToolCalls(tmpDir, calcAndTime, null);
+            Assert(b1.HasToolCalls && b1.Results.Count == 2 && b1.Results[0].Success && b1.Results[1].Success, "calc and datetime tools must succeed");
+            Assert(b1.Results[0].Output.IndexOf("257", StringComparison.Ordinal) >= 0, "calc must equal 257, got: " + b1.Results[0].Output);
+
+            string samplePath = Path.Combine(tmpDir, "hello.txt").Replace("\\", "\\\\");
+            string dirEsc = tmpDir.Replace("\\", "\\\\");
+            string fileTools = "<tool_call>{\"tool\":\"write_file\",\"args\":{\"path\":\"" + samplePath + "\",\"content\":\"line1\\nsecret_token_999\\nline3\"}}</tool_call>\n" +
+                               "<tool_call>{\"tool\":\"list_dir\",\"args\":{\"path\":\"" + dirEsc + "\"}}</tool_call>\n" +
+                               "<tool_call>{\"tool\":\"search_files\",\"args\":{\"dir\":\"" + dirEsc + "\",\"pattern\":\"*.txt\",\"keyword\":\"secret_token_999\"}}</tool_call>\n" +
+                               "<tool_call>{\"tool\":\"read_file\",\"args\":{\"path\":\"" + samplePath + "\",\"start_line\":2,\"end_line\":2}}</tool_call>";
+            ToolBatchOutcome b2 = AgentToolbox.ProcessToolCalls(tmpDir, fileTools, null);
+            Assert(b2.Results.Count == 4 && b2.Results[0].Success && b2.Results[1].Success && b2.Results[2].Success && b2.Results[3].Success, "All 4 file tools must succeed");
+            Assert(b2.Results[2].Output.IndexOf("secret_token_999", StringComparison.Ordinal) >= 0, "search_files must find keyword");
+            Assert(b2.Results[3].Output.IndexOf("secret_token_999", StringComparison.Ordinal) >= 0, "read_file must return line 2");
+            Console.WriteLine("  [PASS] AgentToolbox core tools (calc, datetime, write/list/search/read)");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
+    private static void TestAgentToolboxShellGuard()
+    {
+        string tmpDir = Path.GetTempPath();
+        // Safe read-only command executes without callback
+        ToolBatchOutcome safeRes = AgentToolbox.ProcessToolCalls(tmpDir, "<tool_call>{\"tool\":\"run_shell\",\"args\":{\"command\":\"whoami\"}}</tool_call>", null);
+        Assert(safeRes.Results.Count == 1 && safeRes.Results[0].Success && !string.IsNullOrWhiteSpace(safeRes.Results[0].Output), "Safe read-only command must succeed");
+
+        // Non-whitelisted command must be blocked when callback rejects (or is null)
+        ToolBatchOutcome blockedRes = AgentToolbox.ProcessToolCalls(tmpDir, "<tool_call>{\"tool\":\"run_shell\",\"args\":{\"command\":\"del C:\\\\nonexistent.tmp\"}}</tool_call>", delegate { return false; });
+        Assert(blockedRes.Results.Count == 1 && !blockedRes.Results[0].Success && blockedRes.Results[0].SummaryLine.IndexOf("已拦截", StringComparison.Ordinal) >= 0, "Unapproved shell command must be blocked");
+        Console.WriteLine("  [PASS] AgentToolbox run_shell whitelist & safety approval guard");
     }
 
     private static void Assert(bool condition, string message)

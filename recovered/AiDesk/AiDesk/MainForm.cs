@@ -1601,6 +1601,51 @@ namespace AiDesk
 					throw new InvalidOperationException("模型没有返回答案，请重试。");
 				}
 				streamTimer.Stop();
+				// T1: 多步本地工具箱闭环（<tool_call> 最多 4 轮链式调用，非只读命令弹窗审批）
+				StringBuilder toolReceipts = new StringBuilder();
+				Func<string, bool> confirmShell = delegate(string cmdText)
+				{
+					bool allowed = false;
+					Invoke(new Action(delegate
+					{
+						DialogResult dr = MessageBox.Show(
+							this,
+							"模型请求执行本机系统命令：\r\n\r\n" + cmdText + "\r\n\r\n是否允许执行？",
+							"工具箱安全确认",
+							MessageBoxButtons.YesNo,
+							MessageBoxIcon.Warning);
+						allowed = (dr == DialogResult.Yes);
+					}));
+					return allowed;
+				};
+				for (int toolRound = 1; toolRound <= 4; toolRound++)
+				{
+					ToolBatchOutcome tb = AgentToolbox.ProcessToolCalls(root, answer, confirmShell);
+					if (!tb.HasToolCalls)
+					{
+						break;
+					}
+					foreach (ToolExecutionResult tr in tb.Results)
+					{
+						toolReceipts.AppendLine((tr.Success ? "🔧" : "⚠️") + " **工具 `" + tr.ToolName + "`**：" + tr.SummaryLine);
+					}
+					SetStatus(string.Format("本地工具执行完成，正在整合结果生成回答（第 {0}/4 轮）...", toolRound));
+					messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
+					messagesPayload.Add(new Dictionary<string, object> { { "role", "user" }, { "content", tb.ObservationPrompt } });
+					StringBuilder toolFollowBuf = new StringBuilder();
+					await chat.StreamAsync(messagesPayload, null, 0.15, delegate(string t) { toolFollowBuf.Append(t); }, null, requestCancellation.Token);
+					string nextAns = toolFollowBuf.ToString();
+					if (string.IsNullOrWhiteSpace(nextAns))
+					{
+						answer = tb.DisplayText;
+						break;
+					}
+					answer = nextAns;
+				}
+				if (toolReceipts.Length > 0)
+				{
+					answer = toolReceipts.ToString().Trim() + "\r\n\r\n" + answer;
+				}
 				// P1: ReAct 多步自愈闭环（Office 动作报错或结构校验失败时，自动将错误回喂模型重写，最多 3 轮）
 				List<string> generatedOfficeFiles;
 				List<string> actionErrors;
@@ -1949,6 +1994,11 @@ namespace AiDesk
 						SetStatus(string.Format("知识库整夹导入完成：新增 {0} 篇 / {1} 切片（当前总计 {2} 篇）", files, chunksAdded, knowledgeBase.DocumentCount));
 					}
 				}
+			});
+			menu.Items.Add(new ToolStripSeparator());
+			menu.Items.Add("查看内置 9 大本地工具箱说明", null, delegate
+			{
+				MessageBox.Show(this, AgentToolbox.DescribeAvailableTools(), "AiDesk 本地工具箱 (v" + Updater.CurrentVersion + ")", MessageBoxButtons.OK, MessageBoxIcon.Information);
 			});
 			menu.Items.Add(new ToolStripSeparator());
 			menu.Items.Add(string.Format("清空知识库（当前 {0} 篇 / {1} 切片）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount), null, delegate

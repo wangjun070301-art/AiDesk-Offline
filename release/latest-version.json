@@ -1,5 +1,5 @@
 {
-  "version": "2.1.1",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.1.1/AiDesk.exe",
-  "notes": "修复国内检查更新线路连接问题与 200% 高 DPI 复制全文按钮宽度"
+  "version": "2.2.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.2.0/AiDesk.exe",
+  "notes": "新增手写本地工具箱引擎（9大内置工具：calc/datetime/list_dir/read_file/search_files/write_file/pdf_tool/web_fetch/run_shell + 4轮链式Tool Calling + 安全审批）"
 }
