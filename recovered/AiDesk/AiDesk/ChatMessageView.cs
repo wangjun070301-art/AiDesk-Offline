@@ -127,18 +127,21 @@ namespace AiDesk
 				BackColor = Color.Transparent,
 				Location = new Point(12, 6)
 			};
+			Size copySz = TextRenderer.MeasureText("复制全文", SmallUiFont);
+			int copyW = Math.Max(78, copySz.Width + 22);
+			int copyH = Math.Max(26, copySz.Height + 10);
 			copyAllButton = new Button
 			{
 				Text = "复制全文",
-				Width = 72,
-				Height = 24,
+				Width = copyW,
+				Height = copyH,
 				FlatStyle = FlatStyle.Flat,
 				BackColor = Color.FromArgb(244, 246, 249),
 				ForeColor = TextColor,
 				Font = SmallUiFont,
 				Visible = assistant,
 				TabStop = true,
-				Location = new Point(width - 84, 4)
+				Location = new Point(width - copyW - 12, 4)
 			};
 			copyAllButton.FlatAppearance.BorderColor = BorderColor;
 			copyAllButton.Click += delegate

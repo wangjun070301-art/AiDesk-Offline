@@ -20,8 +20,16 @@ namespace AiDesk
 
 	internal static class Updater
 	{
-		public const string CurrentVersion = "2.1.0";
+		public const string CurrentVersion = "2.1.1";
 		public const string Repo = "wangjun070301-art/AiDesk-Offline";
+
+		private static readonly string[] VersionCheckUrls = new string[]
+		{
+			"https://gh-proxy.com/https://raw.githubusercontent.com/wangjun070301-art/AiDesk-Offline/main/release/latest-version.json",
+			"https://ghfast.top/https://raw.githubusercontent.com/wangjun070301-art/AiDesk-Offline/main/release/latest-version.json",
+			"https://raw.githubusercontent.com/wangjun070301-art/AiDesk-Offline/main/release/latest-version.json",
+			"https://api.github.com/repos/wangjun070301-art/AiDesk-Offline/releases/latest"
+		};
 
 		private static readonly string[] MirrorPrefixes = new string[]
 		{
@@ -72,11 +80,18 @@ namespace AiDesk
 			{
 			}
 
-			string apiUrl = "https://api.github.com/repos/" + Repo + "/releases/latest";
-			string json = HttpGetText(apiUrl, 10000);
+			string json = null;
+			foreach (string checkUrl in VersionCheckUrls)
+			{
+				json = FetchTextWithCurlFallback(checkUrl, 8000);
+				if (!string.IsNullOrWhiteSpace(json) && json.TrimStart().StartsWith("{"))
+				{
+					break;
+				}
+			}
 			if (string.IsNullOrWhiteSpace(json))
 			{
-				res.Error = "无法连接到 GitHub（离线模式下无需更新）。";
+				res.Error = "无法连接到更新服务器（离线模式下无需更新）。";
 				return res;
 			}
 
@@ -84,7 +99,20 @@ namespace AiDesk
 			{
 				JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 8388608 };
 				Dictionary<string, object> obj = ser.DeserializeObject(json) as Dictionary<string, object>;
-				if (obj == null || !obj.ContainsKey("tag_name"))
+				if (obj == null)
+				{
+					res.Error = "更新信息格式异常。";
+					return res;
+				}
+				if (obj.ContainsKey("version"))
+				{
+					res.LatestVersion = Convert.ToString(obj["version"] ?? "").Trim().TrimStart('v', 'V');
+					res.DownloadUrl = obj.ContainsKey("download_url") ? Convert.ToString(obj["download_url"] ?? "") : "";
+					res.ReleaseNotes = obj.ContainsKey("notes") ? Convert.ToString(obj["notes"] ?? "") : "";
+					res.HasUpdate = CompareVersions(res.LatestVersion, CurrentVersion) > 0 && !string.IsNullOrEmpty(res.DownloadUrl);
+					return res;
+				}
+				if (!obj.ContainsKey("tag_name"))
 				{
 					res.Error = "GitHub 返回数据格式异常。";
 					return res;
@@ -184,6 +212,35 @@ namespace AiDesk
 			};
 			Process.Start(psi);
 			return true;
+		}
+
+		private static string FetchTextWithCurlFallback(string url, int timeoutMs)
+		{
+			try
+			{
+				using (Process p = new Process())
+				{
+					p.StartInfo = new ProcessStartInfo
+					{
+						FileName = "curl.exe",
+						Arguments = "-fsSL --connect-timeout 5 --max-time 10 \"" + url + "\"",
+						UseShellExecute = false,
+						CreateNoWindow = true,
+						RedirectStandardOutput = true,
+						StandardOutputEncoding = Encoding.UTF8
+					};
+					p.Start();
+					string output = p.StandardOutput.ReadToEnd();
+					if (p.WaitForExit(timeoutMs) && p.ExitCode == 0 && !string.IsNullOrWhiteSpace(output))
+					{
+						return output;
+					}
+				}
+			}
+			catch
+			{
+			}
+			return HttpGetText(url, timeoutMs);
 		}
 
 		private static string HttpGetText(string url, int timeoutMs)
