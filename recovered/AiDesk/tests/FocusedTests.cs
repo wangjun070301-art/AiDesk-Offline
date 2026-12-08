@@ -297,10 +297,10 @@ internal static class FocusedTests
 
     private static void TestUpdaterVersioning()
     {
-        Assert(Updater.CompareVersions("2.0.0", "1.0.0") > 0, "2.0.0 > 1.0.0");
-        Assert(Updater.CompareVersions("v2.1.0", "2.0.0") > 0, "v2.1.0 > 2.0.0");
-        Assert(Updater.CompareVersions("2.0.0", "2.0.0") == 0, "2.0.0 == 2.0.0");
-        Assert(Updater.CompareVersions("1.9.9", "2.0.0") < 0, "1.9.9 < 2.0.0");
+        Assert(Updater.CompareVersions("2.0.1", "2.0.0") > 0, "2.0.1 > 2.0.0");
+        Assert(Updater.CompareVersions("v2.1.0", "2.0.1") > 0, "v2.1.0 > 2.0.1");
+        Assert(Updater.CompareVersions("2.0.1", "2.0.1") == 0, "2.0.1 == 2.0.1");
+        Assert(Updater.CompareVersions("1.9.9", "2.0.1") < 0, "1.9.9 < 2.0.1");
         Console.WriteLine("  [PASS] Updater semantic version comparison (v" + Updater.CurrentVersion + ")");
     }
 

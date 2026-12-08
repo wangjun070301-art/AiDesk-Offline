@@ -163,6 +163,34 @@ if ($LASTEXITCODE -ne 0) {
     throw "解压失败（7za 退出码 $LASTEXITCODE），请检查磁盘剩余空间。"
 }
 
+# 自动拉取 GitHub 最新 Release 的 AiDesk.exe 主程序热更新（确保新电脑/新U盘装完即为最新版！）
+Write-Host "`n[3.5/4] 正在同步 GitHub 最新版主程序 (AiDesk.exe)..." -ForegroundColor Cyan
+try {
+    $latestExeUrl = "https://github.com/$Repo/releases/latest/download/AiDesk.exe"
+    $orderedPrefixes = @($route.Prefix) + @($mirrorPrefixes | Where-Object { $_ -ne $route.Prefix })
+    $tmpLatestExe = Join-Path $dlCacheDir 'AiDesk-latest.exe'
+    $syncedLatest = $false
+    foreach ($prefix in $orderedPrefixes) {
+        $u = if ($prefix) { "$prefix$latestExeUrl" } else { $latestExeUrl }
+        & curl.exe -fsSL --connect-timeout 10 --max-time 30 -o "$tmpLatestExe" "$u" 2>$null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpLatestExe -PathType Leaf)) {
+            $fi = Get-Item -LiteralPath $tmpLatestExe
+            $head = [IO.File]::ReadAllBytes($tmpLatestExe)[0..1]
+            if ($fi.Length -gt 50000 -and $head[0] -eq 0x4D -and $head[1] -eq 0x5A) {
+                Copy-Item -LiteralPath $tmpLatestExe -Destination (Join-Path $appDestDir 'AiDesk.exe') -Force
+                Write-Host ("  已自动更新至 GitHub 最新版 AiDesk.exe ({0:N1} KB)" -f ($fi.Length / 1KB)) -ForegroundColor Green
+                $syncedLatest = $true
+                break
+            }
+        }
+    }
+    if (-not $syncedLatest) {
+        Write-Host '  [提示] 暂未获取到最新增量主程序，已保留基础包内程序（启动后可在软件内点击「更新」升级）。' -ForegroundColor DarkYellow
+    }
+} catch {
+    Write-Host '  [提示] 跳过最新增量主程序检查，已保留基础包内程序。' -ForegroundColor DarkYellow
+}
+
 Write-Host "`n[4/4] 生成免解压启动器并核验完整性..." -ForegroundColor Cyan
 $launcherLines = @(
     '@echo off',

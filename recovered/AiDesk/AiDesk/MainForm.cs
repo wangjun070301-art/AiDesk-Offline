@@ -200,6 +200,7 @@ namespace AiDesk
 			base.Shown += async delegate
 			{
 				Task unused = Task.Run(delegate { ConversationStore.CleanupTempFiles(root, 7); });
+				Task unusedUpdateCheck = CheckUpdateSilentlyOnStartupAsync();
 				busy = true;
 				SetBusy(true);
 				SetStatus("正在加载 " + config.CodeModelName + "...");
@@ -1915,6 +1916,50 @@ namespace AiDesk
 			{
 				undoOfficeButton.Enabled = false;
 				SetStatus("当前没有可撤销的 Office 修改快照");
+			}
+		}
+
+		private async Task CheckUpdateSilentlyOnStartupAsync()
+		{
+			try
+			{
+				await Task.Delay(2500);
+				if (IsDisposed) return;
+				UpdateCheckResult res = await Task.Run(delegate { return Updater.CheckForUpdate(); });
+				if (IsDisposed || res == null || !string.IsNullOrEmpty(res.Error) || !res.HasUpdate)
+				{
+					return;
+				}
+				if (updateButton != null && !updateButton.IsDisposed)
+				{
+					updateButton.Text = "有新版";
+					updateButton.BackColor = Color.FromArgb(255, 244, 214);
+					updateButton.ForeColor = Color.FromArgb(166, 94, 0);
+				}
+				DialogResult ask = MessageBox.Show(
+					this,
+					string.Format("发现 AiDesk 新版本 v{0}（当前 v{1}）！\r\n仅需下载约 200 KB 主程序，3 秒自动完成更新并重启。\r\n\r\n是否立即更新？", res.LatestVersion, res.CurrentVersion),
+					"发现新版本",
+					MessageBoxButtons.YesNo,
+					MessageBoxIcon.Information);
+				if (ask == DialogResult.Yes && !IsDisposed)
+				{
+					SetStatus("正在下载增量热更新包 v" + res.LatestVersion + "...");
+					string err = null;
+					string exePath = Assembly.GetExecutingAssembly().Location;
+					bool ok = await Task.Run(delegate { return Updater.DownloadAndApplyHotUpdate(res.DownloadUrl, exePath, out err); });
+					if (ok)
+					{
+						Close();
+					}
+					else
+					{
+						SetStatus("自动更新失败：" + err);
+					}
+				}
+			}
+			catch
+			{
 			}
 		}
 
