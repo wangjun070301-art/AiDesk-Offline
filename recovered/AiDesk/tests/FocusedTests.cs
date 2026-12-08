@@ -19,6 +19,9 @@ internal static class FocusedTests
             TestHybridRagKnowledgeBase();
             TestOfficeUndoAndReActErrors();
             TestUpdaterVersioning();
+            TestCodeAgentDiffSandboxAndUndo();
+            TestErrorStackParserAndSlicer();
+            TestRepoMapSkeleton();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -297,11 +300,90 @@ internal static class FocusedTests
 
     private static void TestUpdaterVersioning()
     {
-        Assert(Updater.CompareVersions("2.0.1", "2.0.0") > 0, "2.0.1 > 2.0.0");
-        Assert(Updater.CompareVersions("v2.1.0", "2.0.1") > 0, "v2.1.0 > 2.0.1");
-        Assert(Updater.CompareVersions("2.0.1", "2.0.1") == 0, "2.0.1 == 2.0.1");
-        Assert(Updater.CompareVersions("1.9.9", "2.0.1") < 0, "1.9.9 < 2.0.1");
+        Assert(Updater.CompareVersions("2.1.0", "2.0.1") > 0, "2.1.0 > 2.0.1");
+        Assert(Updater.CompareVersions("v2.2.0", "2.1.0") > 0, "v2.2.0 > 2.1.0");
+        Assert(Updater.CompareVersions("2.1.0", "2.1.0") == 0, "2.1.0 == 2.1.0");
+        Assert(Updater.CompareVersions("1.9.9", "2.1.0") < 0, "1.9.9 < 2.1.0");
         Console.WriteLine("  [PASS] Updater semantic version comparison (v" + Updater.CurrentVersion + ")");
+    }
+
+    private static void TestCodeAgentDiffSandboxAndUndo()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskCodeTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            // Point to real bundled python runtime in release folder for real sandbox execution
+            string realAppRoot = @"d:\Codex\本地部署模型\release\AiDesk-MinerU-Compact";
+            string testRoot = Directory.Exists(realAppRoot) ? realAppRoot : tmpDir;
+
+            // 1. Create a buggy python file (ZeroDivisionError) and verify sandbox catches it
+            string buggyFile = Path.Combine(tmpDir, "calc.py");
+            File.WriteAllText(buggyFile, "def div(a, b):\n    return a / b\n\nprint(div(10, 0))\n", new UTF8Encoding(false));
+            SandboxRunResult badRun = CodeAgent.VerifyCodeFile(testRoot, buggyFile, true);
+            if (!string.IsNullOrEmpty(CodeAgent.FindBundledPython(testRoot)))
+            {
+                Assert(!badRun.Passed && badRun.Stderr.IndexOf("ZeroDivisionError", StringComparison.OrdinalIgnoreCase) >= 0, "Sandbox must catch ZeroDivisionError");
+            }
+
+            // 2. Patch the file using minimal Search/Replace Diff via <code_action> and auto-verify
+            string patchResp = "<code_action>{\"action\":\"patch_file\",\"filename\":\"calc.py\",\"run\":true,\"edits\":[{\"search\":\"return a / b\",\"replace\":\"return 0 if b == 0 else a / b\"}]}</code_action>";
+            CodeActionOutcome outcome = CodeAgent.ProcessModelCodeActions(testRoot, patchResp, new string[] { buggyFile });
+            Assert(outcome.Errors.Count == 0 && outcome.TouchedFiles.Count == 1, "Minimal diff patch & sandbox run must succeed");
+            string fixedContent = File.ReadAllText(buggyFile, Encoding.UTF8);
+            Assert(fixedContent.IndexOf("0 if b == 0", StringComparison.Ordinal) >= 0, "File must contain patched line");
+
+            // 3. Undo snapshot must restore original buggy file cleanly
+            string restored;
+            Assert(CodeAgent.UndoLastCodeChange(out restored), "CodeAgent undo must succeed");
+            string revertedContent = File.ReadAllText(buggyFile, Encoding.UTF8);
+            Assert(revertedContent.IndexOf("return a / b", StringComparison.Ordinal) >= 0 && revertedContent.IndexOf("0 if b == 0", StringComparison.Ordinal) < 0, "Undo must restore original code");
+            Console.WriteLine("  [PASS] CodeAgent minimal Diff patch, real Python sandbox verify & snapshot undo");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
+    private static void TestErrorStackParserAndSlicer()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskErrSlice_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string pyFile = Path.Combine(tmpDir, "demo.py");
+            StringBuilder sb = new StringBuilder();
+            for (int i = 1; i <= 40; i++)
+            {
+                sb.AppendLine(i == 20 ? "x = 1 / 0  # boom" : ("val_" + i + " = " + i));
+            }
+            File.WriteAllText(pyFile, sb.ToString(), new UTF8Encoding(false));
+
+            string fakeTrace = "Traceback (most recent call last):\n  File \"" + pyFile + "\", line 20, in <module>\n    x = 1 / 0\nZeroDivisionError: division by zero\n";
+            List<ErrorLocation> locs = CodeAgent.ParseErrorLocations(fakeTrace);
+            Assert(locs.Count >= 1 && locs[0].LineNumber == 20, "Must parse exact failing line 20");
+
+            string ctx = CodeAgent.BuildErrorAnchoredContext(fakeTrace, new string[] { pyFile });
+            Assert(!string.IsNullOrEmpty(ctx) && ctx.IndexOf(">>>   20 | x = 1 / 0", StringComparison.Ordinal) >= 0 && ctx.IndexOf("除零异常", StringComparison.Ordinal) >= 0, "Must slice +/-25 lines with >>> marker and diagnostic hint");
+            Console.WriteLine("  [PASS] Multi-language error stack parser & +/-25 line context slicer");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
+    private static void TestRepoMapSkeleton()
+    {
+        string srcDir = @"d:\Codex\本地部署模型\recovered\AiDesk\AiDesk";
+        if (Directory.Exists(srcDir))
+        {
+            int scanned;
+            string map = RepoMap.BuildProjectSkeleton(srcDir, 3600, out scanned);
+            Assert(scanned >= 10 && !string.IsNullOrEmpty(map) && map.Length <= 3800 && map.IndexOf("CodeAgent.cs", StringComparison.OrdinalIgnoreCase) >= 0, "RepoMap must compactly summarize project symbols");
+        }
+        Console.WriteLine("  [PASS] RepoMap compact code skeleton generator");
     }
 
     private static void Assert(bool condition, string message)

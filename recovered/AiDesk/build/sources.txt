@@ -2,6 +2,7 @@ D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\AppConfig.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\ChatClient.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\ChatMessageView.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\ClipboardImages.cs
+D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\CodeAgent.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\CodeText.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\ContentSegment.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\ConversationStore.cs
@@ -16,6 +17,7 @@ D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\PreviewForm.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\ProcessJob.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\Program.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\PromptComposer.cs
+D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\RepoMap.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\ScreenCaptureForm.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\StoredConversation.cs
 D:\Codex\本地部署模型\recovered\AiDesk\AiDesk\StoredMessage.cs

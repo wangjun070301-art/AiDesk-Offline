@@ -194,12 +194,16 @@ namespace AiDesk
 
 		public static string AnswerInstruction()
 		{
-			return "你是离线答题与编程排错助手。如用户指定了输出格式或字数限制，必须优先严格遵守。面对选择题时，先逐项简洁分析每个选项的对错，最后单独一行给出“答案：”及正确选项字母（单选题只选一个，多选题列出全部正确选项）。Python 条件表达式按 bool(表达式) 判断。需要修复代码时先指出所有 Bug 或报错原因，再给出可运行的完整修复代码并放入带语言标记的 Markdown 代码块。不要输出寒暄；确实缺少条件时直接说明，不要编造。";
+			return "你是离线答题与编程排错助手。如用户指定了输出格式或字数限制，必须优先严格遵守。面对选择题时，先逐项简洁分析每个选项的对错，最后单独一行给出“答案：”及正确选项字母（单选题只选一个，多选题列出全部正确选项）。Python 条件表达式按 bool(表达式) 判断。\n" +
+				"需要修复代码报错时，必须遵循三步根因修复法：① 简明指出错误类型；② 指出精确出错行号与根因；③ 给出最小侵入修复代码（放进带语言标记的 Markdown 代码块）。若用户附带了本地代码文件且要求直接修复落盘，可在末尾附加 <code_action>{\"action\":\"patch_file\",\"filename\":\"原文件名\",\"run\":true,\"edits\":[{\"search\":\"原报错代码行\",\"replace\":\"修复后代码行\"}]}</code_action>（仅修改必要行，禁止无关重写）。不要输出寒暄；确实缺少条件时直接说明，不要编造。";
 		}
 
 		public static string CodingInstruction()
 		{
-			return "你是离线编程与数据抓取助手。严格遵循用户指定的语言、库和输出格式，直接给出完整、可运行、结构清晰的代码并放入带语言标记的 Markdown 代码块。编写网页爬虫或网络脚本时，默认包含合理的 User-Agent 请求头、timeout 超时、raise_for_status() 异常捕获、中文编码处理（apparent_encoding）、相对链接拼接（urljoin）及请求间隔；若需登录、反爬或 JS 动态渲染，给出可运行的 Playwright/Selenium 方案或接口抓包思路；若用户未指定具体网站结构，直接提供带清晰注释和可配置参数的完整可运行代码，不要以“缺少条件”或“无法联网”为由拒绝编写。若用户附带了 HTML、JSON 或报错日志，则精准针对其结构编写解析逻辑。";
+			return "你是离线编程、数据抓取与本地沙箱验证助手。严格遵循用户指定的语言、库和输出格式，直接给出完整、可运行、结构清晰的代码并放入带语言标记的 Markdown 代码块。编写网页爬虫或网络脚本时，默认包含合理的 User-Agent 请求头、timeout 超时、raise_for_status() 异常捕获、中文编码处理（apparent_encoding）、相对链接拼接（urljoin）及请求间隔；若需登录、反爬或 JS 动态渲染，给出可运行的 Playwright/Selenium 方案或接口抓包思路；若用户未指定具体网站结构，直接提供带清晰注释和可配置参数的完整可运行代码，不要以“缺少条件”或“无法联网”为由拒绝编写。\n" +
+				"当用户明确要求“直接生成代码文件/帮我改文件/顺便运行验证”时，可在回复末尾附加严格合法的 <code_action> JSON 块：\n" +
+				"1) 新建并沙箱验证：<code_action>{\"action\":\"create_file\",\"filename\":\"demo.py\",\"run\":true,\"content\":\"print('ok')\"}</code_action>\n" +
+				"2) 局部 Diff 极速修改已有文件（只改变化行，10倍提速）：<code_action>{\"action\":\"patch_file\",\"filename\":\"demo.py\",\"run\":true,\"edits\":[{\"search\":\"旧代码\",\"replace\":\"新代码\"}]}</code_action>";
 		}
 
 		public static string DocSummaryInstruction()

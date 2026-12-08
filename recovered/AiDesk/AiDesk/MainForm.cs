@@ -96,6 +96,8 @@ namespace AiDesk
 
 		private KnowledgeBase knowledgeBase;
 
+		private string activeRepoMap;
+
 		private Panel messageHost;
 
 		private FlowLayoutPanel messageList;
@@ -1377,13 +1379,19 @@ namespace AiDesk
 		{
 			using (FolderBrowserDialog dialog = new FolderBrowserDialog
 			{
-				Description = "选择代码文件夹；仅添加前 20 个相关文件"
+				Description = "选择代码项目文件夹（自动生成 RepoMap 骨架地图并入库混合 RAG 知识库）"
 			})
 			{
 				if (dialog.ShowDialog(this) != DialogResult.OK)
 				{
 					return;
 				}
+				int scannedFiles;
+				activeRepoMap = RepoMap.BuildProjectSkeleton(dialog.SelectedPath, 3600, out scannedFiles);
+				int kbFiles = 0;
+				int kbChunks = (knowledgeBase != null) ? knowledgeBase.IndexDirectory(dialog.SelectedPath, out kbFiles) : 0;
+				UpdateKbButtonLabel();
+
 				string[] extensions = new string[21]
 				{
 					".cs", ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".c", ".h", ".cpp",
@@ -1393,18 +1401,21 @@ namespace AiDesk
 				int count = 0;
 				foreach (string path in Directory.EnumerateFiles(dialog.SelectedPath, "*", SearchOption.AllDirectories))
 				{
-					if (path.IndexOf("\\.git\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\bin\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\obj\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) < 0 && Array.IndexOf(extensions, Path.GetExtension(path).ToLowerInvariant()) >= 0 && !attachments.Exists((PendingAttachment a) => string.Equals(a.Path, path, StringComparison.OrdinalIgnoreCase)))
+					if (path.IndexOf("\\.git\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\bin\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\obj\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\__pycache__\\", StringComparison.OrdinalIgnoreCase) < 0 && Array.IndexOf(extensions, Path.GetExtension(path).ToLowerInvariant()) >= 0 && !attachments.Exists((PendingAttachment a) => string.Equals(a.Path, path, StringComparison.OrdinalIgnoreCase)))
 					{
 						await AddAttachment(path);
 						count++;
-						if (count >= 20)
+						if (count >= 8)
 						{
-							SetStatus("已添加前 20 个代码文件，请移除无关文件");
 							break;
 						}
 					}
 				}
-				if (count == 0)
+				if (scannedFiles > 0 || kbFiles > 0 || count > 0)
+				{
+					SetStatus(string.Format("项目已加载：RepoMap 扫描 {0} 个源码文件，知识库索引 {1} 篇（{2} 切片），已附加前 {3} 个核心文件", scannedFiles, kbFiles, kbChunks, count));
+				}
+				else
 				{
 					SetStatus("没有找到可添加的代码文件");
 				}
@@ -1540,6 +1551,19 @@ namespace AiDesk
 						effectivePrompt = effectivePrompt.Substring(0, Math.Max(1000, budget - 200));
 					}
 				}
+				// C2: 自动注入报错堆栈精准切片（±25行 + 高频诊断提示）与项目 RepoMap 骨架地图
+				string errorContext = CodeAgent.BuildErrorAnchoredContext(prompt, lastTurnAttachmentPaths);
+				if (!string.IsNullOrWhiteSpace(errorContext))
+				{
+					effectivePrompt = errorContext + "\r\n\r\n" + effectivePrompt;
+				}
+				if (!string.IsNullOrWhiteSpace(activeRepoMap) && (turnIntent == UserIntent.CodeFix || turnIntent == UserIntent.CrawlerOrCoding))
+				{
+					if (effectivePrompt.Length + activeRepoMap.Length + 400 < budget)
+					{
+						effectivePrompt = activeRepoMap + "\r\n\r\n" + effectivePrompt;
+					}
+				}
 				// P2: 若用户已导入本地持久化知识库，自动检索 Top-5 精准出处片段注入
 				if (knowledgeBase != null && knowledgeBase.ChunkCount > 0)
 				{
@@ -1609,13 +1633,46 @@ namespace AiDesk
 						processedAnswer = retryProcessed;
 					}
 				}
+				// C1: 代码生成 / 局部 Diff 补丁 + 本地沙箱 4 轮自愈验证闭环（带防死循环 Loop Guard）
+				CodeActionOutcome codeOutcome = CodeAgent.ProcessModelCodeActions(root, processedAnswer, lastTurnAttachmentPaths);
+				processedAnswer = codeOutcome.CleanedResponse;
+				string prevErrFp = codeOutcome.ErrorFingerprint;
+				for (int codeHeal = 1; codeHeal <= 3 && codeOutcome.Errors.Count > 0; codeHeal++)
+				{
+					SetStatus(string.Format("沙箱检测到代码报错，正在自动诊断与自愈修复（第 {0}/4 轮）...", codeHeal + 1));
+					string errSummary = string.Join("\r\n", codeOutcome.Errors.ToArray());
+					string slicedErr = CodeAgent.BuildErrorAnchoredContext(errSummary, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
+					bool repeatedSameErr = (codeHeal > 1 && !string.IsNullOrEmpty(prevErrFp) && string.Equals(prevErrFp, codeOutcome.ErrorFingerprint, StringComparison.Ordinal));
+					string loopGuardTip = repeatedSameErr
+						? "注意：你上一轮触发了完全相同的错误，禁止重复刚才的改法，请彻底换一种实现策略！"
+						: "请先定位精确出错行根因，再用最小 patch_file 或 create_file 修正。";
+					messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
+					messagesPayload.Add(new Dictionary<string, object>
+					{
+						{ "role", "user" },
+						{ "content", "本地沙箱校验/运行失败：\r\n" + errSummary + (string.IsNullOrEmpty(slicedErr) ? "" : ("\r\n\r\n" + slicedErr)) + "\r\n\r\n" + loopGuardTip + "请重新输出修复后的完整 <code_action>{...}</code_action>。" }
+					});
+					StringBuilder codeRetryBuf = new StringBuilder();
+					await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { codeRetryBuf.Append(t); }, null, requestCancellation.Token);
+					string codeRetryAnswer = codeRetryBuf.ToString();
+					if (string.IsNullOrWhiteSpace(codeRetryAnswer)) break;
+					prevErrFp = codeOutcome.ErrorFingerprint;
+					answer = codeRetryAnswer;
+					codeOutcome = CodeAgent.ProcessModelCodeActions(root, codeRetryAnswer, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
+					if (codeOutcome.Errors.Count == 0)
+					{
+						processedAnswer = codeOutcome.CleanedResponse + "\r\n\r\n🛠️ *（已通过沙箱第 " + (codeHeal + 1) + " 轮自动诊断与自愈修复，ExitCode=0）*";
+						break;
+					}
+					processedAnswer = codeOutcome.CleanedResponse;
+				}
 				if (generatedOfficeFiles.Count > 0)
 				{
 					lastGeneratedOfficeFile = generatedOfficeFiles[generatedOfficeFiles.Count - 1];
 				}
 				if (undoOfficeButton != null)
 				{
-					undoOfficeButton.Enabled = OfficeSuite.HasUndoSnapshot;
+					undoOfficeButton.Enabled = OfficeSuite.HasUndoSnapshot || CodeAgent.HasUndoSnapshot;
 				}
 				assistantMessage.Content = processedAnswer;
 				bubble.SetContent(processedAnswer);
@@ -1906,16 +1963,23 @@ namespace AiDesk
 		private void OnUndoOffice(object sender, EventArgs e)
 		{
 			string restored;
+			if (CodeAgent.HasUndoSnapshot && CodeAgent.UndoLastCodeChange(out restored))
+			{
+				undoOfficeButton.Enabled = OfficeSuite.HasUndoSnapshot || CodeAgent.HasUndoSnapshot;
+				SetStatus("已一键撤销并还原代码快照：" + Path.GetFileName(restored));
+				MessageBox.Show("已成功还原修改前的代码文件：\r\n" + restored, "撤销修改", MessageBoxButtons.OK, MessageBoxIcon.Information);
+				return;
+			}
 			if (OfficeSuite.UndoLastModification(out restored))
 			{
-				undoOfficeButton.Enabled = OfficeSuite.HasUndoSnapshot;
+				undoOfficeButton.Enabled = OfficeSuite.HasUndoSnapshot || CodeAgent.HasUndoSnapshot;
 				SetStatus("已一键撤销并还原快照：" + Path.GetFileName(restored));
 				MessageBox.Show("已成功还原修改前的快照文件：\r\n" + restored, "撤销修改", MessageBoxButtons.OK, MessageBoxIcon.Information);
 			}
 			else
 			{
 				undoOfficeButton.Enabled = false;
-				SetStatus("当前没有可撤销的 Office 修改快照");
+				SetStatus("当前没有可撤销的 Office 或代码修改快照");
 			}
 		}
 
