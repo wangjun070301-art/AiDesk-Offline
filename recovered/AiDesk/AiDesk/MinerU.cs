@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -19,13 +20,71 @@ namespace AiDesk
 {
 	internal static class MinerU
 	{
-		private const string CacheVersion = "v2";
+		private const string CacheVersion = "v3";
+		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V27";
 
 		private static readonly object OcrServerLock = new object();
 		private static Process ocrServerProcess;
 		private static ProcessJob ocrServerJob;
 		private static int ocrServerPort;
 		private static string ocrServerToken;
+
+		/// <summary>
+		/// 热更新自同步：若本地 runtime\mineru\offline_bootstrap.py 为旧版，自动用内嵌 v2.7 高速版覆写。
+		/// </summary>
+		internal static void EnsureBootstrapUpToDate(string root)
+		{
+			try
+			{
+				string runtimeDir = Path.Combine(root, "runtime", "mineru");
+				if (!Directory.Exists(runtimeDir)) return;
+				string target = Path.Combine(runtimeDir, "offline_bootstrap.py");
+				if (File.Exists(target))
+				{
+					string head = File.ReadAllText(target, Encoding.UTF8);
+					if (head.IndexOf(BootstrapMarker, StringComparison.Ordinal) >= 0)
+					{
+						return;
+					}
+				}
+				using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("AiDesk.offline_bootstrap.py"))
+				{
+					if (resStream == null) return;
+					using (StreamReader sr = new StreamReader(resStream, Encoding.UTF8))
+					{
+						string latestScript = sr.ReadToEnd();
+						if (!string.IsNullOrWhiteSpace(latestScript))
+						{
+							File.WriteAllText(target, latestScript, new UTF8Encoding(false));
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		/// <summary>
+		/// 后台静默预热常驻 OCR + 页级混合 PDF 微服，让首张图片/PDF 识别接近零等待。
+		/// </summary>
+		public static void PrewarmOcrServerInBackground(string root)
+		{
+			if (!Available(root)) return;
+			Task.Run(delegate
+			{
+				try
+				{
+					EnsureBootstrapUpToDate(root);
+					int port;
+					string auth;
+					EnsureOcrServerRunning(root, CancellationToken.None, out port, out auth);
+				}
+				catch
+				{
+				}
+			});
+		}
 
 		public static bool Available(string root)
 		{
@@ -86,14 +145,20 @@ namespace AiDesk
 				return cached;
 			}
 
-			// 快路径 1：纯文字/表格/代码 .docx 直接用 .NET 原生 OpenXML 解析（带段落编号，支持模型直接修改）
+			// 快路径 1：.docx 原生 OpenXML 毫秒级提取（含大插图时自动并发走常驻 OCR，彻底绕开 60 秒 LibreOffice）
 			if (extension == ".docx")
 			{
 				string indexedDocx = OfficeSuite.ReadDocxIndexed(path);
-				if (!string.IsNullOrWhiteSpace(indexedDocx))
+				string embeddedImgOcr = TryOcrDocxEmbeddedImages(root, path, token);
+				if (!string.IsNullOrWhiteSpace(indexedDocx) || !string.IsNullOrWhiteSpace(embeddedImgOcr))
 				{
-					TryWriteCache(root, cacheKey, indexedDocx);
-					return indexedDocx;
+					string combined = (indexedDocx ?? "").Trim();
+					if (!string.IsNullOrWhiteSpace(embeddedImgOcr))
+					{
+						combined = (combined.Length > 0 ? (combined + "\r\n\r\n") : "") + embeddedImgOcr;
+					}
+					TryWriteCache(root, cacheKey, combined);
+					return combined;
 				}
 				string fastDocx = TryExtractDocxFast(path);
 				if (!string.IsNullOrWhiteSpace(fastDocx))
@@ -114,7 +179,7 @@ namespace AiDesk
 				}
 			}
 
-			// 快路径 2：图片优先走常驻轻量 PaddleOCR 微服（第 2 张起 ~150ms 秒出）
+			// 快路径 2：图片优先走常驻轻量 PaddleOCR 微服（内置 EXIF 扶正 + 1600px 智能缩放 + CLAHE + 双栏分栏）
 			if (IsImageExtension(extension) && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AIDESK_FORCE_MINERU")))
 			{
 				string fastImg = TryOcrViaResidentServer(root, path, token);
@@ -122,6 +187,17 @@ namespace AiDesk
 				{
 					TryWriteCache(root, cacheKey, fastImg);
 					return fastImg;
+				}
+			}
+
+			// 快路径 2.5：PDF 走常驻微服“页级混合路由”（电子文字页 2ms/页直提，纯扫描页 150DPI 走内存常驻 OCR）
+			if (extension == ".pdf" && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AIDESK_FORCE_MINERU")))
+			{
+				string fastPdf = TryExtractPdfViaResidentServer(root, path, token);
+				if (!string.IsNullOrWhiteSpace(fastPdf))
+				{
+					TryWriteCache(root, cacheKey, fastPdf);
+					return fastPdf;
 				}
 			}
 
@@ -263,8 +339,140 @@ namespace AiDesk
 			return null;
 		}
 
+		private static string TryExtractPdfViaResidentServer(string root, string pdfPath, CancellationToken token)
+		{
+			try
+			{
+				int port;
+				string authToken;
+				if (!EnsureOcrServerRunning(root, token, out port, out authToken))
+				{
+					return null;
+				}
+				using (HttpClient client = new HttpClient(new HttpClientHandler { UseProxy = false }))
+				{
+					client.Timeout = TimeSpan.FromSeconds(120);
+					client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", authToken);
+					JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 67108864 };
+					string bodyJson = ser.Serialize(new Dictionary<string, object> { { "path", pdfPath } });
+					using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + port + "/extract_pdf"))
+					{
+						req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
+						using (token.Register(delegate { client.CancelPendingRequests(); }))
+						{
+							HttpResponseMessage resp = client.SendAsync(req, token).GetAwaiter().GetResult();
+							if (!resp.IsSuccessStatusCode) return null;
+							string respJson = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+							Dictionary<string, object> dict = ser.DeserializeObject(respJson) as Dictionary<string, object>;
+							object textObj;
+							if (dict != null && dict.TryGetValue("text", out textObj) && textObj != null)
+							{
+								string txt = textObj.ToString().Trim();
+								return txt.Length > 0 ? txt : null;
+							}
+						}
+					}
+				}
+			}
+			catch (OperationCanceledException)
+			{
+				throw;
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		private static string TryOcrDocxEmbeddedImages(string root, string docxPath, CancellationToken token)
+		{
+			if (!Available(root)) return null;
+			string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskDocxImg_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+			try
+			{
+				List<string> imgPaths = new List<string>();
+				using (Package package = Package.Open(docxPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+				{
+					int idx = 0;
+					foreach (PackagePart part in package.GetParts())
+					{
+						string uri = part.Uri.ToString();
+						if (!uri.StartsWith("/word/media/", StringComparison.OrdinalIgnoreCase)) continue;
+						string ext = (Path.GetExtension(uri) ?? "").ToLowerInvariant();
+						if (!IsImageExtension(ext)) continue;
+						using (Stream s = part.GetStream(FileMode.Open, FileAccess.Read))
+						{
+							if (s.Length < 15360) continue; // 跳过 <15KB 小图标/装饰线
+							Directory.CreateDirectory(tmpDir);
+							string outImg = Path.Combine(tmpDir, "img_" + (++idx) + ext);
+							using (FileStream fs = File.Create(outImg))
+							{
+								s.CopyTo(fs);
+							}
+							imgPaths.Add(outImg);
+							if (imgPaths.Count >= 12) break;
+						}
+					}
+				}
+				if (imgPaths.Count == 0) return null;
+
+				int port;
+				string authToken;
+				if (!EnsureOcrServerRunning(root, token, out port, out authToken)) return null;
+				using (HttpClient client = new HttpClient(new HttpClientHandler { UseProxy = false }))
+				{
+					client.Timeout = TimeSpan.FromSeconds(90);
+					client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", authToken);
+					JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 67108864 };
+					string bodyJson = ser.Serialize(new Dictionary<string, object> { { "paths", imgPaths.ToArray() } });
+					using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + port + "/ocr_batch"))
+					{
+						req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
+						using (token.Register(delegate { client.CancelPendingRequests(); }))
+						{
+							HttpResponseMessage resp = client.SendAsync(req, token).GetAwaiter().GetResult();
+							if (!resp.IsSuccessStatusCode) return null;
+							string respJson = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+							Dictionary<string, object> dict = ser.DeserializeObject(respJson) as Dictionary<string, object>;
+							object textsObj;
+							if (dict != null && dict.TryGetValue("texts", out textsObj) && textsObj is object[])
+							{
+								StringBuilder sb = new StringBuilder();
+								int imgNo = 0;
+								foreach (object item in (object[])textsObj)
+								{
+									imgNo++;
+									string t = (item != null) ? item.ToString().Trim() : "";
+									if (!string.IsNullOrEmpty(t))
+									{
+										sb.AppendLine("### [文档插图 " + imgNo + " OCR 识别内容]");
+										sb.AppendLine(t);
+										sb.AppendLine();
+									}
+								}
+								return sb.ToString().Trim();
+							}
+						}
+					}
+				}
+			}
+			catch (OperationCanceledException)
+			{
+				throw;
+			}
+			catch
+			{
+			}
+			finally
+			{
+				TryDelete(tmpDir);
+			}
+			return null;
+		}
+
 		private static bool EnsureOcrServerRunning(string root, CancellationToken token, out int port, out string authToken)
 		{
+			EnsureBootstrapUpToDate(root);
 			lock (OcrServerLock)
 			{
 				if (ocrServerProcess != null && !ocrServerProcess.HasExited)

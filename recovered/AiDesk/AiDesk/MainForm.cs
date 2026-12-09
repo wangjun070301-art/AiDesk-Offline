@@ -212,6 +212,14 @@ namespace AiDesk
 					SetStatus("就绪 · " + llama.ActiveBackend);
 					// v2.6.0: 启动就绪后在后台静默预热固定 System Prompt KV Cache，首次提问秒级响应
 					Task unusedWarmup = llama.WarmupPromptCacheAsync(PromptComposer.FixedBaseSystemInstruction(), closing.Token);
+					// v2.7.0: 延迟 2 秒静默预热常驻 OCR + 页级混合 PDF 微服，首张图片/PDF 识别接近零等待
+					Task unusedOcrWarmup = Task.Delay(2000, closing.Token).ContinueWith(delegate(Task t)
+					{
+						if (!t.IsCanceled && !closing.IsCancellationRequested)
+						{
+							MinerU.PrewarmOcrServerInBackground(root);
+						}
+					}, TaskScheduler.Default);
 				}
 				catch (Exception ex)
 				{

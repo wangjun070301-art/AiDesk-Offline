@@ -8,7 +8,7 @@ if exist build\arguments.rsp del /q build\arguments.rsp
 dir /s /b AiDesk\*.cs > build\sources.txt
 echo %CD%\Properties\AssemblyInfo.cs >> build\sources.txt
 for /f "delims=" %%f in (build\sources.txt) do echo "%%f" >> build\arguments.rsp
-%CSC% /nologo /utf8output /target:winexe /platform:anycpu /optimize+ /out:build\AiDesk.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Net.Http.dll /reference:System.Web.Extensions.dll /reference:System.Xml.dll /reference:"%WPF%\WindowsBase.dll" @build\arguments.rsp
+%CSC% /nologo /utf8output /target:winexe /platform:anycpu /optimize+ /out:build\AiDesk.exe /resource:"..\..\release\AiDesk-MinerU-Compact\runtime\mineru\offline_bootstrap.py",AiDesk.offline_bootstrap.py /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Net.Http.dll /reference:System.Web.Extensions.dll /reference:System.Xml.dll /reference:"%WPF%\WindowsBase.dll" @build\arguments.rsp
 if errorlevel 1 exit /b 1
 %CSC% /nologo /utf8output /target:exe /out:build\FocusedTests.exe /reference:build\AiDesk.exe /reference:System.dll /reference:"%WPF%\WindowsBase.dll" tests\FocusedTests.cs
 if errorlevel 1 exit /b 1

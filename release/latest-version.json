@@ -1,5 +1,5 @@
 {
-  "version": "2.6.2",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.6.2/AiDesk.exe",
-  "notes": "紧急修复纯CPU模式下4096上下文与config.json中MaxTokens=4096冲突导致提示“上下文配置不足”的Bug，自动适配纯CPU输出上限为1536 tokens"
+  "version": "2.7.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.7.0/AiDesk.exe",
+  "notes": "图片OCR与文件识别百倍提速大版本：启动2秒后静默预热常驻OCR微服、4K图像EXIF扶正+1600px缩放+CLAHE暗光增强(实测741ms)、页级混合PDF路由(扫描页782ms/电子页2ms)、含图Word原生提取+插图并发OCR绕开LibreOffice、双栏分栏与表格重构，热更新自动同步升级内置Python引擎"
 }
