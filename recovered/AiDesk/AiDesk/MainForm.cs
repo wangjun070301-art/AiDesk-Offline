@@ -160,6 +160,8 @@ namespace AiDesk
 
 		private bool relayoutingMessageList;
 
+		private bool programmaticScrolling;
+
 		private Button scrollBottomButton;
 
 		private TextBox input;
@@ -350,6 +352,7 @@ namespace AiDesk
 					{
 						lastRenderedStream = snapshot;
 						streamBubble.SetStreamingText(snapshot);
+						RelayoutMessageList();
 						if (autoFollowScroll)
 						{
 							ScrollToBottom();
@@ -798,7 +801,12 @@ namespace AiDesk
 
 		private void UpdateScrollFollowState()
 		{
-			if (messageHost == null || !messageHost.VerticalScroll.Visible)
+			if (programmaticScrolling || messageHost == null || messageList == null)
+			{
+				return;
+			}
+			int maxScrollY = Math.Max(0, (messageList.Height + messageHost.Padding.Vertical) - messageHost.ClientSize.Height);
+			if (maxScrollY <= 4)
 			{
 				autoFollowScroll = true;
 				if (scrollBottomButton != null)
@@ -807,8 +815,8 @@ namespace AiDesk
 				}
 				return;
 			}
-			int viewBottom = messageHost.VerticalScroll.Value + messageHost.ClientSize.Height;
-			bool nearBottom = viewBottom >= messageHost.VerticalScroll.Maximum - 60;
+			int currentScrollY = Math.Max(0, -messageHost.AutoScrollPosition.Y);
+			bool nearBottom = currentScrollY >= maxScrollY - 80;
 			autoFollowScroll = nearBottom;
 			if (scrollBottomButton != null)
 			{
@@ -1033,10 +1041,25 @@ namespace AiDesk
 					}
 					y += ctrl.Height + 8;
 				}
-				int targetH = Math.Max(1, y + 24);
+				int targetH = Math.Max(1, y + 12);
 				if (messageList.Width != w || messageList.Height != targetH)
 				{
 					messageList.Size = new Size(w, targetH);
+				}
+				// 若内容因流式转代码块而变矮，立刻将过头的滚动偏移钳回新底部，杜绝底部留白
+				int maxScroll = Math.Max(0, (targetH + messageHost.Padding.Vertical) - messageHost.ClientSize.Height);
+				int curScroll = Math.Max(0, -messageHost.AutoScrollPosition.Y);
+				if (curScroll > maxScroll)
+				{
+					programmaticScrolling = true;
+					try
+					{
+						messageHost.AutoScrollPosition = new Point(0, maxScroll);
+					}
+					finally
+					{
+						programmaticScrolling = false;
+					}
 				}
 			}
 			finally
@@ -2294,12 +2317,21 @@ namespace AiDesk
 			{
 				return;
 			}
-			int contentBottom = messageList.Height + messageHost.Padding.Vertical;
-			int maxScroll = Math.Max(0, contentBottom - messageHost.ClientSize.Height);
-			messageHost.AutoScrollPosition = new Point(0, maxScroll);
-			if (scrollBottomButton != null)
+			programmaticScrolling = true;
+			try
 			{
-				scrollBottomButton.Visible = false;
+				messageHost.PerformLayout();
+				int contentBottom = messageList.Height + messageHost.Padding.Vertical;
+				int maxScroll = Math.Max(0, contentBottom - messageHost.ClientSize.Height);
+				messageHost.AutoScrollPosition = new Point(0, maxScroll);
+				if (scrollBottomButton != null)
+				{
+					scrollBottomButton.Visible = false;
+				}
+			}
+			finally
+			{
+				programmaticScrolling = false;
 			}
 		}
 

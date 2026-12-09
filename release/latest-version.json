@@ -1,5 +1,5 @@
 {
-  "version": "3.3.2",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.3.2/AiDesk.exe",
-  "notes": "滚动跟随与界面细节完善：1.彻底修复每次打开/切回窗口滚动条跳回最顶部问题(新增NoAutoJumpPanel禁止WinForms自动拉顶+启动首帧/切会话精准锁定最新对话底部)；2.顺手修复窄窗/高DPI下底部工具栏“直接提问”遮挡“撤销修改”按钮问题；3.包含v3.3.1的UI排版重写(零截断)与全窗口拖拽多图/多文件、Alt+Q静默连截"
+  "version": "3.3.3",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.3.3/AiDesk.exe",
+  "notes": "彻底根治长对话滚动条停在半路不跟随最新回复的问题：1.RelayoutMessageList实时同步AutoScrollMinSize与内容真实总高；2.ScrollToBottom双保险同步AutoScrollPosition与VerticalScroll.Value并加programmaticScrolling防误判；3.流式输出每一帧与气泡增高时100%紧贴最新回复底部"
 }
