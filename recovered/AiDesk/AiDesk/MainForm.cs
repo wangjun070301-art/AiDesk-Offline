@@ -834,9 +834,16 @@ namespace AiDesk
 			});
 		}
 
+		private int ComputeBubbleWidth()
+		{
+			if (messageHost == null) return 600;
+			int sbReserve = SystemInformation.VerticalScrollBarWidth + 8;
+			return Math.Max(220, messageHost.ClientSize.Width - messageHost.Padding.Horizontal - sbReserve);
+		}
+
 		private void AddBubble(StoredMessage message)
 		{
-			int num = Math.Max(260, messageHost.ClientSize.Width - 32);
+			int num = ComputeBubbleWidth();
 			ChatMessageView chatMessageView = new ChatMessageView(message.Role == "assistant", message.Content ?? "", num, chatFontSize);
 			chatMessageView.CopySucceeded += SetStatus;
 			messageList.Controls.Add(chatMessageView);
@@ -849,15 +856,18 @@ namespace AiDesk
 			{
 				return;
 			}
-			int num = Math.Max(180, messageHost.ClientSize.Width - messageHost.Padding.Horizontal - (messageHost.VerticalScroll.Visible ? SystemInformation.VerticalScrollBarWidth : 0));
+			int num = ComputeBubbleWidth();
 			messageList.Width = num;
 			foreach (Control control in messageList.Controls)
 			{
-				control.Width = num;
 				ChatMessageView view = control as ChatMessageView;
 				if (view != null)
 				{
 					view.SetWidth(num);
+				}
+				else
+				{
+					control.Width = num;
 				}
 			}
 		}
@@ -1770,6 +1780,7 @@ namespace AiDesk
 				assistantMessage.Content = processedAnswer;
 				bubble.SetContent(processedAnswer);
 				bubble.SetStatus("");
+				LayoutTranscript();
 				messageList.PerformLayout();
 				messageHost.PerformLayout();
 				if (autoFollowScroll)
@@ -1841,7 +1852,7 @@ namespace AiDesk
 
 		private ChatMessageView AddStreamingBubble()
 		{
-			ChatMessageView chatMessageView = new ChatMessageView(true, "思考中...", Math.Max(260, messageHost.ClientSize.Width - 32), chatFontSize);
+			ChatMessageView chatMessageView = new ChatMessageView(true, "思考中...", ComputeBubbleWidth(), chatFontSize);
 			chatMessageView.CopySucceeded += SetStatus;
 			chatMessageView.SetStreamingText("思考中...");
 			messageList.Controls.Add(chatMessageView);

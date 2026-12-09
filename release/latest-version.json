@@ -1,5 +1,5 @@
 {
-  "version": "3.0.1",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.0.1/AiDesk.exe",
-  "notes": "修复高DPI(150%/200%)下代码块右上角“复制代码”按钮被压扁裁剪以及与顶部“复制全文”按钮边缘重叠的显示问题，改为按实际字体高度自适应排布"
+  "version": "3.0.2",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.0.2/AiDesk.exe",
+  "notes": "彻底重构气泡与代码块布局(Dock自适应替代手工坐标计算)：修复LayoutTranscript先改Width导致SetWidth跳过重排、以及垂直滚动条出现时“复制全文/复制代码”右侧被截断的根因，任何分辨率与缩放下均100%对齐"
 }

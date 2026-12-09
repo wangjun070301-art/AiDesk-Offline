@@ -29,6 +29,8 @@ namespace AiDesk
 
 		private readonly bool assistant;
 
+		private readonly Panel headerBar;
+
 		private readonly FlowLayoutPanel stack;
 
 		private readonly Label roleLabel;
@@ -116,32 +118,44 @@ namespace AiDesk
 			base.Width = width;
 			AutoSize = false;
 			BackColor = bubbleColor;
-			base.Padding = new Padding(12, 5, 12, 7);
+			base.Padding = new Padding(12, 6, 12, 8);
 			base.Margin = new Padding(0, 0, 0, 6);
+			contentWidth = Math.Max(120, width - 24);
+
+			Size copySz = TextRenderer.MeasureText("复制全文", SmallUiFont);
+			int copyW = Math.Max(82, copySz.Width + 24);
+			int copyH = Math.Max(26, copySz.Height + 10);
+			int headerH = Math.Max(30, copyH + 4);
+
+			headerBar = new Panel
+			{
+				Dock = DockStyle.Top,
+				Height = headerH,
+				BackColor = Color.Transparent,
+				Padding = new Padding(0, 0, 0, 4)
+			};
+
 			roleLabel = new Label
 			{
 				Text = (assistant ? "助手" : "你"),
 				AutoSize = true,
+				Dock = DockStyle.Left,
+				TextAlign = ContentAlignment.MiddleLeft,
 				Font = RoleFont,
 				ForeColor = (assistant ? Color.FromArgb(36, 88, 193) : Color.FromArgb(48, 86, 147)),
-				BackColor = Color.Transparent,
-				Location = new Point(12, 6)
+				BackColor = Color.Transparent
 			};
-			Size copySz = TextRenderer.MeasureText("复制全文", SmallUiFont);
-			int copyW = Math.Max(78, copySz.Width + 22);
-			int copyH = Math.Max(26, copySz.Height + 10);
 			copyAllButton = new Button
 			{
 				Text = "复制全文",
+				Dock = DockStyle.Right,
 				Width = copyW,
-				Height = copyH,
 				FlatStyle = FlatStyle.Flat,
 				BackColor = Color.FromArgb(244, 246, 249),
 				ForeColor = TextColor,
 				Font = SmallUiFont,
 				Visible = assistant,
-				TabStop = true,
-				Location = new Point(width - copyW - 12, 4)
+				TabStop = true
 			};
 			copyAllButton.FlatAppearance.BorderColor = BorderColor;
 			copyAllButton.Click += delegate
@@ -155,28 +169,31 @@ namespace AiDesk
 			{
 				Text = "",
 				AutoSize = true,
+				Dock = DockStyle.Right,
+				TextAlign = ContentAlignment.MiddleRight,
+				Padding = new Padding(0, 0, 8, 0),
 				Font = SmallUiFont,
 				ForeColor = MutedColor,
 				BackColor = Color.Transparent,
-				Visible = false,
-				Location = new Point(Math.Max(60, width - 190), 10)
+				Visible = false
 			};
-			int headerBottom = Math.Max(28, copyAllButton.Bottom + 6);
+			headerBar.Controls.Add(roleLabel);
+			headerBar.Controls.Add(statusLabel);
+			headerBar.Controls.Add(copyAllButton);
+
 			stack = new FlowLayoutPanel
 			{
 				AutoSize = false,
 				FlowDirection = FlowDirection.TopDown,
 				WrapContents = false,
 				BackColor = bubbleColor,
-				Location = new Point(12, headerBottom),
-				Width = width - 24,
+				Location = new Point(12, base.Padding.Top + headerH + 2),
+				Width = contentWidth,
 				Height = 1,
 				TabStop = false
 			};
-			base.Controls.Add(roleLabel);
-			base.Controls.Add(copyAllButton);
-			base.Controls.Add(statusLabel);
 			base.Controls.Add(stack);
+			base.Controls.Add(headerBar);
 			base.Paint += OnPaintBubble;
 			Render();
 		}
@@ -237,12 +254,13 @@ namespace AiDesk
 
 		public void SetWidth(int width)
 		{
-			if (width != base.Width)
+			int safeW = Math.Max(180, width);
+			int targetContentW = Math.Max(120, safeW - 24);
+			if (safeW != base.Width || targetContentW != contentWidth || stack.Width != targetContentW)
 			{
-				base.Width = width;
-				contentWidth = width - 24;
-				copyAllButton.Left = width - copyAllButton.Width - 12;
-				statusLabel.Left = Math.Max(60, width - 190);
+				base.Width = safeW;
+				contentWidth = targetContentW;
+				stack.Location = new Point(12, base.Padding.Top + headerBar.Height + 2);
 				stack.Width = contentWidth;
 				Render();
 			}
@@ -639,7 +657,7 @@ namespace AiDesk
 			Font font = codeFont;
 			int num = MeasureCodeHeight(code, font, 640);
 			Size btnSz = TextRenderer.MeasureText("复制代码", SmallUiFont);
-			int btnW = Math.Max(80, btnSz.Width + 22);
+			int btnW = Math.Max(82, btnSz.Width + 24);
 			int btnH = Math.Max(26, btnSz.Height + 10);
 			int num2 = Math.Max(34, btnH + 8);
 			Panel obj = new Panel
@@ -651,32 +669,31 @@ namespace AiDesk
 			};
 			Panel panel = new Panel
 			{
+				Dock = DockStyle.Top,
 				Height = num2,
-				Width = width,
 				BackColor = Color.FromArgb(239, 241, 245),
-				Location = new Point(0, 0)
+				Padding = new Padding(10, 4, 8, 4)
 			};
 			string langText = string.IsNullOrWhiteSpace(segment.Language) ? "代码" : segment.Language;
-			Size lblSz = TextRenderer.MeasureText(langText, SmallUiFont);
 			Label value = new Label
 			{
 				Text = langText,
 				AutoSize = true,
+				Dock = DockStyle.Left,
+				TextAlign = ContentAlignment.MiddleLeft,
 				Font = SmallUiFont,
 				ForeColor = MutedColor,
-				BackColor = Color.Transparent,
-				Location = new Point(10, Math.Max(4, (num2 - lblSz.Height) / 2))
+				BackColor = Color.Transparent
 			};
 			Button copy = new Button
 			{
 				Text = "复制代码",
+				Dock = DockStyle.Right,
 				Width = btnW,
-				Height = btnH,
 				FlatStyle = FlatStyle.Flat,
 				BackColor = Color.FromArgb(247, 248, 250),
 				ForeColor = TextColor,
-				Font = SmallUiFont,
-				Location = new Point(Math.Max(80, width - btnW - 8), Math.Max(3, (num2 - btnH) / 2))
+				Font = SmallUiFont
 			};
 			copy.FlatAppearance.BorderColor = BorderColor;
 			copy.Click += delegate
@@ -689,6 +706,7 @@ namespace AiDesk
 			RichTextBox value2 = new RichTextBox
 			{
 				Text = code,
+				Dock = DockStyle.Fill,
 				ReadOnly = true,
 				BorderStyle = BorderStyle.None,
 				ScrollBars = RichTextBoxScrollBars.Both,
@@ -701,14 +719,12 @@ namespace AiDesk
 				Font = font,
 				Cursor = Cursors.IBeam,
 				TabStop = true,
-				ContextMenuStrip = CreateCopyMenu(),
-				Location = new Point(0, num2),
-				Size = new Size(width, num)
+				ContextMenuStrip = CreateCopyMenu()
 			};
 			panel.Controls.Add(value);
 			panel.Controls.Add(copy);
-			obj.Controls.Add(panel);
 			obj.Controls.Add(value2);
+			obj.Controls.Add(panel);
 			return obj;
 		}
 
