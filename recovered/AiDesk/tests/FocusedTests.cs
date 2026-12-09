@@ -624,9 +624,9 @@ internal static class FocusedTests
             File.WriteAllText(bootPath, "# old v1 script", Encoding.UTF8);
             MinerU.EnsureBootstrapUpToDate(tmpRoot);
             string upgraded = File.ReadAllText(bootPath, Encoding.UTF8);
-            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V27", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
-            Assert(upgraded.IndexOf("/extract_pdf", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("/ocr_batch", StringComparison.Ordinal) >= 0, "Upgraded bootstrap must include /extract_pdf and /ocr_batch endpoints");
-            Console.WriteLine("  [PASS] v2.7 Embedded offline_bootstrap.py auto-upgrade (hot-update carries Python engine)");
+            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V28", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
+            Assert(upgraded.IndexOf("/extract_pdf", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("FastCascadeOcrEngine", StringComparison.Ordinal) >= 0, "Upgraded bootstrap must include FastCascadeOcrEngine and /extract_pdf");
+            Console.WriteLine("  [PASS] v2.8 Embedded offline_bootstrap.py auto-upgrade (FastCascadeOcrEngine + pipelined PDF)");
         }
         finally { try { Directory.Delete(tmpRoot, true); } catch { } }
     }

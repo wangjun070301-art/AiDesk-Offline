@@ -1,5 +1,5 @@
 {
-  "version": "2.7.1",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.7.1/AiDesk.exe",
-  "notes": "修复纯CPU模式下输出不完整与偶发字符重复Bug：CPU分支显式锁定--device none --gpu-layers 0杜绝集显Vulkan误卸载损坏token、纯CPU上下文提升至6144与单次输出提升至2560、对齐Qwen3官方repeat_penalty=1.0防代码拼写异常、代码块高度增至640px，含v2.7.0全部图片OCR与PDF百倍提速"
+  "version": "2.8.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.8.0/AiDesk.exe",
+  "notes": "重写高精度极速图片与文档识别引擎(零改动界面与上下文)：自动纯色裁边(4K图282ms)、斜拍纠偏+去阴影CLAHE(222ms零错字)、双引擎置信度级联(疑难行自动调用134MB Server精校)、PDF双线程预渲染流水线+自动去页眉页脚(3页扫描PDF仅1.04s)、PPTX表格/演讲者备注/插图批量OCR"
 }

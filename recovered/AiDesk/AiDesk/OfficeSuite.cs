@@ -1287,6 +1287,67 @@ namespace AiDesk
 								}
 							}
 						}
+						// v2.8.0: 提取幻灯片内表格与演讲者备注（Notes），避免遗漏关键信息
+						XmlNodeList tblNodes = sldXml.SelectNodes(".//a:tbl", sns);
+						if (tblNodes != null)
+						{
+							foreach (XmlNode tbl in tblNodes)
+							{
+								XmlNodeList trs = tbl.SelectNodes("./a:tr", sns);
+								if (trs == null) continue;
+								for (int ri = 0; ri < trs.Count; ri++)
+								{
+									XmlNodeList tcs = trs[ri].SelectNodes("./a:tc", sns);
+									if (tcs == null || tcs.Count == 0) continue;
+									List<string> cells = new List<string>();
+									foreach (XmlNode tc in tcs)
+									{
+										StringBuilder cellSb = new StringBuilder();
+										XmlNodeList ts = tc.SelectNodes(".//a:t", sns);
+										if (ts != null) foreach (XmlNode t in ts) cellSb.Append(t.InnerText);
+										cells.Add(cellSb.ToString().Trim().Replace("|", "\\|"));
+									}
+									sb.Append("| ").Append(string.Join(" | ", cells.ToArray())).AppendLine(" |");
+									if (ri == 0)
+									{
+										string[] seps = new string[cells.Count];
+										for (int si = 0; si < seps.Length; si++) seps[si] = "---";
+										sb.Append("| ").Append(string.Join(" | ", seps)).AppendLine(" |");
+									}
+								}
+							}
+						}
+						try
+						{
+							PackagePart sldPart = pkg.GetPart(sldUri);
+							foreach (PackageRelationship srel in sldPart.GetRelationships())
+							{
+								if (srel.RelationshipType != null && srel.RelationshipType.IndexOf("notesSlide", StringComparison.OrdinalIgnoreCase) >= 0)
+								{
+									Uri noteUri = PackUriHelper.ResolvePartUri(sldUri, srel.TargetUri);
+									if (pkg.PartExists(noteUri))
+									{
+										XmlDocument noteXml = LoadXmlPart(pkg.GetPart(noteUri));
+										XmlNodeList nts = noteXml.SelectNodes(".//a:t", sns);
+										StringBuilder noteSb = new StringBuilder();
+										if (nts != null) foreach (XmlNode t in nts) noteSb.Append(t.InnerText);
+										string noteText = noteSb.ToString().Trim();
+										bool allDigits = noteText.Length > 0;
+										for (int ni = 0; ni < noteText.Length; ni++)
+										{
+											if (!char.IsDigit(noteText[ni])) { allDigits = false; break; }
+										}
+										if (noteText.Length > 0 && !allDigits)
+										{
+											sb.Append("[备注] ").AppendLine(noteText);
+										}
+									}
+								}
+							}
+						}
+						catch
+						{
+						}
 						sb.AppendLine();
 					}
 				}

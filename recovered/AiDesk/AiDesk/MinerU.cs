@@ -20,8 +20,8 @@ namespace AiDesk
 {
 	internal static class MinerU
 	{
-		private const string CacheVersion = "v3";
-		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V27";
+		private const string CacheVersion = "v4";
+		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V28";
 
 		private static readonly object OcrServerLock = new object();
 		private static Process ocrServerProcess;
@@ -149,7 +149,7 @@ namespace AiDesk
 			if (extension == ".docx")
 			{
 				string indexedDocx = OfficeSuite.ReadDocxIndexed(path);
-				string embeddedImgOcr = TryOcrDocxEmbeddedImages(root, path, token);
+				string embeddedImgOcr = TryOcrPackageEmbeddedImages(root, path, "/word/media/", token);
 				if (!string.IsNullOrWhiteSpace(indexedDocx) || !string.IsNullOrWhiteSpace(embeddedImgOcr))
 				{
 					string combined = (indexedDocx ?? "").Trim();
@@ -168,14 +168,21 @@ namespace AiDesk
 				}
 			}
 
-			// 快路径 1.5：Excel (.xlsx/.xls) 与 PowerPoint (.pptx/.ppt) 直接走 OfficeSuite 解析
+			// 快路径 1.5：Excel (.xlsx/.xls) 与 PowerPoint (.pptx/.ppt) 直接走 OfficeSuite 解析（PPTX 同步识别嵌入插图）
 			if (extension == ".xlsx" || extension == ".xls" || extension == ".pptx" || extension == ".ppt")
 			{
-				string officeMd = OfficeSuite.ExtractToMarkdown(root, path, token);
-				if (!string.IsNullOrWhiteSpace(officeMd))
+				string officeMd = "";
+				try { officeMd = OfficeSuite.ExtractToMarkdown(root, path, token); } catch { }
+				string pptImgOcr = (extension == ".pptx") ? TryOcrPackageEmbeddedImages(root, path, "/ppt/media/", token) : null;
+				if (!string.IsNullOrWhiteSpace(officeMd) || !string.IsNullOrWhiteSpace(pptImgOcr))
 				{
-					TryWriteCache(root, cacheKey, officeMd);
-					return officeMd;
+					string combined = (officeMd ?? "").Trim();
+					if (!string.IsNullOrWhiteSpace(pptImgOcr))
+					{
+						combined = (combined.Length > 0 ? (combined + "\r\n\r\n") : "") + pptImgOcr;
+					}
+					TryWriteCache(root, cacheKey, combined);
+					return combined;
 				}
 			}
 
@@ -384,20 +391,20 @@ namespace AiDesk
 			return null;
 		}
 
-		private static string TryOcrDocxEmbeddedImages(string root, string docxPath, CancellationToken token)
+		private static string TryOcrPackageEmbeddedImages(string root, string pkgPath, string mediaPrefix, CancellationToken token)
 		{
 			if (!Available(root)) return null;
-			string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskDocxImg_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+			string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskPkgImg_" + Guid.NewGuid().ToString("N").Substring(0, 8));
 			try
 			{
 				List<string> imgPaths = new List<string>();
-				using (Package package = Package.Open(docxPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+				using (Package package = Package.Open(pkgPath, FileMode.Open, FileAccess.Read, FileShare.Read))
 				{
 					int idx = 0;
 					foreach (PackagePart part in package.GetParts())
 					{
 						string uri = part.Uri.ToString();
-						if (!uri.StartsWith("/word/media/", StringComparison.OrdinalIgnoreCase)) continue;
+						if (!uri.StartsWith(mediaPrefix, StringComparison.OrdinalIgnoreCase)) continue;
 						string ext = (Path.GetExtension(uri) ?? "").ToLowerInvariant();
 						if (!IsImageExtension(ext)) continue;
 						using (Stream s = part.GetStream(FileMode.Open, FileAccess.Read))
