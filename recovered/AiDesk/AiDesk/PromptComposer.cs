@@ -425,10 +425,12 @@ namespace AiDesk
 
 		public static int RequestCharacterBudget(int contextSize, int maxTokens)
 		{
-			int num = (contextSize - maxTokens - 512) * 2;
+			int safeCtx = Math.Max(2048, contextSize);
+			int safeMaxOut = Math.Min(Math.Max(256, maxTokens), Math.Max(512, safeCtx / 2));
+			int num = (safeCtx - safeMaxOut - 512) * 2;
 			if (num < 512)
 			{
-				throw new InvalidOperationException("当前上下文配置不足，请增大上下文或减少输出长度。");
+				num = 1024;
 			}
 			return Math.Min(MaxContextCharacters, num);
 		}

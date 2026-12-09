@@ -593,7 +593,8 @@ internal static class FocusedTests
         Assert(CodeAgent.IsModernCSharpSyntax("Console.WriteLine($\"自定义: {msg}\");"), "C# 6 interpolated string must be detected as modern C#");
         string stripped = CodeAgent.StripResidualActionTags("正文内容\n<code_action>{\"action\":\"create_file\",\"content\":\"unclosed...");
         Assert(stripped.IndexOf("<code_action>", StringComparison.OrdinalIgnoreCase) < 0 && stripped.IndexOf("正文内容", StringComparison.Ordinal) >= 0, "Unclosed <code_action> must be stripped cleanly");
-        Console.WriteLine("  [PASS] v2.6 Three-state code routing, modern C# detection & residual tag stripping");
+        Assert(PromptComposer.RequestCharacterBudget(4096, 4096) >= 1024, "Pure-CPU 4096 ctx with 4096 config MaxTokens must auto-clamp and never throw");
+        Console.WriteLine("  [PASS] v2.6 Three-state code routing, modern C# detection, residual tag stripping & CPU ctx budget clamp");
     }
 
     private static void TestV26LoopGuardAndZeroMojibake()

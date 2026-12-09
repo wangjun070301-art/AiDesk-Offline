@@ -42,6 +42,8 @@ namespace AiDesk
 
 		private readonly int maxTokens;
 
+		public int MaxTokensOverride { get; set; }
+
 		private readonly string apiKey;
 
 		private readonly HttpClient client = new HttpClient(new HttpClientHandler
@@ -87,7 +89,7 @@ namespace AiDesk
 				{ "repeat_last_n", 64 },
 				{ "presence_penalty", 0.08 },
 				{ "cache_prompt", true },
-				{ "max_tokens", maxTokens },
+				{ "max_tokens", (MaxTokensOverride > 0) ? MaxTokensOverride : maxTokens },
 				{
 					"stream_options",
 					new Dictionary<string, object> { { "include_usage", true } }

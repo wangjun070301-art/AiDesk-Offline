@@ -1549,7 +1549,9 @@ namespace AiDesk
 				// v2.6.0: 锁定不可变固定 System Prompt，最大化 llama-server KV Cache 前缀命中率（纯 CPU 多轮追问免重算）
 				conversationSystemPrompt = PromptComposer.FixedBaseSystemInstruction();
 				int effectiveCtx = llama.IsCpuMode ? Math.Min(config.ContextSize, 4096) : config.ContextSize;
-				int budget = PromptComposer.RequestCharacterBudget(effectiveCtx, config.MaxTokens);
+				int effectiveMaxOut = llama.IsCpuMode ? Math.Min(config.MaxTokens, 1536) : config.MaxTokens;
+				chat.MaxTokensOverride = effectiveMaxOut;
+				int budget = PromptComposer.RequestCharacterBudget(effectiveCtx, effectiveMaxOut);
 				string effectivePrompt = prompt;
 				string turnGuidance = PromptComposer.BuildTurnGuidance(hasAttachment, prompt);
 				if (!string.IsNullOrWhiteSpace(turnGuidance))

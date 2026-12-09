@@ -1,5 +1,5 @@
 {
-  "version": "2.6.1",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.6.1/AiDesk.exe",
-  "notes": "修复镜像CDN旧缓存导致检测不到新版的问题(防缓存参数+多节点取最高版本+优先国内高速镜像下载)，包含v2.6.0全部纯CPU极速、防复读、零乱码与加载防打断优化"
+  "version": "2.6.2",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.6.2/AiDesk.exe",
+  "notes": "紧急修复纯CPU模式下4096上下文与config.json中MaxTokens=4096冲突导致提示“上下文配置不足”的Bug，自动适配纯CPU输出上限为1536 tokens"
 }
