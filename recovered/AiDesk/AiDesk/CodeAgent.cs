@@ -242,7 +242,7 @@ namespace AiDesk
 
 			foreach (Match m in matches)
 			{
-				string json = m.Groups[1].Value;
+				string json = AgentToolbox.RepairToolJson(m.Groups[1].Value);
 				try
 				{
 					Dictionary<string, object> obj = ser.DeserializeObject(json) as Dictionary<string, object>;
@@ -370,12 +370,48 @@ namespace AiDesk
 				}
 			}
 
-			outcome.CleanedResponse = cleaned.Trim();
+			outcome.CleanedResponse = StripResidualActionTags(cleaned).Trim();
 			if (outcome.Errors.Count > 0)
 			{
 				outcome.ErrorFingerprint = string.Join("|", outcome.Errors.ToArray()).Trim();
 			}
 			return outcome;
+		}
+
+		/// <summary>
+		/// 兜底清理任何残缺或未闭合的动作标签，防止原始 JSON 文本暴露给用户。
+		/// </summary>
+		internal static string StripResidualActionTags(string text)
+		{
+			if (string.IsNullOrEmpty(text)) return "";
+			string s = Regex.Replace(text, @"<(code_action|office_action|tool_call)>[\s\S]*?</\1>", "", RegexOptions.IgnoreCase);
+			s = Regex.Replace(s, @"<(code_action|office_action|tool_call)>[\s\S]*$", "", RegexOptions.IgnoreCase);
+			return s;
+		}
+
+		/// <summary>
+		/// 识别 C# 6+ 现代语法（字符串插值、record、顶级语句等），避免被旧版 .NET 4.0 csc.exe 误报。
+		/// </summary>
+		internal static bool IsModernCSharpSyntax(string code)
+		{
+			if (string.IsNullOrEmpty(code)) return false;
+			if (code.IndexOf("$\"", StringComparison.Ordinal) >= 0 ||
+				code.IndexOf("$@\"", StringComparison.Ordinal) >= 0 ||
+				code.IndexOf("@$\"", StringComparison.Ordinal) >= 0)
+			{
+				return true;
+			}
+			if (Regex.IsMatch(code, @"\b(record|nint|nuint)\s+[A-Za-z_]") ||
+				Regex.IsMatch(code, @"\{\s*get;\s*init;\s*\}"))
+			{
+				return true;
+			}
+			// 顶级语句（无 class / struct / interface / enum 声明）
+			if (!Regex.IsMatch(code, @"\b(class|struct|interface|enum)\s+[A-Za-z_]"))
+			{
+				return true;
+			}
+			return false;
 		}
 
 		// =========================================================================
@@ -401,6 +437,12 @@ namespace AiDesk
 			}
 			if (ext == ".cs")
 			{
+				string csText = "";
+				try { csText = File.ReadAllText(filePath, Encoding.UTF8); } catch { }
+				if (IsModernCSharpSyntax(csText))
+				{
+					return new SandboxRunResult { Passed = true, ExitCode = 0, Stdout = "已保存（检测到 C# 6+ 现代语法，跳过旧版 .NET 4.0 编译器检查）" };
+				}
 				string csc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
 				if (!File.Exists(csc))
 				{

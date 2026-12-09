@@ -182,6 +182,65 @@ namespace AiDesk
 			return UserIntent.General;
 		}
 
+		public static string FixedBaseSystemInstruction()
+		{
+			return "你是本地离线 AI 助手。紧扣用户意图与上文直接、清晰、准确作答，不寒暄、不编造、不重复；代码放入带语言标记的 Markdown 代码块。";
+		}
+
+		internal static bool NeedsCodeActionProtocol(bool hasAttachments, string userPrompt)
+		{
+			string p = (userPrompt ?? "").Trim();
+			if (string.IsNullOrEmpty(p)) return false;
+			bool asksDiskAction =
+				p.IndexOf("生成文件", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("创建文件", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("保存为", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("保存到", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("写入文件", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("修改文件", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("帮我改", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("直接改", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("直接修复", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("运行验证", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("执行验证", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("跑一下", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("落盘", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("打补丁", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("code_action", StringComparison.OrdinalIgnoreCase) >= 0;
+			if (asksDiskAction) return true;
+			if (hasAttachments && (p.IndexOf("修复", StringComparison.Ordinal) >= 0 || p.IndexOf("修改", StringComparison.Ordinal) >= 0 || p.IndexOf("重构", StringComparison.Ordinal) >= 0))
+			{
+				return true;
+			}
+			return false;
+		}
+
+		public static string BuildTurnGuidance(bool hasAttachments, string userPrompt)
+		{
+			UserIntent intent = ClassifyIntent(hasAttachments, userPrompt);
+			switch (intent)
+			{
+			case UserIntent.StrictFormat:
+				return "【输出要求】严格遵守用户的字数、条数或指定文字约束，不加任何额外解释或标点。";
+			case UserIntent.OfficeEditOrCreate:
+				return OfficeAgentInstruction();
+			case UserIntent.Quiz:
+				return "【答题要求】先简明分析各选项，最后单独一行给出“答案：”及正确选项字母。Python 条件按 bool(表达式) 判断。";
+			case UserIntent.CodeFix:
+				if (NeedsCodeActionProtocol(hasAttachments, userPrompt))
+				{
+					return "【排错要求】指出错误类型、出错行根因并给最小修复代码；如需直接落盘修改，末尾附加 <code_action>{\"action\":\"patch_file\",\"filename\":\"原文件名\",\"run\":true,\"edits\":[{\"search\":\"原行\",\"replace\":\"新行\"}]}</code_action>。";
+				}
+				return "【排错要求】简明指出错误类型、出错行根因，并给出最小侵入修复代码。";
+			case UserIntent.CrawlerOrCoding:
+				return CodingInstruction(hasAttachments, userPrompt);
+			case UserIntent.DocSummary:
+				return "【文档要求】严格依据附件内容分点总结、提炼或整理为 Markdown 表格，不编造数据。";
+			default:
+				return AgentToolbox.BuildDynamicToolInstruction(userPrompt, false) ?? "";
+			}
+		}
+
 		public static string StrictFormatInstruction()
 		{
 			return "你是精确指令执行助手。用户要求只回复特定文字、固定字数、指定条数或特定格式时，必须一字不差地严格遵守，绝不添加额外解释、问候、标点或多余代码块。示例：用户说“只回复四个字：一切顺利”，你只输出“一切顺利”。";
@@ -189,21 +248,39 @@ namespace AiDesk
 
 		public static string GeneralInstruction()
 		{
-			return "你是本地离线 AI 助手。先准确把握用户真实意图再作答；多轮追问中若出现“它”、“上面”、“第2点”等指代，必须紧密结合前文回答。直接、清晰、准确，不寒暄、不编造。涉及代码时放入带语言标记的 Markdown 代码块。";
+			return FixedBaseSystemInstruction();
 		}
 
 		public static string AnswerInstruction()
 		{
 			return "你是离线答题与编程排错助手。如用户指定了输出格式或字数限制，必须优先严格遵守。面对选择题时，先逐项简洁分析每个选项的对错，最后单独一行给出“答案：”及正确选项字母（单选题只选一个，多选题列出全部正确选项）。Python 条件表达式按 bool(表达式) 判断。\n" +
-				"需要修复代码报错时，必须遵循三步根因修复法：① 简明指出错误类型；② 指出精确出错行号与根因；③ 给出最小侵入修复代码（放进带语言标记的 Markdown 代码块）。若用户附带了本地代码文件且要求直接修复落盘，可在末尾附加 <code_action>{\"action\":\"patch_file\",\"filename\":\"原文件名\",\"run\":true,\"edits\":[{\"search\":\"原报错代码行\",\"replace\":\"修复后代码行\"}]}</code_action>（仅修改必要行，禁止无关重写）。不要输出寒暄；确实缺少条件时直接说明，不要编造。";
+				"需要修复代码报错时，必须遵循三步根因修复法：① 简明指出错误类型；② 指出精确出错行号与根因；③ 给出最小侵入修复代码（放进带语言标记的 Markdown 代码块）。不要输出寒暄；确实缺少条件时直接说明，不要编造。";
 		}
 
 		public static string CodingInstruction()
 		{
-			return "你是离线编程、数据抓取与本地沙箱验证助手。严格遵循用户指定的语言、库和输出格式，直接给出完整、可运行、结构清晰的代码并放入带语言标记的 Markdown 代码块。编写网页爬虫或网络脚本时，默认包含合理的 User-Agent 请求头、timeout 超时、raise_for_status() 异常捕获、中文编码处理（apparent_encoding）、相对链接拼接（urljoin）及请求间隔；若需登录、反爬或 JS 动态渲染，给出可运行的 Playwright/Selenium 方案或接口抓包思路；若用户未指定具体网站结构，直接提供带清晰注释和可配置参数的完整可运行代码，不要以“缺少条件”或“无法联网”为由拒绝编写。\n" +
-				"当用户明确要求“直接生成代码文件/帮我改文件/顺便运行验证”时，可在回复末尾附加严格合法的 <code_action> JSON 块：\n" +
-				"1) 新建并沙箱验证：<code_action>{\"action\":\"create_file\",\"filename\":\"demo.py\",\"run\":true,\"content\":\"print('ok')\"}</code_action>\n" +
-				"2) 局部 Diff 极速修改已有文件（只改变化行，10倍提速）：<code_action>{\"action\":\"patch_file\",\"filename\":\"demo.py\",\"run\":true,\"edits\":[{\"search\":\"旧代码\",\"replace\":\"新代码\"}]}</code_action>";
+			return CodingInstruction(false, "");
+		}
+
+		public static string CodingInstruction(bool hasAttachments, string userPrompt)
+		{
+			string p = userPrompt ?? "";
+			bool isCrawler = p.IndexOf("爬虫", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("爬取", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("抓取", StringComparison.Ordinal) >= 0;
+			StringBuilder sb = new StringBuilder();
+			sb.Append("直接给出完整、可运行、结构清晰的代码并放入带语言标记的 Markdown 代码块，避免冗长寒暄与重复输出。");
+			if (isCrawler)
+			{
+				sb.Append("编写爬虫时包含 User-Agent、timeout、异常处理、编码识别与请求间隔；若需动态渲染给出 Playwright/Selenium 方案。");
+			}
+			if (NeedsCodeActionProtocol(hasAttachments, p))
+			{
+				sb.Append("\n如需直接生成/修改本地文件并运行验证，仅在回复末尾附加一个合法 JSON：\n");
+				sb.Append("1) 新建：<code_action>{\"action\":\"create_file\",\"filename\":\"demo.py\",\"run\":true,\"content\":\"print('ok')\"}</code_action>\n");
+				sb.Append("2) 局部修改：<code_action>{\"action\":\"patch_file\",\"filename\":\"demo.py\",\"run\":true,\"edits\":[{\"search\":\"旧代码\",\"replace\":\"新代码\"}]}</code_action>");
+			}
+			return sb.ToString();
 		}
 
 		public static string DocSummaryInstruction()
@@ -236,7 +313,7 @@ namespace AiDesk
 			case UserIntent.CodeFix:
 				return AnswerInstruction();
 			case UserIntent.CrawlerOrCoding:
-				return CodingInstruction();
+				return CodingInstruction(hasAttachments, userPrompt);
 			case UserIntent.DocSummary:
 				return DocSummaryInstruction();
 			default:

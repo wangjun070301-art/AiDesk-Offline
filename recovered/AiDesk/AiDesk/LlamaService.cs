@@ -25,15 +25,29 @@ namespace AiDesk
 
 		private readonly ProcessJob processJob;
 
+		private readonly SemaphoreSlim lifecycleLock = new SemaphoreSlim(1, 1);
+
 		private Process process;
 
 		private bool healthy;
+
+		private volatile bool isLoading;
 
 		private string activeMode;
 
 		private string activeBackend;
 
 		private bool disposed;
+
+		public bool IsLoading
+		{
+			get { return isLoading; }
+		}
+
+		public bool IsHealthy
+		{
+			get { return healthy && process != null && !process.HasExited; }
+		}
 
 		public bool IsCpuMode
 		{
@@ -105,131 +119,175 @@ namespace AiDesk
 			{
 				return;
 			}
-			Stop();
-			activeMode = mode;
-			string runtimeDir = Path.Combine(root, "runtime", "llama");
-			string serverExe = Path.Combine(runtimeDir, "llama-server.exe");
-			if (!File.Exists(serverExe))
+			await lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+			isLoading = true;
+			try
 			{
-				throw new FileNotFoundException("缺少模型运行程序。", serverExe);
-			}
-			string modelPath = (string.Equals(mode, "vision", StringComparison.OrdinalIgnoreCase) ? Path.Combine(root, config.VisionModel) : Path.Combine(root, config.CodeModel));
-			if (!File.Exists(modelPath))
-			{
-				throw new FileNotFoundException("模型文件不完整。", modelPath);
-			}
-			string logDir = Path.Combine(root, "logs");
-			Directory.CreateDirectory(logDir);
-			string logFile = Path.Combine(logDir, "llama.log");
-
-			StringBuilder baseArgs = new StringBuilder();
-			baseArgs.Append("--model \"").Append(modelPath).Append("\" ");
-			if (string.Equals(mode, "vision", StringComparison.OrdinalIgnoreCase))
-			{
-				string mmprojPath = Path.Combine(root, config.Mmproj);
-				if (!File.Exists(mmprojPath))
+				if (healthy && string.Equals(activeMode, mode, StringComparison.OrdinalIgnoreCase) && (candidates == null || activeBackend == requestedDevice) && process != null && !process.HasExited)
 				{
-					throw new FileNotFoundException("视觉模型文件不完整。", mmprojPath);
+					return;
 				}
-				baseArgs.Append("--mmproj \"").Append(mmprojPath).Append("\" ");
-				baseArgs.Append("--no-mmproj-offload ");
-				baseArgs.Append("--image-min-tokens 1024 ");
-			}
-			baseArgs.Append("--host 127.0.0.1 --port ").Append(port).Append(' ');
-			baseArgs.Append("--api-key ").Append(apiKey).Append(' ');
-			baseArgs.Append("--parallel 1 --no-webui --no-warmup --cache-prompt ");
-
-			bool usedCache = false;
-			List<KeyValuePair<string, string>> devices;
-			if (candidates != null)
-			{
-				devices = new List<KeyValuePair<string, string>>(candidates);
-			}
-			else
-			{
-				devices = DetectGpuCandidatesWithCache(serverExe, runtimeDir, out usedCache);
-			}
-			if (!devices.Exists(delegate(KeyValuePair<string, string> device) { return string.IsNullOrEmpty(device.Key); }))
-			{
-				devices.Add(new KeyValuePair<string, string>(null, "CPU"));
-			}
-
-			int gpuThreads = Math.Max(2, Math.Min(4, Environment.ProcessorCount));
-			int physCores = DetectPhysicalCoreCount();
-			int logicalCores = Math.Max(physCores, Environment.ProcessorCount);
-			string optionalDraftPath = Path.Combine(root, "models", "draft.gguf");
-			bool hasDraftModel = File.Exists(optionalDraftPath);
-			Exception lastError = null;
-
-			for (int i = 0; i < devices.Count; i++)
-			{
-				KeyValuePair<string, string> device = devices[i];
-				bool isGpu = !string.IsNullOrEmpty(device.Key);
-
-				// GPU 与 CPU 均先尝试高性能参数（FA + KV Q8_0），若驱动或旧 CPU 指令集不兼容则自动回退基础参数
-				int maxAttempts = 2;
-				for (int attempt = 0; attempt < maxAttempts; attempt++)
+				Stop();
+				activeMode = mode;
+				string runtimeDir = Path.Combine(root, "runtime", "llama");
+				string serverExe = Path.Combine(runtimeDir, "llama-server.exe");
+				if (!File.Exists(serverExe))
 				{
-					Stop();
-					activeMode = mode;
-					activeBackend = device.Value;
-					StringBuilder arguments = new StringBuilder(baseArgs.ToString());
-					if (isGpu)
+					throw new FileNotFoundException("缺少模型运行程序。", serverExe);
+				}
+				string modelPath = (string.Equals(mode, "vision", StringComparison.OrdinalIgnoreCase) ? Path.Combine(root, config.VisionModel) : Path.Combine(root, config.CodeModel));
+				if (!File.Exists(modelPath))
+				{
+					throw new FileNotFoundException("模型文件不完整。", modelPath);
+				}
+				string logDir = Path.Combine(root, "logs");
+				Directory.CreateDirectory(logDir);
+				string logFile = Path.Combine(logDir, "llama.log");
+
+				StringBuilder baseArgs = new StringBuilder();
+				baseArgs.Append("--model \"").Append(modelPath).Append("\" ");
+				if (string.Equals(mode, "vision", StringComparison.OrdinalIgnoreCase))
+				{
+					string mmprojPath = Path.Combine(root, config.Mmproj);
+					if (!File.Exists(mmprojPath))
 					{
-						arguments.Append("--ctx-size ").Append(config.ContextSize).Append(' ');
-						arguments.Append("--batch-size 2048 --ubatch-size 512 ");
-						arguments.Append("--threads ").Append(gpuThreads).Append(' ');
-						arguments.Append("--threads-batch ").Append(gpuThreads).Append(' ');
-						arguments.Append("--device ").Append(device.Key).Append(" --gpu-layers all ");
-						if (attempt == 0)
-						{
-							arguments.Append("--flash-attn auto --fit off -ctk q8_0 -ctv q8_0 ");
-						}
+						throw new FileNotFoundException("视觉模型文件不完整。", mmprojPath);
 					}
-					else
+					baseArgs.Append("--mmproj \"").Append(mmprojPath).Append("\" ");
+					baseArgs.Append("--no-mmproj-offload ");
+					baseArgs.Append("--image-min-tokens 1024 ");
+				}
+				baseArgs.Append("--host 127.0.0.1 --port ").Append(port).Append(' ');
+				baseArgs.Append("--api-key ").Append(apiKey).Append(' ');
+				baseArgs.Append("--parallel 1 --no-webui --no-warmup --cache-prompt ");
+
+				bool usedCache = false;
+				List<KeyValuePair<string, string>> devices;
+				if (candidates != null)
+				{
+					devices = new List<KeyValuePair<string, string>>(candidates);
+				}
+				else
+				{
+					devices = DetectGpuCandidatesWithCache(serverExe, runtimeDir, out usedCache);
+				}
+				if (!devices.Exists(delegate(KeyValuePair<string, string> device) { return string.IsNullOrEmpty(device.Key); }))
+				{
+					devices.Add(new KeyValuePair<string, string>(null, "CPU"));
+				}
+
+				int gpuThreads = Math.Max(2, Math.Min(4, Environment.ProcessorCount));
+				int physCores = DetectPhysicalCoreCount();
+				int cpuDecodeThreads = Math.Max(2, Math.Min(8, physCores));
+				int logicalCores = Math.Max(cpuDecodeThreads, Environment.ProcessorCount);
+				string optionalDraftPath = Path.Combine(root, "models", "draft.gguf");
+				bool hasDraftModel = File.Exists(optionalDraftPath);
+				Exception lastError = null;
+
+				for (int i = 0; i < devices.Count; i++)
+				{
+					KeyValuePair<string, string> device = devices[i];
+					bool isGpu = !string.IsNullOrEmpty(device.Key);
+
+					// GPU 优先尝试 FA + KV Q8_0；纯 CPU 改用原生 f16 KV + 4096 上下文，彻底杜绝反量化减速与结巴乱码
+					int maxAttempts = isGpu ? 2 : (hasDraftModel ? 2 : 1);
+					for (int attempt = 0; attempt < maxAttempts; attempt++)
 					{
-						int cpuCtx = Math.Min(config.ContextSize, 8192);
-						arguments.Append("--ctx-size ").Append(cpuCtx).Append(' ');
-						arguments.Append("--batch-size 512 --ubatch-size 256 ");
-						arguments.Append("--threads ").Append(physCores).Append(' ');
-						arguments.Append("--threads-batch ").Append(logicalCores).Append(' ');
-						if (attempt == 0)
+						Stop();
+						activeMode = mode;
+						activeBackend = device.Value;
+						StringBuilder arguments = new StringBuilder(baseArgs.ToString());
+						if (isGpu)
 						{
-							arguments.Append("--flash-attn auto -ctk q8_0 -ctv q8_0 ");
-							if (hasDraftModel)
+							arguments.Append("--ctx-size ").Append(config.ContextSize).Append(' ');
+							arguments.Append("--batch-size 2048 --ubatch-size 512 ");
+							arguments.Append("--threads ").Append(gpuThreads).Append(' ');
+							arguments.Append("--threads-batch ").Append(gpuThreads).Append(' ');
+							arguments.Append("--device ").Append(device.Key).Append(" --gpu-layers all ");
+							if (attempt == 0)
+							{
+								arguments.Append("--flash-attn auto --fit off -ctk q8_0 -ctv q8_0 ");
+							}
+						}
+						else
+						{
+							int cpuCtx = Math.Min(config.ContextSize, 4096);
+							arguments.Append("--ctx-size ").Append(cpuCtx).Append(' ');
+							arguments.Append("--batch-size 512 --ubatch-size 512 ");
+							arguments.Append("--threads ").Append(cpuDecodeThreads).Append(' ');
+							arguments.Append("--threads-batch ").Append(logicalCores).Append(' ');
+							arguments.Append("--flash-attn off ");
+							if (attempt == 0 && hasDraftModel)
 							{
 								arguments.Append("--model-draft \"").Append(optionalDraftPath).Append("\" --draft-max 8 ");
 							}
 						}
-					}
-					arguments.Append("--log-file \"").Append(logFile).Append("\" ");
+						arguments.Append("--log-file \"").Append(logFile).Append("\" ");
 
-					try
-					{
-						StartProcess(serverExe, runtimeDir, arguments.ToString());
-						await WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
-						return;
-					}
-					catch (OperationCanceledException)
-					{
-						throw;
-					}
-					catch (Exception ex)
-					{
-						lastError = ex;
-						if (isGpu && usedCache)
+						try
 						{
-							InvalidateGpuCache();
-							usedCache = false;
+							StartProcess(serverExe, runtimeDir, arguments.ToString());
+							await WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
+							return;
 						}
-						if (!isGpu)
+						catch (OperationCanceledException)
 						{
 							throw;
 						}
+						catch (Exception ex)
+						{
+							lastError = ex;
+							if (isGpu && usedCache)
+							{
+								InvalidateGpuCache();
+								usedCache = false;
+							}
+							if (!isGpu && attempt >= maxAttempts - 1)
+							{
+								throw;
+							}
+						}
+					}
+				}
+				throw lastError ?? new InvalidOperationException("无法启动本地模型。");
+			}
+			finally
+			{
+				isLoading = false;
+				try { lifecycleLock.Release(); } catch { }
+			}
+		}
+
+		/// <summary>
+		/// 后台静默预热固定 System Prompt 的 KV Cache 前缀，让用户首次提问接近 0 等待。
+		/// </summary>
+		public async Task WarmupPromptCacheAsync(string systemPrompt, CancellationToken cancellationToken)
+		{
+			if (!IsHealthy || string.IsNullOrWhiteSpace(systemPrompt))
+			{
+				return;
+			}
+			try
+			{
+				using (HttpClient http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(25) })
+				using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + port + "/v1/chat/completions"))
+				{
+					if (!string.IsNullOrEmpty(apiKey))
+					{
+						req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+					}
+					string escapedSys = systemPrompt.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n");
+					string body = "{\"messages\":[{\"role\":\"system\",\"content\":\"" + escapedSys + "\"},{\"role\":\"user\",\"content\":\"ok\"}],\"max_tokens\":1,\"temperature\":0,\"cache_prompt\":true,\"stream\":false}";
+					req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+					using (HttpResponseMessage resp = await http.SendAsync(req, cancellationToken).ConfigureAwait(false))
+					{
+						// 预热完成，忽略返回正文
 					}
 				}
 			}
-			throw lastError ?? new InvalidOperationException("无法启动本地模型。");
+			catch
+			{
+			}
 		}
 
 		private void StartProcess(string server, string workingDirectory, string arguments)
@@ -250,6 +308,13 @@ namespace AiDesk
 			if (process == null)
 			{
 				throw new InvalidOperationException("无法启动本地模型进程。");
+			}
+			try
+			{
+				process.PriorityClass = ProcessPriorityClass.AboveNormal;
+			}
+			catch
+			{
 			}
 			processJob.Assign(process);
 			string runDirectory = Path.Combine(root, "run");

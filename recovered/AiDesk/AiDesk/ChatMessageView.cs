@@ -253,10 +253,92 @@ namespace AiDesk
 			Render();
 		}
 
+		/// <summary>
+		/// 净化流式/最终显示文本：折叠原始动作 JSON 标签，并将 RichTextBox 不支持的彩色 Emoji 映射为清晰标识，彻底消除 □ 豆腐块乱码。
+		/// </summary>
+		internal static string SanitizeDisplayText(string text, bool isStreaming)
+		{
+			if (string.IsNullOrEmpty(text))
+			{
+				return "";
+			}
+			string s = text;
+			if (isStreaming)
+			{
+				int tagIdx = FindFirstActionTagIndex(s);
+				if (tagIdx >= 0)
+				{
+					s = s.Substring(0, tagIdx).TrimEnd() + "\r\n\r\n[正在整理本地操作，请稍候...]";
+				}
+			}
+			// 常见彩色 Emoji 优雅降级为中文标识
+			s = s.Replace("💡", "[提示]")
+				.Replace("✅", "[完成]")
+				.Replace("⚠\uFE0F", "[注意]")
+				.Replace("⚠", "[注意]")
+				.Replace("❌", "[失败]")
+				.Replace("🚀", "[加速]")
+				.Replace("🛠\uFE0F", "[修复]")
+				.Replace("🛠", "[修复]")
+				.Replace("🔄", "[重试]")
+				.Replace("🔧", "[工具]")
+				.Replace("📌", "[要点]")
+				.Replace("📎", "[附件]")
+				.Replace("⚡", "[极速]")
+				.Replace("🎯", "[目标]")
+				.Replace("📄", "[文档]")
+				.Replace("📝", "[笔记]")
+				.Replace("📊", "[图表]")
+				.Replace("🎉", "[完成]")
+				.Replace("🔍", "[检索]")
+				.Replace("📦", "[打包]");
+
+			// 过滤其余 UTF-16 高位代理 Emoji 与变体选择符，防止 Microsoft YaHei UI 渲染出 □ 豆腐块
+			StringBuilder sb = new StringBuilder(s.Length);
+			for (int i = 0; i < s.Length; i++)
+			{
+				char ch = s[i];
+				if (ch == '\uFE0F' || ch == '\uFE0E' || ch == '\u200D')
+				{
+					continue;
+				}
+				if (char.IsHighSurrogate(ch))
+				{
+					if (i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+					{
+						i++;
+					}
+					continue;
+				}
+				if (char.IsLowSurrogate(ch))
+				{
+					continue;
+				}
+				sb.Append(ch);
+			}
+			return sb.ToString();
+		}
+
+		private static int FindFirstActionTagIndex(string s)
+		{
+			int best = -1;
+			string[] tags = new string[] { "<code_action>", "<office_action>", "<tool_call>" };
+			for (int i = 0; i < tags.Length; i++)
+			{
+				int idx = s.IndexOf(tags[i], StringComparison.OrdinalIgnoreCase);
+				if (idx >= 0 && (best < 0 || idx < best))
+				{
+					best = idx;
+				}
+			}
+			return best;
+		}
+
 		public void SetStreamingText(string content)
 		{
 			rawContent = content ?? "";
-			string text = (string.IsNullOrWhiteSpace(rawContent) ? "正在生成..." : rawContent);
+			string clean = SanitizeDisplayText(rawContent, true);
+			string text = (string.IsNullOrWhiteSpace(clean) ? "正在生成..." : clean);
 			if (streamingBox == null)
 			{
 				stack.SuspendLayout();
@@ -320,7 +402,7 @@ namespace AiDesk
 			stack.SuspendLayout();
 			DisposeChildren(stack);
 			stack.Controls.Clear();
-			List<ContentSegment> list = ParseSegments(rawContent);
+			List<ContentSegment> list = ParseSegments(SanitizeDisplayText(rawContent, false));
 			int num = 0;
 			foreach (ContentSegment item in list)
 			{

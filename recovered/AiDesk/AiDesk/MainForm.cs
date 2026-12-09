@@ -210,6 +210,8 @@ namespace AiDesk
 				{
 					await llama.EnsureRunningAsync("code", closing.Token);
 					SetStatus("就绪 · " + llama.ActiveBackend);
+					// v2.6.0: 启动就绪后在后台静默预热固定 System Prompt KV Cache，首次提问秒级响应
+					Task unusedWarmup = llama.WarmupPromptCacheAsync(PromptComposer.FixedBaseSystemInstruction(), closing.Token);
 				}
 				catch (Exception ex)
 				{
@@ -1544,12 +1546,16 @@ namespace AiDesk
 				SetStatus((llama.ActiveMode == "code") ? "正在回答..." : ("正在加载" + config.CodeModelName + "..."));
 				await llama.EnsureRunningAsync("code", requestCancellation.Token);
 				UserIntent turnIntent = PromptComposer.ClassifyIntent(hasAttachment, prompt);
-				if (string.IsNullOrEmpty(conversationSystemPrompt) || hasAttachment || turnIntent != UserIntent.General)
-				{
-					conversationSystemPrompt = PromptComposer.SelectSystemInstruction(hasAttachment, prompt);
-				}
-				int budget = PromptComposer.RequestCharacterBudget(config.ContextSize, config.MaxTokens);
+				// v2.6.0: 锁定不可变固定 System Prompt，最大化 llama-server KV Cache 前缀命中率（纯 CPU 多轮追问免重算）
+				conversationSystemPrompt = PromptComposer.FixedBaseSystemInstruction();
+				int effectiveCtx = llama.IsCpuMode ? Math.Min(config.ContextSize, 4096) : config.ContextSize;
+				int budget = PromptComposer.RequestCharacterBudget(effectiveCtx, config.MaxTokens);
 				string effectivePrompt = prompt;
+				string turnGuidance = PromptComposer.BuildTurnGuidance(hasAttachment, prompt);
+				if (!string.IsNullOrWhiteSpace(turnGuidance))
+				{
+					effectivePrompt = turnGuidance + "\r\n\r\n" + effectivePrompt;
+				}
 				// P2: 超长内容自动降维为本地混合 RAG 召回，永不因超长报错崩溃
 				if (effectivePrompt.Length + 100 > budget)
 				{
@@ -1662,13 +1668,14 @@ namespace AiDesk
 				{
 					answer = toolReceipts.ToString().Trim() + "\r\n\r\n" + answer;
 				}
-				// P1: ReAct 多步自愈闭环（Office 动作报错或结构校验失败时，自动将错误回喂模型重写，最多 3 轮）
+				// P1: ReAct 多步自愈闭环（纯 CPU 限 1 轮，GPU 最多 2 轮，避免纯 CPU 长时间重复输出）
 				List<string> generatedOfficeFiles;
 				List<string> actionErrors;
 				string processedAnswer = OfficeSuite.ProcessModelResponseActionsDetailed(root, answer, lastTurnAttachmentPaths, out generatedOfficeFiles, out actionErrors);
-				for (int healAttempt = 1; healAttempt <= 2 && actionErrors.Count > 0 && generatedOfficeFiles.Count == 0; healAttempt++)
+				int maxOfficeHeal = llama.IsCpuMode ? 1 : 2;
+				for (int healAttempt = 1; healAttempt <= maxOfficeHeal && actionErrors.Count > 0 && generatedOfficeFiles.Count == 0; healAttempt++)
 				{
-					SetStatus(string.Format("检测到 Office 动作异常，正在 ReAct 自动自检修正（第 {0}/3 轮）...", healAttempt + 1));
+					SetStatus(string.Format("检测到 Office 动作异常，正在 ReAct 自动自检修正（第 {0}/{1} 轮）...", healAttempt + 1, maxOfficeHeal + 1));
 					messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
 					messagesPayload.Add(new Dictionary<string, object>
 					{
@@ -1694,24 +1701,25 @@ namespace AiDesk
 						processedAnswer = retryProcessed;
 					}
 				}
-				// C1: 代码生成 / 局部 Diff 补丁 + 本地沙箱 4 轮自愈验证闭环（带防死循环 Loop Guard）
+				// C1: 代码生成 / 局部 Diff 补丁 + 本地沙箱自愈验证闭环（纯 CPU 限 1 轮防慢，GPU 最多 3 轮）
 				CodeActionOutcome codeOutcome = CodeAgent.ProcessModelCodeActions(root, processedAnswer, lastTurnAttachmentPaths);
 				processedAnswer = codeOutcome.CleanedResponse;
 				string prevErrFp = codeOutcome.ErrorFingerprint;
-				for (int codeHeal = 1; codeHeal <= 3 && codeOutcome.Errors.Count > 0; codeHeal++)
+				int maxCodeHeal = llama.IsCpuMode ? 1 : 3;
+				for (int codeHeal = 1; codeHeal <= maxCodeHeal && codeOutcome.Errors.Count > 0; codeHeal++)
 				{
-					SetStatus(string.Format("沙箱检测到代码报错，正在自动诊断与自愈修复（第 {0}/4 轮）...", codeHeal + 1));
+					SetStatus(string.Format("沙箱检测到代码报错，正在自动诊断与自愈修复（第 {0}/{1} 轮）...", codeHeal + 1, maxCodeHeal + 1));
 					string errSummary = string.Join("\r\n", codeOutcome.Errors.ToArray());
 					string slicedErr = CodeAgent.BuildErrorAnchoredContext(errSummary, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
 					bool repeatedSameErr = (codeHeal > 1 && !string.IsNullOrEmpty(prevErrFp) && string.Equals(prevErrFp, codeOutcome.ErrorFingerprint, StringComparison.Ordinal));
 					string loopGuardTip = repeatedSameErr
 						? "注意：你上一轮触发了完全相同的错误，禁止重复刚才的改法，请彻底换一种实现策略！"
-						: "请先定位精确出错行根因，再用最小 patch_file 或 create_file 修正。";
+						: "请先定位精确出错行根因，仅用最小 patch_file 修正出错行（禁止整篇重写）。";
 					messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
 					messagesPayload.Add(new Dictionary<string, object>
 					{
 						{ "role", "user" },
-						{ "content", "本地沙箱校验/运行失败：\r\n" + errSummary + (string.IsNullOrEmpty(slicedErr) ? "" : ("\r\n\r\n" + slicedErr)) + "\r\n\r\n" + loopGuardTip + "请重新输出修复后的完整 <code_action>{...}</code_action>。" }
+						{ "content", "本地沙箱校验/运行失败：\r\n" + errSummary + (string.IsNullOrEmpty(slicedErr) ? "" : ("\r\n\r\n" + slicedErr)) + "\r\n\r\n" + loopGuardTip + "请仅输出一个最小修复 <code_action>{...}</code_action>。" }
 					});
 					StringBuilder codeRetryBuf = new StringBuilder();
 					await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { codeRetryBuf.Append(t); }, null, requestCancellation.Token);
@@ -1722,10 +1730,15 @@ namespace AiDesk
 					codeOutcome = CodeAgent.ProcessModelCodeActions(root, codeRetryAnswer, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
 					if (codeOutcome.Errors.Count == 0)
 					{
-						processedAnswer = codeOutcome.CleanedResponse + "\r\n\r\n🛠️ *（已通过沙箱第 " + (codeHeal + 1) + " 轮自动诊断与自愈修复，ExitCode=0）*";
+						processedAnswer = codeOutcome.CleanedResponse + "\r\n\r\n[修复] *（已通过沙箱第 " + (codeHeal + 1) + " 轮自动诊断与自愈修复，ExitCode=0）*";
 						break;
 					}
 					processedAnswer = codeOutcome.CleanedResponse;
+				}
+				processedAnswer = CodeAgent.StripResidualActionTags(processedAnswer).Trim();
+				if (stats != null && stats.TruncatedByLoopGuard)
+				{
+					processedAnswer = processedAnswer + "\r\n\r\n[注意] *（已自动触发防复读熔断截断，避免无意义重复输出）*";
 				}
 				if (generatedOfficeFiles.Count > 0)
 				{
@@ -2069,39 +2082,19 @@ namespace AiDesk
 		{
 			try
 			{
-				await Task.Delay(2500);
+				await Task.Delay(3000);
 				if (IsDisposed) return;
 				UpdateCheckResult res = await Task.Run(delegate { return Updater.CheckForUpdate(); });
 				if (IsDisposed || res == null || !string.IsNullOrEmpty(res.Error) || !res.HasUpdate)
 				{
 					return;
 				}
+				// v2.6.0: 启动静默检查绝不弹窗阻塞或打断模型加载，仅高亮右上角“有新版”按钮供用户随时点击
 				if (updateButton != null && !updateButton.IsDisposed)
 				{
 					updateButton.Text = "有新版";
 					updateButton.BackColor = Color.FromArgb(255, 244, 214);
 					updateButton.ForeColor = Color.FromArgb(166, 94, 0);
-				}
-				DialogResult ask = MessageBox.Show(
-					this,
-					string.Format("发现 AiDesk 新版本 v{0}（当前 v{1}）！\r\n仅需下载约 200 KB 主程序，3 秒自动完成更新并重启。\r\n\r\n是否立即更新？", res.LatestVersion, res.CurrentVersion),
-					"发现新版本",
-					MessageBoxButtons.YesNo,
-					MessageBoxIcon.Information);
-				if (ask == DialogResult.Yes && !IsDisposed)
-				{
-					SetStatus("正在下载增量热更新包 v" + res.LatestVersion + "...");
-					string err = null;
-					string exePath = Assembly.GetExecutingAssembly().Location;
-					bool ok = await Task.Run(delegate { return Updater.DownloadAndApplyHotUpdate(res.DownloadUrl, exePath, out err); });
-					if (ok)
-					{
-						Close();
-					}
-					else
-					{
-						SetStatus("自动更新失败：" + err);
-					}
 				}
 			}
 			catch
@@ -2111,24 +2104,45 @@ namespace AiDesk
 
 		private async void OnCheckUpdate(object sender, EventArgs e)
 		{
+			// v2.6.0: 若模型正在加载中，绝不弹窗阻塞或中断加载；仅在后台静默检查并在结束后恢复状态栏
+			bool modelLoadingNow = (llama != null && llama.IsLoading);
+			string prevStatus = (statusLabel != null) ? statusLabel.Text : "";
 			updateButton.Enabled = false;
-			SetStatus("正在检查 GitHub 最新版本（当前 v" + Updater.CurrentVersion + "）...");
+			if (!modelLoadingNow)
+			{
+				SetStatus("正在检查最新版本（当前 v" + Updater.CurrentVersion + "）...");
+			}
 			try
 			{
 				UpdateCheckResult res = await Task.Run(delegate { return Updater.CheckForUpdate(); });
+				if (IsDisposed) return;
 				if (!string.IsNullOrEmpty(res.Error))
 				{
-					SetStatus(res.Error);
-					MessageBox.Show(res.Error, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+					RestoreStatusAfterUpdateCheck(prevStatus);
+					MessageBox.Show(this, res.Error, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
 					return;
 				}
 				if (!res.HasUpdate)
 				{
-					SetStatus("当前已是最新版本 v" + Updater.CurrentVersion);
-					MessageBox.Show("当前已是最新版本：v" + Updater.CurrentVersion, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+					RestoreStatusAfterUpdateCheck(prevStatus);
+					MessageBox.Show(this, "当前已是最新版本：v" + Updater.CurrentVersion, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+					return;
+				}
+				if (llama != null && llama.IsLoading)
+				{
+					updateButton.Text = "有新版";
+					updateButton.BackColor = Color.FromArgb(255, 244, 214);
+					updateButton.ForeColor = Color.FromArgb(166, 94, 0);
+					MessageBox.Show(
+						this,
+						string.Format("发现新版本 v{0}（当前 v{1}）。\r\n当前模型正在后台加载，为避免中断加载，请等待状态栏显示“就绪”后再点击右上角“有新版”一键更新。", res.LatestVersion, res.CurrentVersion),
+						"发现新版本",
+						MessageBoxButtons.OK,
+						MessageBoxIcon.Information);
 					return;
 				}
 				DialogResult ask = MessageBox.Show(
+					this,
 					string.Format("发现新版本 v{0}（当前 v{1}），仅需下载约 200 KB 增量主程序即可 3 秒热更新。\r\n\r\n是否立即更新并自动重启？", res.LatestVersion, res.CurrentVersion),
 					"发现新版本",
 					MessageBoxButtons.YesNo,
@@ -2141,16 +2155,39 @@ namespace AiDesk
 					bool ok = await Task.Run(delegate { return Updater.DownloadAndApplyHotUpdate(res.DownloadUrl, exePath, out err); });
 					if (!ok)
 					{
-						SetStatus("热更新失败：" + err);
-						MessageBox.Show("热更新失败：" + err, "更新失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+						RestoreStatusAfterUpdateCheck(prevStatus);
+						MessageBox.Show(this, "热更新失败：" + err, "更新失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
 						return;
 					}
 					Close();
 				}
+				else
+				{
+					RestoreStatusAfterUpdateCheck(prevStatus);
+				}
 			}
 			finally
 			{
-				updateButton.Enabled = true;
+				if (!IsDisposed)
+				{
+					updateButton.Enabled = true;
+				}
+			}
+		}
+
+		private void RestoreStatusAfterUpdateCheck(string prevStatus)
+		{
+			if (llama != null && llama.IsHealthy)
+			{
+				SetStatus("就绪 · " + (llama.ActiveBackend ?? "CPU"));
+			}
+			else if (llama != null && llama.IsLoading)
+			{
+				SetStatus("正在加载 " + config.CodeModelName + "...");
+			}
+			else if (!string.IsNullOrWhiteSpace(prevStatus))
+			{
+				SetStatus(prevStatus);
 			}
 		}
 

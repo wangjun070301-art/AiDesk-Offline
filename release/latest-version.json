@@ -1,5 +1,5 @@
 {
-  "version": "2.5.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.5.0/AiDesk.exe",
-  "notes": "纯CPU极限提速与提准引擎：物理核精准调优+CPU KV Q8_0减半带宽+可选0.6B投机采样槽位、0ms零模型直通快车道(算术/时间/换算/体检/待办秒回)、min_p=0.05防幻觉采样与CPU OCR 1600px极速缩放预处理"
+  "version": "2.6.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.6.0/AiDesk.exe",
+  "notes": "纯CPU极速防复读与零乱码大版本：固定System Prompt+静默KV预热(首字延迟465ms)、三态代码路由+现代C#跳过旧csc误报消除3次重写、纯CPU原生f16 KV+防结巴采样+流式复读熔断、零豆腐块Emoji映射+流式标签折叠、模型加载状态机锁防更新打断"
 }

@@ -20,6 +20,8 @@ namespace AiDesk
 
 		public int CompletionTokens { get; set; }
 
+		public bool TruncatedByLoopGuard { get; set; }
+
 		public double TokensPerSecond
 		{
 			get
@@ -81,8 +83,9 @@ namespace AiDesk
 				{ "top_p", 0.85 },
 				{ "min_p", 0.05 },
 				{ "top_k", 20 },
-				{ "repeat_penalty", 1.05 },
-				{ "presence_penalty", 0.0 },
+				{ "repeat_penalty", 1.10 },
+				{ "repeat_last_n", 64 },
+				{ "presence_penalty", 0.08 },
 				{ "cache_prompt", true },
 				{ "max_tokens", maxTokens },
 				{
@@ -148,6 +151,7 @@ namespace AiDesk
 			Stopwatch sw = Stopwatch.StartNew();
 			bool gotFirstToken = false;
 			int chunkCount = 0;
+			StringBuilder loopWindow = new StringBuilder(512);
 
 			using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + port + "/v1/chat/completions"))
 			{
@@ -222,6 +226,16 @@ namespace AiDesk
 											else if (!reasoning)
 											{
 												onText(deltaText);
+												loopWindow.Append(deltaText);
+												if (loopWindow.Length > 600)
+												{
+													loopWindow.Remove(0, loopWindow.Length - 480);
+												}
+												if (chunkCount >= 40 && chunkCount % 12 == 0 && HasTailRepetitionLoop(loopWindow.ToString()))
+												{
+													stats.TruncatedByLoopGuard = true;
+													break;
+												}
 											}
 										}
 									}
@@ -239,6 +253,41 @@ namespace AiDesk
 				stats.CompletionTokens = chunkCount;
 			}
 			return stats;
+		}
+
+		/// <summary>
+		/// 流式复读滑动窗口熔断器：若末尾出现 3 次连续完全相同的 30~120 字符循环块，立即熔断止损。
+		/// </summary>
+		internal static bool HasTailRepetitionLoop(string tail)
+		{
+			if (string.IsNullOrEmpty(tail) || tail.Length < 105)
+			{
+				return false;
+			}
+			int maxPeriod = Math.Min(120, tail.Length / 3);
+			for (int p = 32; p <= maxPeriod; p++)
+			{
+				int len = tail.Length;
+				bool match = true;
+				for (int i = 0; i < p; i++)
+				{
+					char c1 = tail[len - 1 - i];
+					if (c1 != tail[len - 1 - p - i] || c1 != tail[len - 1 - 2 * p - i])
+					{
+						match = false;
+						break;
+					}
+				}
+				if (match)
+				{
+					string seg = tail.Substring(len - p, p).Trim();
+					if (seg.Length >= 20)
+					{
+						return true;
+					}
+				}
+			}
+			return false;
 		}
 
 		private static bool TryReadChunk(JavaScriptSerializer serializer, string json, out string text, out bool reasoning, out int completionTokens)

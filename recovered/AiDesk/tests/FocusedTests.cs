@@ -30,6 +30,8 @@ internal static class FocusedTests
             TestParallelToolsAndCustomPlugin();
             TestZeroLlmInstantFastPath();
             TestCpuTuningAndOcrDownscale();
+            TestV26CodeRoutingAndModernCSharp();
+            TestV26LoopGuardAndZeroMojibake();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -77,7 +79,7 @@ internal static class FocusedTests
         Assert(officeCreate == PromptComposer.OfficeAgentInstruction(), "Office create request must route to OfficeAgentInstruction");
 
         string crawler = PromptComposer.SelectSystemInstruction(false, "写一个 Python 网页爬虫抓取新闻列表");
-        Assert(crawler == PromptComposer.CodingInstruction(), "Crawler request must route to CodingInstruction");
+        Assert(crawler.IndexOf("User-Agent", StringComparison.Ordinal) >= 0, "Crawler request must include crawler guidance");
 
         string codeFix = PromptComposer.SelectSystemInstruction(false, "这段代码报错 TypeError 帮我修复一下");
         Assert(codeFix == PromptComposer.AnswerInstruction(), "Code fix must route to AnswerInstruction");
@@ -580,6 +582,33 @@ internal static class FocusedTests
             Console.WriteLine("  [PASS] Pure-CPU physical core tuning (" + phys + " cores) & 4K->1600px OCR preprocessor");
         }
         finally { try { Directory.Delete(tmpDir, true); } catch { } }
+    }
+
+    private static void TestV26CodeRoutingAndModernCSharp()
+    {
+        Assert(!PromptComposer.NeedsCodeActionProtocol(false, "写一个 C# 委托示例"), "Plain C# example must NOT inject <code_action>");
+        Assert(PromptComposer.NeedsCodeActionProtocol(false, "帮我生成文件 demo.cs 并运行验证"), "Explicit file creation must inject <code_action>");
+        string plainGuidance = PromptComposer.BuildTurnGuidance(false, "写一个 C# 委托示例");
+        Assert(plainGuidance.IndexOf("<code_action>", StringComparison.OrdinalIgnoreCase) < 0, "Plain coding guidance must omit <code_action>");
+        Assert(CodeAgent.IsModernCSharpSyntax("Console.WriteLine($\"自定义: {msg}\");"), "C# 6 interpolated string must be detected as modern C#");
+        string stripped = CodeAgent.StripResidualActionTags("正文内容\n<code_action>{\"action\":\"create_file\",\"content\":\"unclosed...");
+        Assert(stripped.IndexOf("<code_action>", StringComparison.OrdinalIgnoreCase) < 0 && stripped.IndexOf("正文内容", StringComparison.Ordinal) >= 0, "Unclosed <code_action> must be stripped cleanly");
+        Console.WriteLine("  [PASS] v2.6 Three-state code routing, modern C# detection & residual tag stripping");
+    }
+
+    private static void TestV26LoopGuardAndZeroMojibake()
+    {
+        string repeated = "handler = (msg) => Console.WriteLine(msg);\n";
+        Assert(ChatClient.HasTailRepetitionLoop(repeated + repeated + repeated), "3x repeated 40-char block must trigger stream loop guard");
+        Assert(!ChatClient.HasTailRepetitionLoop("using System;\nclass Program { static void Main() { Console.WriteLine(1); } }"), "Normal code must not false-trigger loop guard");
+
+        string cleanFinal = ChatMessageView.SanitizeDisplayText("> 💡 提示: ✅ 成功 🚀 极速\uD83E\uDD16", false);
+        Assert(cleanFinal.IndexOf("[提示]", StringComparison.Ordinal) >= 0 && cleanFinal.IndexOf("[完成]", StringComparison.Ordinal) >= 0, "Common emojis must map to clean Chinese labels");
+        Assert(cleanFinal.IndexOf("💡", StringComparison.Ordinal) < 0 && cleanFinal.IndexOf("\uD83E", StringComparison.Ordinal) < 0, "High-surrogate emojis must be stripped to prevent tofu boxes");
+
+        string cleanStream = ChatMessageView.SanitizeDisplayText("这是示例代码\n<code_action>{\"action\":\"create_file\"", true);
+        Assert(cleanStream.IndexOf("<code_action>", StringComparison.OrdinalIgnoreCase) < 0 && cleanStream.IndexOf("正在整理本地操作", StringComparison.Ordinal) >= 0, "Streaming action tag must fold cleanly");
+        Console.WriteLine("  [PASS] v2.6 Stream repetition circuit breaker & zero-tofu display sanitizer");
     }
 
     private static void Assert(bool condition, string message)
