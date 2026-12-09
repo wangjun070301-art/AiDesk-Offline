@@ -2063,11 +2063,11 @@ namespace AiDesk
 				System.Diagnostics.Process.Start("explorer.exe", expDir);
 			});
 			menu.Items.Add(new ToolStripSeparator());
-			menu.Items.Add("恢复/更新内置 Python & C# 最新知识库", null, delegate
+			menu.Items.Add("恢复/更新内置 Python / C# / Java 全套知识库", null, delegate
 			{
 				int added = knowledgeBase.SeedBuiltinProgrammingKnowledge(true);
 				UpdateKbButtonLabel();
-				SetStatus(string.Format("已更新内置 Python & C# 权威知识库（当前共 {0} 篇 / {1} 个知识卡片，本次刷新 {2} 条）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount, added));
+				SetStatus(string.Format("已更新内置 Python/C#/Java 全套知识库（当前共 {0} 篇 / {1} 个知识卡片，本次刷新 {2} 条）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount, added));
 			});
 			menu.Items.Add(new ToolStripSeparator());
 			menu.Items.Add(string.Format("清空知识库（当前 {0} 篇 / {1} 切片）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount), null, delegate

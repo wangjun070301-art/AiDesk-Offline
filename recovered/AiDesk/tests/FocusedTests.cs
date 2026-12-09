@@ -639,20 +639,26 @@ internal static class FocusedTests
         try
         {
             KnowledgeBase kb = new KnowledgeBase(tmpRoot);
-            Assert(kb.DocumentCount >= 4 && kb.ChunkCount >= 14, "Builtin Python & C# KB must auto-seed on first launch, got docs=" + kb.DocumentCount + " chunks=" + kb.ChunkCount);
+            Assert(kb.DocumentCount >= 5 && kb.ChunkCount >= 40, "Builtin Python/C#/Java full KB must auto-seed 5 books & 40+ cards, got docs=" + kb.DocumentCount + " chunks=" + kb.ChunkCount);
 
             string csharpHit = kb.BuildRagContextBlock("C# 委托和事件 EventHandler 怎么写避免内存泄漏", 3, 1800);
             Assert(!string.IsNullOrEmpty(csharpHit) && csharpHit.IndexOf("EventHandler", StringComparison.Ordinal) >= 0, "C# delegate query must recall CSharp_Latest_Guide");
 
-            string efHit = kb.BuildRagContextBlock("EF Core 查询性能优化 AsNoTracking 和 ExecuteDeleteAsync", 3, 1800);
-            Assert(!string.IsNullOrEmpty(efHit) && efHit.IndexOf("AsNoTracking", StringComparison.Ordinal) >= 0, "EF Core query must recall Frameworks_Patterns guide");
-
             string pyHit = kb.BuildRagContextBlock("Python 3.13 3.14 无GIL自由线程和PEP 695泛型", 3, 1800);
             Assert(!string.IsNullOrEmpty(pyHit) && pyHit.IndexOf("PEP 695", StringComparison.Ordinal) >= 0, "Python 3.13/3.14 query must recall Python_Latest_Guide");
 
+            string javaVtHit = kb.BuildRagContextBlock("Java 21 虚拟线程 Virtual Threads 和 Spring @Transactional 事务失效原因", 3, 1800);
+            Assert(!string.IsNullOrEmpty(javaVtHit) && (javaVtHit.IndexOf("Virtual Threads", StringComparison.OrdinalIgnoreCase) >= 0 || javaVtHit.IndexOf("Transactional", StringComparison.Ordinal) >= 0), "Java query must recall Java_Latest_Guide");
+
+            string javaMapHit = kb.BuildRagContextBlock("Java HashMap 底层红黑树树化条件和 ConcurrentHashMap", 3, 1800);
+            Assert(!string.IsNullOrEmpty(javaMapHit) && javaMapHit.IndexOf("红黑树", StringComparison.Ordinal) >= 0, "Java HashMap query must recall collection card");
+
+            string efHit = kb.BuildRagContextBlock("EF Core 查询性能优化 AsNoTracking 和 ExecuteDeleteAsync", 3, 1800);
+            Assert(!string.IsNullOrEmpty(efHit) && efHit.IndexOf("AsNoTracking", StringComparison.Ordinal) >= 0, "EF Core query must recall Frameworks_Patterns guide");
+
             string casual = kb.BuildRagContextBlock("你好呀今天天气真不错", 3, 1800);
             Assert(string.IsNullOrEmpty(casual), "Casual non-programming chat must not trigger noisy KB injection");
-            Console.WriteLine("  [PASS] v2.9 Auto-seeded Python 3.14 & C# 14 KB (docs=" + kb.DocumentCount + ", cards=" + kb.ChunkCount + ", zero casual noise)");
+            Console.WriteLine("  [PASS] v2.10 Full Python/C#/Java KB (docs=" + kb.DocumentCount + ", cards=" + kb.ChunkCount + ", zero casual noise)");
         }
         finally { try { Directory.Delete(tmpRoot, true); } catch { } }
     }

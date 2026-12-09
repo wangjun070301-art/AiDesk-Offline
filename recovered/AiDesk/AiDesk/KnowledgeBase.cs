@@ -54,11 +54,11 @@ namespace AiDesk
 			kbRootDir = Path.Combine(appRoot, "data", "kb");
 			Directory.CreateDirectory(kbRootDir);
 			indexPath = Path.Combine(kbRootDir, "index.json");
-			builtinSeedMarkerPath = Path.Combine(kbRootDir, "builtin_v29.seeded");
+			builtinSeedMarkerPath = Path.Combine(kbRootDir, "builtin_v210.seeded");
 			Load();
 			if (autoSeedBuiltin && !File.Exists(builtinSeedMarkerPath))
 			{
-				SeedBuiltinProgrammingKnowledge(false);
+				SeedBuiltinProgrammingKnowledge(true);
 			}
 		}
 
@@ -75,9 +75,10 @@ namespace AiDesk
 				Assembly asm = Assembly.GetExecutingAssembly();
 				string[][] items = new string[][]
 				{
-					new string[] { "AiDesk.kb.Python_Latest_Guide.md", "Python_Latest_Guide.md", "Python 3.12-3.14 最新知识库" },
-					new string[] { "AiDesk.kb.CSharp_Latest_Guide.md", "CSharp_Latest_Guide.md", "C# 12-14 & .NET 8-10 最新知识库" },
-					new string[] { "AiDesk.kb.Python_CSharp_Frameworks_Patterns.md", "Python_CSharp_Frameworks_Patterns.md", "Python/C# 主流框架与设计模式库" },
+					new string[] { "AiDesk.kb.Python_Latest_Guide.md", "Python_Latest_Guide.md", "Python 全语言完整知识库(3.12-3.14)" },
+					new string[] { "AiDesk.kb.CSharp_Latest_Guide.md", "CSharp_Latest_Guide.md", "C# & .NET 全语言完整知识库(12-14)" },
+					new string[] { "AiDesk.kb.Java_Latest_Guide.md", "Java_Latest_Guide.md", "Java 全语言完整知识库(17-25)" },
+					new string[] { "AiDesk.kb.Python_CSharp_Frameworks_Patterns.md", "Python_CSharp_Frameworks_Patterns.md", "主流框架与设计模式知识库" },
 					new string[] { "AiDesk.kb.Dev_General_Guide.md", "Dev_General_Guide.md", "SQL/Git/算法排错速查库" }
 				};
 				foreach (string[] item in items)
@@ -117,7 +118,7 @@ namespace AiDesk
 						totalAdded += IndexText(sourceTitle, content);
 					}
 				}
-				try { File.WriteAllText(builtinSeedMarkerPath, "v2.9", Encoding.UTF8); } catch { }
+				try { File.WriteAllText(builtinSeedMarkerPath, "v2.10", Encoding.UTF8); } catch { }
 			}
 			catch
 			{
