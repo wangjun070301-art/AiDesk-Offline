@@ -1,5 +1,5 @@
 {
-  "version": "3.1.1",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.1.1/AiDesk.exe",
-  "notes": "修复0.6B加速包下载完成后校验FileStream未关闭导致File.Move报“另一个进程正在使用此文件”的Bug，同时增加防杀软短暂扫描重试与唯一临时文件名，完整包含v3.1.0的8线程高速下载进度条与双层熔断回退"
+  "version": "3.1.2",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.1.2/AiDesk.exe",
+  "notes": "纯CPU模式启动就绪后主动友好提示用户一键下载0.6B 2倍速无损加速包(点“是”直接弹出8线程高速进度条下载激活，点“否”记住选择不再打扰，后续可随时在知识库菜单开启)"
 }

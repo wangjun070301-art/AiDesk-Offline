@@ -220,6 +220,11 @@ namespace AiDesk
 							MinerU.PrewarmOcrServerInBackground(root);
 						}
 					}, TaskScheduler.Default);
+					// v3.1.2: 纯 CPU 模式下若尚未安装 0.6B 加速包且用户未关闭过提示，主动友好提示一键开启 2倍速加速
+					if (llama.IsCpuMode && !llama.HasDraftModel)
+					{
+						Task unusedDraftTip = PromptDraftTurboOnCpuStartupAsync();
+					}
 				}
 				catch (Exception ex)
 				{
@@ -2147,142 +2152,7 @@ namespace AiDesk
 			bool hasDraft = (llama != null && llama.HasDraftModel);
 			menu.Items.Add(hasDraft ? "已开启 CPU 2倍速投机加速包（点击移除释放 378MB）" : "一键开启 CPU 2倍速无损加速包 (下载 0.6B 仅 378MB)", null, async delegate
 			{
-				if (busy || (llama != null && llama.IsLoading))
-				{
-					MessageBox.Show(this, "请等待当前模型加载或对话完成后再操作。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-					return;
-				}
-				if (llama != null && llama.HasDraftModel)
-				{
-					if (MessageBox.Show(this, "确定移除 0.6B 投机解码加速包（释放 378 MB 空间）并重启引擎吗？", "移除加速包", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
-					{
-						busy = true;
-						SetBusy(true);
-						try
-						{
-							llama.Stop();
-							Updater.RemoveDraftSpeculativeModel(root);
-							SetStatus("已移除加速包，正在重新加载模型...");
-							await llama.EnsureRunningAsync("code", closing.Token);
-							SetStatus("就绪 · " + llama.ActiveBackend);
-						}
-						catch (Exception ex) { SetStatus("重载失败：" + ex.Message); }
-						finally { busy = false; SetBusy(false); UpdateSendState(); }
-					}
-					return;
-				}
-				if (MessageBox.Show(this, "将从魔搭国内高速节点通过 8 线程并发下载 378 MB 的 Qwen3-0.6B 投机解码加速包。\r\n• 纯 CPU 生成速度可无损提升 1.8x–2.5x\r\n• 若加速包出现任何异常，系统会自动无感退回原本的 4B 模型继续思考，绝不影响正常使用\r\n\r\n是否立即下载并启用？", "CPU 2倍速无损加速包", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
-				{
-					return;
-				}
-				busy = true;
-				SetBusy(true);
-				CancellationTokenSource dlCts = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
-				Form progForm = new Form
-				{
-					Text = "正在下载 CPU 2倍速加速包 (0.6B)",
-					FormBorderStyle = FormBorderStyle.FixedDialog,
-					StartPosition = FormStartPosition.CenterParent,
-					MaximizeBox = false,
-					MinimizeBox = false,
-					ControlBox = false,
-					ClientSize = new Size(S(460), S(132)),
-					Font = new Font("Microsoft YaHei UI", 9f),
-					BackColor = Color.White
-				};
-				Label progLabel = new Label
-				{
-					Text = "正在连接魔搭国内高速节点（8 线程并发加速）...",
-					Location = new Point(S(16), S(16)),
-					Size = new Size(S(428), S(26)),
-					ForeColor = Color.FromArgb(35, 39, 45)
-				};
-				ProgressBar progBar = new ProgressBar
-				{
-					Location = new Point(S(16), S(48)),
-					Size = new Size(S(428), S(22)),
-					Minimum = 0,
-					Maximum = 100,
-					Style = ProgressBarStyle.Continuous
-				};
-				Button cancelDlBtn = new Button
-				{
-					Text = "取消下载",
-					Location = new Point(S(348), S(84)),
-					Size = new Size(S(96), S(32)),
-					FlatStyle = FlatStyle.Flat,
-					BackColor = Color.FromArgb(245, 246, 248)
-				};
-				cancelDlBtn.Click += delegate
-				{
-					cancelDlBtn.Enabled = false;
-					progLabel.Text = "正在取消下载并清理临时文件...";
-					try { dlCts.Cancel(); } catch { }
-				};
-				progForm.Controls.Add(progLabel);
-				progForm.Controls.Add(progBar);
-				progForm.Controls.Add(cancelDlBtn);
-				progForm.Show(this);
-				Exception activateErr = null;
-				try
-				{
-					string err = null;
-					bool ok = await Task.Run(delegate
-					{
-						return Updater.DownloadDraftSpeculativeModel(root, delegate(string text, int pct)
-						{
-							SetStatus(text);
-							if (!progForm.IsDisposed)
-							{
-								try
-								{
-									progForm.BeginInvoke(new Action(delegate
-									{
-										if (!progForm.IsDisposed)
-										{
-											progLabel.Text = text;
-											progBar.Value = Math.Max(0, Math.Min(100, pct));
-										}
-									}));
-								}
-								catch { }
-							}
-						}, dlCts.Token, out err);
-					});
-					try { if (!progForm.IsDisposed) progForm.Close(); } catch { }
-					if (!ok)
-					{
-						SetStatus("就绪 · " + (llama.ActiveBackend ?? "CPU"));
-						MessageBox.Show(this, "加速包未完成下载：" + err + "\r\n原有 4B 模型不受任何影响，可继续正常使用。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-						return;
-					}
-					SetStatus("0.6B 加速包已就绪，正在重启引擎激活 2倍速投机解码...");
-					llama.ReenableDraftForSession();
-					llama.Stop();
-					await llama.EnsureRunningAsync("code", closing.Token);
-					SetStatus("就绪 · " + llama.ActiveBackend);
-					MessageBox.Show(this, "CPU 2倍速投机加速包已成功激活！当前引擎：" + llama.ActiveBackend, "激活成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
-				}
-				catch (Exception ex)
-				{
-					activateErr = ex;
-				}
-				if (activateErr != null)
-				{
-					try { if (!progForm.IsDisposed) progForm.Close(); } catch { }
-					SetStatus("激活加速包失败，正在自动恢复原生 4B 模型...");
-					try
-					{
-						await llama.FallbackToPureMainModelAsync(closing.Token);
-						SetStatus("就绪 · " + llama.ActiveBackend);
-					}
-					catch { SetStatus("重载失败：" + activateErr.Message); }
-				}
-				try { if (!progForm.IsDisposed) progForm.Close(); } catch { }
-				try { dlCts.Dispose(); } catch { }
-				busy = false;
-				SetBusy(false);
-				UpdateSendState();
+				await HandleDraftTurboToggleAsync(true);
 			});
 			menu.Items.Add(new ToolStripSeparator());
 			menu.Items.Add(string.Format("清空知识库（当前 {0} 篇 / {1} 切片）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount), null, delegate
@@ -2315,6 +2185,184 @@ namespace AiDesk
 				undoOfficeButton.Enabled = false;
 				SetStatus("当前没有可撤销的 Office 或代码修改快照");
 			}
+		}
+
+		private async Task PromptDraftTurboOnCpuStartupAsync()
+		{
+			try
+			{
+				string dismissPath = Path.Combine(root, "data", "draft_prompt.dismissed");
+				if (File.Exists(dismissPath)) return;
+				await Task.Delay(1500, closing.Token);
+				if (IsDisposed || busy || llama == null || !llama.IsCpuMode || llama.HasDraftModel) return;
+
+				DialogResult dr = MessageBox.Show(
+					this,
+					"检测到当前电脑处于【纯 CPU 模式】运行。\r\n\r\n" +
+					"推荐一键下载官方 0.6B 投机解码加速包（约 378 MB，8 线程高速下载）：\r\n" +
+					"• 纯 CPU 写代码与问答速度可无损提升 1.8x–2.5x\r\n" +
+					"• 回答质量与原生 4B 模型 100% 一致，异常时自动回退原生 4B\r\n\r\n" +
+					"是否立即下载并开启？\r\n（点击“否”后续不再自动弹窗，可随时在右上角“知识库”菜单开启）",
+					"推荐开启纯 CPU 2倍速无损加速",
+					MessageBoxButtons.YesNo,
+					MessageBoxIcon.Information);
+				if (dr == DialogResult.Yes && !IsDisposed)
+				{
+					await HandleDraftTurboToggleAsync(false);
+				}
+				else
+				{
+					try
+					{
+						Directory.CreateDirectory(Path.Combine(root, "data"));
+						File.WriteAllText(dismissPath, DateTime.Now.ToString("s"), Encoding.UTF8);
+					}
+					catch { }
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private async Task HandleDraftTurboToggleAsync(bool askConfirm)
+		{
+			if (busy || (llama != null && llama.IsLoading))
+			{
+				MessageBox.Show(this, "请等待当前模型加载或对话完成后再操作。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+				return;
+			}
+			if (llama != null && llama.HasDraftModel)
+			{
+				if (MessageBox.Show(this, "确定移除 0.6B 投机解码加速包（释放 378 MB 空间）并重启引擎吗？", "移除加速包", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+				{
+					busy = true;
+					SetBusy(true);
+					try
+					{
+						llama.Stop();
+						Updater.RemoveDraftSpeculativeModel(root);
+						SetStatus("已移除加速包，正在重新加载模型...");
+						await llama.EnsureRunningAsync("code", closing.Token);
+						SetStatus("就绪 · " + llama.ActiveBackend);
+					}
+					catch (Exception ex) { SetStatus("重载失败：" + ex.Message); }
+					finally { busy = false; SetBusy(false); UpdateSendState(); }
+				}
+				return;
+			}
+			if (askConfirm && MessageBox.Show(this, "将从魔搭国内高速节点通过 8 线程并发下载 378 MB 的 Qwen3-0.6B 投机解码加速包。\r\n• 纯 CPU 生成速度可无损提升 1.8x–2.5x\r\n• 若加速包出现任何异常，系统会自动无感退回原本的 4B 模型继续思考，绝不影响正常使用\r\n\r\n是否立即下载并启用？", "CPU 2倍速无损加速包", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+			{
+				return;
+			}
+			busy = true;
+			SetBusy(true);
+			CancellationTokenSource dlCts = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+			Form progForm = new Form
+			{
+				Text = "正在下载 CPU 2倍速加速包 (0.6B)",
+				FormBorderStyle = FormBorderStyle.FixedDialog,
+				StartPosition = FormStartPosition.CenterParent,
+				MaximizeBox = false,
+				MinimizeBox = false,
+				ControlBox = false,
+				ClientSize = new Size(S(460), S(132)),
+				Font = new Font("Microsoft YaHei UI", 9f),
+				BackColor = Color.White
+			};
+			Label progLabel = new Label
+			{
+				Text = "正在连接魔搭国内高速节点（8 线程并发加速）...",
+				Location = new Point(S(16), S(16)),
+				Size = new Size(S(428), S(26)),
+				ForeColor = Color.FromArgb(35, 39, 45)
+			};
+			ProgressBar progBar = new ProgressBar
+			{
+				Location = new Point(S(16), S(48)),
+				Size = new Size(S(428), S(22)),
+				Minimum = 0,
+				Maximum = 100,
+				Style = ProgressBarStyle.Continuous
+			};
+			Button cancelDlBtn = new Button
+			{
+				Text = "取消下载",
+				Location = new Point(S(348), S(84)),
+				Size = new Size(S(96), S(32)),
+				FlatStyle = FlatStyle.Flat,
+				BackColor = Color.FromArgb(245, 246, 248)
+			};
+			cancelDlBtn.Click += delegate
+			{
+				cancelDlBtn.Enabled = false;
+				progLabel.Text = "正在取消下载并清理临时文件...";
+				try { dlCts.Cancel(); } catch { }
+			};
+			progForm.Controls.Add(progLabel);
+			progForm.Controls.Add(progBar);
+			progForm.Controls.Add(cancelDlBtn);
+			progForm.Show(this);
+			Exception activateErr = null;
+			try
+			{
+				string err = null;
+				bool ok = await Task.Run(delegate
+				{
+					return Updater.DownloadDraftSpeculativeModel(root, delegate(string text, int pct)
+					{
+						SetStatus(text);
+						if (!progForm.IsDisposed)
+						{
+							try
+							{
+								progForm.BeginInvoke(new Action(delegate
+								{
+									if (!progForm.IsDisposed)
+									{
+										progLabel.Text = text;
+										progBar.Value = Math.Max(0, Math.Min(100, pct));
+									}
+								}));
+							}
+							catch { }
+						}
+					}, dlCts.Token, out err);
+				});
+				try { if (!progForm.IsDisposed) progForm.Close(); } catch { }
+				if (!ok)
+				{
+					SetStatus("就绪 · " + (llama.ActiveBackend ?? "CPU"));
+					MessageBox.Show(this, "加速包未完成下载：" + err + "\r\n原有 4B 模型不受任何影响，可继续正常使用。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+					return;
+				}
+				SetStatus("0.6B 加速包已就绪，正在重启引擎激活 2倍速投机解码...");
+				llama.ReenableDraftForSession();
+				llama.Stop();
+				await llama.EnsureRunningAsync("code", closing.Token);
+				SetStatus("就绪 · " + llama.ActiveBackend);
+				MessageBox.Show(this, "CPU 2倍速投机加速包已成功激活！当前引擎：" + llama.ActiveBackend, "激活成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+			}
+			catch (Exception ex)
+			{
+				activateErr = ex;
+			}
+			if (activateErr != null)
+			{
+				try { if (!progForm.IsDisposed) progForm.Close(); } catch { }
+				SetStatus("激活加速包失败，正在自动恢复原生 4B 模型...");
+				try
+				{
+					await llama.FallbackToPureMainModelAsync(closing.Token);
+					SetStatus("就绪 · " + llama.ActiveBackend);
+				}
+				catch { SetStatus("重载失败：" + activateErr.Message); }
+			}
+			try { if (!progForm.IsDisposed) progForm.Close(); } catch { }
+			try { dlCts.Dispose(); } catch { }
+			busy = false;
+			SetBusy(false);
+			UpdateSendState();
 		}
 
 		private async Task CheckUpdateSilentlyOnStartupAsync()
