@@ -1,5 +1,5 @@
 {
-  "version": "2.6.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.6.0/AiDesk.exe",
-  "notes": "纯CPU极速防复读与零乱码大版本：固定System Prompt+静默KV预热(首字延迟465ms)、三态代码路由+现代C#跳过旧csc误报消除3次重写、纯CPU原生f16 KV+防结巴采样+流式复读熔断、零豆腐块Emoji映射+流式标签折叠、模型加载状态机锁防更新打断"
+  "version": "2.6.1",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.6.1/AiDesk.exe",
+  "notes": "修复镜像CDN旧缓存导致检测不到新版的问题(防缓存参数+多节点取最高版本+优先国内高速镜像下载)，包含v2.6.0全部纯CPU极速、防复读、零乱码与加载防打断优化"
 }

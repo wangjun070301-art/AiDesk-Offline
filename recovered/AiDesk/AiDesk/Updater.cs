@@ -20,22 +20,22 @@ namespace AiDesk
 
 	internal static class Updater
 	{
-		public const string CurrentVersion = "2.6.0";
+		public const string CurrentVersion = "2.6.1";
 		public const string Repo = "wangjun070301-art/AiDesk-Offline";
 
 		private static readonly string[] VersionCheckUrls = new string[]
 		{
-			"https://gh-proxy.com/https://raw.githubusercontent.com/wangjun070301-art/AiDesk-Offline/main/release/latest-version.json",
 			"https://ghfast.top/https://raw.githubusercontent.com/wangjun070301-art/AiDesk-Offline/main/release/latest-version.json",
 			"https://raw.githubusercontent.com/wangjun070301-art/AiDesk-Offline/main/release/latest-version.json",
+			"https://gh-proxy.com/https://raw.githubusercontent.com/wangjun070301-art/AiDesk-Offline/main/release/latest-version.json",
 			"https://api.github.com/repos/wangjun070301-art/AiDesk-Offline/releases/latest"
 		};
 
 		private static readonly string[] MirrorPrefixes = new string[]
 		{
-			"",
+			"https://ghfast.top/",
 			"https://gh-proxy.com/",
-			"https://ghfast.top/"
+			""
 		};
 
 		internal static int CompareVersions(string a, string b)
@@ -80,70 +80,87 @@ namespace AiDesk
 			{
 			}
 
-			string json = null;
-			foreach (string checkUrl in VersionCheckUrls)
+			string cacheBust = DateTime.UtcNow.Ticks.ToString();
+			JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 8388608 };
+			bool anyValidResponse = false;
+			UpdateCheckResult bestRes = null;
+
+			foreach (string rawUrl in VersionCheckUrls)
 			{
-				json = FetchTextWithCurlFallback(checkUrl, 8000);
-				if (!string.IsNullOrWhiteSpace(json) && json.TrimStart().StartsWith("{"))
+				string checkUrl = rawUrl.IndexOf("api.github.com", StringComparison.OrdinalIgnoreCase) >= 0
+					? rawUrl
+					: (rawUrl + "?t=" + cacheBust);
+				string json = FetchTextWithCurlFallback(checkUrl, 7000);
+				if (string.IsNullOrWhiteSpace(json) || !json.TrimStart().StartsWith("{"))
 				{
-					break;
+					continue;
+				}
+				try
+				{
+					Dictionary<string, object> obj = ser.DeserializeObject(json) as Dictionary<string, object>;
+					if (obj == null) continue;
+
+					UpdateCheckResult candidate = new UpdateCheckResult
+					{
+						CurrentVersion = CurrentVersion,
+						LatestVersion = CurrentVersion
+					};
+					if (obj.ContainsKey("version"))
+					{
+						candidate.LatestVersion = Convert.ToString(obj["version"] ?? "").Trim().TrimStart('v', 'V');
+						candidate.DownloadUrl = obj.ContainsKey("download_url") ? Convert.ToString(obj["download_url"] ?? "") : "";
+						candidate.ReleaseNotes = obj.ContainsKey("notes") ? Convert.ToString(obj["notes"] ?? "") : "";
+						candidate.HasUpdate = CompareVersions(candidate.LatestVersion, CurrentVersion) > 0 && !string.IsNullOrEmpty(candidate.DownloadUrl);
+					}
+					else if (obj.ContainsKey("tag_name"))
+					{
+						string tag = Convert.ToString(obj["tag_name"] ?? "").Trim();
+						candidate.LatestVersion = tag.TrimStart('v', 'V');
+						candidate.ReleaseNotes = obj.ContainsKey("body") ? Convert.ToString(obj["body"] ?? "") : "";
+						object[] assets = obj.ContainsKey("assets") ? (obj["assets"] as object[]) : null;
+						if (assets != null)
+						{
+							foreach (object item in assets)
+							{
+								Dictionary<string, object> asset = item as Dictionary<string, object>;
+								if (asset == null) continue;
+								string name = asset.ContainsKey("name") ? Convert.ToString(asset["name"] ?? "") : "";
+								if (string.Equals(name, "AiDesk.exe", StringComparison.OrdinalIgnoreCase))
+								{
+									candidate.DownloadUrl = asset.ContainsKey("browser_download_url") ? Convert.ToString(asset["browser_download_url"] ?? "") : "";
+									break;
+								}
+							}
+						}
+						candidate.HasUpdate = CompareVersions(candidate.LatestVersion, CurrentVersion) > 0 && !string.IsNullOrEmpty(candidate.DownloadUrl);
+					}
+					else
+					{
+						continue;
+					}
+
+					anyValidResponse = true;
+					if (bestRes == null || CompareVersions(candidate.LatestVersion, bestRes.LatestVersion) > 0)
+					{
+						bestRes = candidate;
+					}
+					// 一旦发现确有新版立即返回；若当前节点返回旧缓存版本，继续核查下一个节点避免被 CDN 旧缓存误导
+					if (bestRes.HasUpdate)
+					{
+						return bestRes;
+					}
+				}
+				catch
+				{
 				}
 			}
-			if (string.IsNullOrWhiteSpace(json))
+
+			if (!anyValidResponse || bestRes == null)
 			{
 				res.Error = "无法连接到更新服务器（离线模式下无需更新）。";
 				return res;
 			}
-
-			try
-			{
-				JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 8388608 };
-				Dictionary<string, object> obj = ser.DeserializeObject(json) as Dictionary<string, object>;
-				if (obj == null)
-				{
-					res.Error = "更新信息格式异常。";
-					return res;
-				}
-				if (obj.ContainsKey("version"))
-				{
-					res.LatestVersion = Convert.ToString(obj["version"] ?? "").Trim().TrimStart('v', 'V');
-					res.DownloadUrl = obj.ContainsKey("download_url") ? Convert.ToString(obj["download_url"] ?? "") : "";
-					res.ReleaseNotes = obj.ContainsKey("notes") ? Convert.ToString(obj["notes"] ?? "") : "";
-					res.HasUpdate = CompareVersions(res.LatestVersion, CurrentVersion) > 0 && !string.IsNullOrEmpty(res.DownloadUrl);
-					return res;
-				}
-				if (!obj.ContainsKey("tag_name"))
-				{
-					res.Error = "GitHub 返回数据格式异常。";
-					return res;
-				}
-				string tag = Convert.ToString(obj["tag_name"] ?? "").Trim();
-				res.LatestVersion = tag.TrimStart('v', 'V');
-				res.ReleaseNotes = obj.ContainsKey("body") ? Convert.ToString(obj["body"] ?? "") : "";
-
-				object[] assets = obj.ContainsKey("assets") ? (obj["assets"] as object[]) : null;
-				if (assets != null)
-				{
-					foreach (object item in assets)
-					{
-						Dictionary<string, object> asset = item as Dictionary<string, object>;
-						if (asset == null) continue;
-						string name = asset.ContainsKey("name") ? Convert.ToString(asset["name"] ?? "") : "";
-						if (string.Equals(name, "AiDesk.exe", StringComparison.OrdinalIgnoreCase))
-						{
-							res.DownloadUrl = asset.ContainsKey("browser_download_url") ? Convert.ToString(asset["browser_download_url"] ?? "") : "";
-							break;
-						}
-					}
-				}
-				res.HasUpdate = CompareVersions(res.LatestVersion, CurrentVersion) > 0 && !string.IsNullOrEmpty(res.DownloadUrl);
-				return res;
-			}
-			catch (Exception ex)
-			{
-				res.Error = "解析更新信息失败：" + ex.Message;
-				return res;
-			}
+			return bestRes;
 		}
 
 		public static bool DownloadAndApplyHotUpdate(string downloadUrl, string currentExePath, out string error)
