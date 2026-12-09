@@ -1,5 +1,5 @@
 {
-  "version": "3.3.3",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.3.3/AiDesk.exe",
-  "notes": "彻底根治长对话滚动条停在半路不跟随最新回复的问题：1.RelayoutMessageList实时同步AutoScrollMinSize与内容真实总高；2.ScrollToBottom双保险同步AutoScrollPosition与VerticalScroll.Value并加programmaticScrolling防误判；3.流式输出每一帧与气泡增高时100%紧贴最新回复底部"
+  "version": "3.3.4",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.3.4/AiDesk.exe",
+  "notes": "修复关键显示Bug：彻底解决从长对话点击“新对话”后发送消息时，对话列表坐标残留负偏移导致整个回复区全白看不见的问题；清空对话及内容不足一屏时强制将滚动偏移归零并把对话容器锚定在可视区顶部(14,8)"
 }

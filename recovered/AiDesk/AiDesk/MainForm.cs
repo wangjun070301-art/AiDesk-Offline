@@ -955,11 +955,28 @@ namespace AiDesk
 
 		private void ClearMessageControls()
 		{
+			if (messageHost != null)
+			{
+				programmaticScrolling = true;
+				try
+				{
+					messageHost.AutoScrollPosition = new Point(0, 0);
+				}
+				finally
+				{
+					programmaticScrolling = false;
+				}
+			}
 			for (int i = messageList.Controls.Count - 1; i >= 0; i--)
 			{
 				Control ctrl = messageList.Controls[i];
 				messageList.Controls.RemoveAt(i);
 				ctrl.Dispose();
+			}
+			if (messageList != null && messageHost != null)
+			{
+				messageList.Location = new Point(messageHost.Padding.Left, messageHost.Padding.Top);
+				messageList.Height = 1;
 			}
 		}
 
@@ -1046,10 +1063,27 @@ namespace AiDesk
 				{
 					messageList.Size = new Size(w, targetH);
 				}
-				// 若内容因流式转代码块而变矮，立刻将过头的滚动偏移钳回新底部，杜绝底部留白
 				int maxScroll = Math.Max(0, (targetH + messageHost.Padding.Vertical) - messageHost.ClientSize.Height);
 				int curScroll = Math.Max(0, -messageHost.AutoScrollPosition.Y);
-				if (curScroll > maxScroll)
+				if (maxScroll == 0)
+				{
+					// 内容不足一屏时，强制归零滚动偏移并将 messageList 锚定在可视区顶部，彻底杜绝跑出屏外全白
+					programmaticScrolling = true;
+					try
+					{
+						messageHost.AutoScrollPosition = new Point(0, 0);
+						Point topOrigin = new Point(messageHost.Padding.Left, messageHost.Padding.Top);
+						if (messageList.Location != topOrigin)
+						{
+							messageList.Location = topOrigin;
+						}
+					}
+					finally
+					{
+						programmaticScrolling = false;
+					}
+				}
+				else if (curScroll > maxScroll || messageList.Bottom <= 0)
 				{
 					programmaticScrolling = true;
 					try
@@ -2323,7 +2357,19 @@ namespace AiDesk
 				messageHost.PerformLayout();
 				int contentBottom = messageList.Height + messageHost.Padding.Vertical;
 				int maxScroll = Math.Max(0, contentBottom - messageHost.ClientSize.Height);
-				messageHost.AutoScrollPosition = new Point(0, maxScroll);
+				if (maxScroll == 0)
+				{
+					messageHost.AutoScrollPosition = new Point(0, 0);
+					Point topOrigin = new Point(messageHost.Padding.Left, messageHost.Padding.Top);
+					if (messageList.Location != topOrigin)
+					{
+						messageList.Location = topOrigin;
+					}
+				}
+				else
+				{
+					messageHost.AutoScrollPosition = new Point(0, maxScroll);
+				}
 				if (scrollBottomButton != null)
 				{
 					scrollBottomButton.Visible = false;
