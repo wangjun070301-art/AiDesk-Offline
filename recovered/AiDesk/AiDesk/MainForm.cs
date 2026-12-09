@@ -147,7 +147,9 @@ namespace AiDesk
 
 		private Panel messageHost;
 
-		private FlowLayoutPanel messageList;
+		private Panel messageList;
+
+		private bool relayoutingMessageList;
 
 		private Button scrollBottomButton;
 
@@ -660,13 +662,13 @@ namespace AiDesk
 				BackColor = PageColor,
 				Padding = new Padding(14, 8, 14, 8)
 			};
-			messageList = new FlowLayoutPanel
+			messageList = new Panel
 			{
-				Dock = DockStyle.Top,
-				AutoSize = true,
-				AutoSizeMode = AutoSizeMode.GrowAndShrink,
-				FlowDirection = FlowDirection.TopDown,
-				WrapContents = false,
+				Dock = DockStyle.None,
+				AutoSize = false,
+				Location = new Point(14, 8),
+				Width = 600,
+				Height = 1,
 				BackColor = PageColor,
 				Margin = new Padding(0),
 				Padding = new Padding(0)
@@ -947,8 +949,50 @@ namespace AiDesk
 			int num = ComputeBubbleWidth();
 			ChatMessageView chatMessageView = new ChatMessageView(message.Role == "assistant", message.Content ?? "", num, chatFontSize);
 			chatMessageView.CopySucceeded += SetStatus;
+			chatMessageView.HeightChanged += OnBubbleHeightChanged;
 			messageList.Controls.Add(chatMessageView);
 			LayoutTranscript();
+		}
+
+		private void OnBubbleHeightChanged(object sender, EventArgs e)
+		{
+			RelayoutMessageList();
+			if (autoFollowScroll && !IsDisposed)
+			{
+				ScrollToBottom();
+			}
+		}
+
+		private void RelayoutMessageList()
+		{
+			if (messageHost == null || messageList == null || relayoutingMessageList)
+			{
+				return;
+			}
+			relayoutingMessageList = true;
+			try
+			{
+				int w = ComputeBubbleWidth();
+				int y = 0;
+				for (int i = 0; i < messageList.Controls.Count; i++)
+				{
+					Control ctrl = messageList.Controls[i];
+					if (ctrl.Location.X != 0 || ctrl.Location.Y != y)
+					{
+						ctrl.Location = new Point(0, y);
+					}
+					y += ctrl.Height + 8;
+				}
+				int targetH = Math.Max(1, y + 24);
+				if (messageList.Width != w || messageList.Height != targetH)
+				{
+					messageList.Size = new Size(w, targetH);
+				}
+			}
+			finally
+			{
+				relayoutingMessageList = false;
+			}
 		}
 
 		private void LayoutTranscript()
@@ -971,6 +1015,7 @@ namespace AiDesk
 					control.Width = num;
 				}
 			}
+			RelayoutMessageList();
 		}
 
 		private void OnNewChat(object sender, EventArgs e)
@@ -2108,8 +2153,10 @@ namespace AiDesk
 		{
 			ChatMessageView chatMessageView = new ChatMessageView(true, "思考中...", ComputeBubbleWidth(), chatFontSize);
 			chatMessageView.CopySucceeded += SetStatus;
+			chatMessageView.HeightChanged += OnBubbleHeightChanged;
 			chatMessageView.SetStreamingText("思考中...");
 			messageList.Controls.Add(chatMessageView);
+			RelayoutMessageList();
 			if (autoFollowScroll)
 			{
 				ScrollToBottom();
@@ -2135,6 +2182,7 @@ namespace AiDesk
 				Margin = new Padding(0, 6, 0, 8)
 			};
 			messageList.Controls.Add(value);
+			RelayoutMessageList();
 			ScrollToBottom();
 		}
 

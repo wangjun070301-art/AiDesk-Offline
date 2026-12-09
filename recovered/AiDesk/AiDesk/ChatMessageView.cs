@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -27,11 +28,20 @@ namespace AiDesk
 			public SpanKind Kind;
 		}
 
+		private sealed class TextBlockMeta
+		{
+			public string DisplayText;
+			public bool HasHeading;
+			public bool HasFormattedSpans;
+			public int ReportedRectHeight;
+		}
+
 		private readonly bool assistant;
 
 		private readonly Panel headerBar;
 
-		private readonly FlowLayoutPanel stack;
+		// 使用普通 Panel 替代 FlowLayoutPanel，由 RelayoutBlocks 作为唯一布局真相源，彻底消除自动流排布与手动坐标冲突导致的上下重叠/裁切
+		private readonly Panel stack;
 
 		private readonly Label roleLabel;
 
@@ -49,6 +59,8 @@ namespace AiDesk
 
 		private RichTextBox streamingBox;
 
+		private bool relayouting;
+
 		private Font bodyFont;
 
 		private Font boldFont;
@@ -62,6 +74,8 @@ namespace AiDesk
 		private Font codeFont;
 
 		private Font inlineCodeFont;
+
+		private const int BlockGap = 8;
 
 		private static readonly Color TextColor = Color.FromArgb(35, 39, 45);
 
@@ -101,7 +115,44 @@ namespace AiDesk
 			}
 		}
 
+		private const int WM_USER = 0x0400;
+		private const int EM_FORMATRANGE = WM_USER + 57;
+
+		[StructLayout(LayoutKind.Sequential)]
+		private struct RECT
+		{
+			public int Left;
+			public int Top;
+			public int Right;
+			public int Bottom;
+		}
+
+		[StructLayout(LayoutKind.Sequential)]
+		private struct CHARRANGE
+		{
+			public int cpMin;
+			public int cpMax;
+		}
+
+		[StructLayout(LayoutKind.Sequential)]
+		private struct FORMATRANGE
+		{
+			public IntPtr hdc;
+			public IntPtr hdcTarget;
+			public RECT rc;
+			public RECT rcPage;
+			public CHARRANGE chrg;
+		}
+
+		[DllImport("user32.dll", CharSet = CharSet.Auto)]
+		private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref FORMATRANGE lParam);
+
+		[DllImport("user32.dll", CharSet = CharSet.Auto)]
+		private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
 		public event Action<string> CopySucceeded;
+
+		public event EventHandler HeightChanged;
 
 		public ChatMessageView(bool assistant, string content, int width)
 			: this(assistant, content, width, 9.5f)
@@ -115,12 +166,12 @@ namespace AiDesk
 			baseFontSize = Math.Max(8f, Math.Min(16f, fontSize));
 			RebuildFonts();
 			bubbleColor = (assistant ? Color.FromArgb(245, 246, 248) : Color.FromArgb(225, 235, 252));
-			base.Width = width;
+			base.Width = Math.Max(180, width);
 			AutoSize = false;
 			BackColor = bubbleColor;
-			base.Padding = new Padding(12, 6, 12, 8);
-			base.Margin = new Padding(0, 0, 0, 6);
-			contentWidth = Math.Max(120, width - 24);
+			base.Padding = new Padding(12, 8, 12, 10);
+			base.Margin = new Padding(0, 0, 0, 8);
+			contentWidth = Math.Max(120, base.Width - 24);
 
 			Size copySz = TextRenderer.MeasureText("复制全文", SmallUiFont);
 			int copyW = Math.Max(82, copySz.Width + 24);
@@ -181,13 +232,11 @@ namespace AiDesk
 			headerBar.Controls.Add(statusLabel);
 			headerBar.Controls.Add(copyAllButton);
 
-			stack = new FlowLayoutPanel
+			stack = new Panel
 			{
 				AutoSize = false,
-				FlowDirection = FlowDirection.TopDown,
-				WrapContents = false,
 				BackColor = bubbleColor,
-				Location = new Point(12, base.Padding.Top + headerH + 2),
+				Location = new Point(base.Padding.Left, base.Padding.Top + headerH + 4),
 				Width = contentWidth,
 				Height = 1,
 				TabStop = false
@@ -244,10 +293,7 @@ namespace AiDesk
 				else
 				{
 					streamingBox.Font = bodyFont;
-					int h = MeasureTextHeight(streamingBox.Text, stack.Width - 8, bodyFont);
-					streamingBox.Height = h;
-					stack.Height = h;
-					base.Height = stack.Bottom + base.Padding.Bottom;
+					UpdateStreamingBoxHeight();
 				}
 			}
 		}
@@ -255,14 +301,22 @@ namespace AiDesk
 		public void SetWidth(int width)
 		{
 			int safeW = Math.Max(180, width);
-			int targetContentW = Math.Max(120, safeW - 24);
+			int targetContentW = Math.Max(120, safeW - base.Padding.Horizontal);
 			if (safeW != base.Width || targetContentW != contentWidth || stack.Width != targetContentW)
 			{
 				base.Width = safeW;
 				contentWidth = targetContentW;
-				stack.Location = new Point(12, base.Padding.Top + headerBar.Height + 2);
+				stack.Location = new Point(base.Padding.Left, base.Padding.Top + headerBar.Height + 4);
 				stack.Width = contentWidth;
-				Render();
+				if (streamingBox != null)
+				{
+					streamingBox.Width = contentWidth;
+					UpdateStreamingBoxHeight();
+				}
+				else
+				{
+					Render();
+				}
 			}
 		}
 
@@ -290,7 +344,6 @@ namespace AiDesk
 					s = s.Substring(0, tagIdx).TrimEnd() + "\r\n\r\n[正在整理本地操作，请稍候...]";
 				}
 			}
-			// 常见彩色 Emoji 优雅降级为中文标识
 			s = s.Replace("💡", "[提示]")
 				.Replace("✅", "[完成]")
 				.Replace("⚠\uFE0F", "[注意]")
@@ -312,7 +365,6 @@ namespace AiDesk
 				.Replace("🔍", "[检索]")
 				.Replace("📦", "[打包]");
 
-			// 过滤其余 UTF-16 高位代理 Emoji 与变体选择符，防止 Microsoft YaHei UI 渲染出 □ 豆腐块
 			StringBuilder sb = new StringBuilder(s.Length);
 			for (int i = 0; i < s.Length; i++)
 			{
@@ -363,10 +415,13 @@ namespace AiDesk
 				stack.SuspendLayout();
 				DisposeChildren(stack);
 				streamingBox = CreateSelectableText(text, bubbleColor);
-				streamingBox.SetBounds(0, 0, stack.Width, 24);
+				streamingBox.Tag = new TextBlockMeta { DisplayText = text };
+				streamingBox.SetBounds(0, 0, contentWidth, ComputeExactTextHeight(streamingBox, contentWidth));
+				streamingBox.ContentsResized += OnTextBlockContentsResized;
 				stack.Controls.Add(streamingBox);
-				stack.ResumeLayout();
+				stack.ResumeLayout(false);
 				lastStreamText = text;
+				RelayoutBlocks();
 			}
 			else if (!string.Equals(lastStreamText, text, StringComparison.Ordinal))
 			{
@@ -381,18 +436,27 @@ namespace AiDesk
 				{
 					streamingBox.Text = text;
 				}
+				TextBlockMeta meta = streamingBox.Tag as TextBlockMeta;
+				if (meta != null)
+				{
+					meta.DisplayText = text;
+				}
 				lastStreamText = text;
+				UpdateStreamingBoxHeight();
 			}
-			else
+		}
+
+		private void UpdateStreamingBoxHeight()
+		{
+			if (streamingBox == null || streamingBox.IsDisposed)
 			{
 				return;
 			}
-			int num = MeasureTextHeight(text, stack.Width - 8, streamingBox.Font);
-			if (streamingBox.Height != num)
+			int h = ComputeExactTextHeight(streamingBox, contentWidth);
+			if (streamingBox.Height != h)
 			{
-				streamingBox.Height = num;
-				stack.Height = num;
-				base.Height = stack.Bottom + base.Padding.Bottom;
+				streamingBox.Height = h;
+				RelayoutBlocks();
 			}
 		}
 
@@ -403,16 +467,177 @@ namespace AiDesk
 			copyAllButton.Visible = assistant && string.IsNullOrWhiteSpace(statusLabel.Text);
 		}
 
-		private void UpdateStackLayout()
+		/// <summary>
+		/// 唯一的垂直堆叠排布方法：保证所有文本段与代码块严格首尾相接、留足间距，永不互相遮挡。
+		/// </summary>
+		private void RelayoutBlocks()
 		{
-			int num = 0;
-			foreach (Control control in stack.Controls)
+			if (relayouting || IsDisposed)
 			{
-				control.Location = new Point(0, num);
-				num += control.Height + 4;
+				return;
 			}
-			stack.Height = Math.Max(1, num);
-			base.Height = stack.Bottom + base.Padding.Bottom;
+			relayouting = true;
+			try
+			{
+				int y = 0;
+				for (int i = 0; i < stack.Controls.Count; i++)
+				{
+					Control ctrl = stack.Controls[i];
+					if (ctrl.Width != contentWidth)
+					{
+						ctrl.Width = contentWidth;
+					}
+					if (ctrl.Location.X != 0 || ctrl.Location.Y != y)
+					{
+						ctrl.Location = new Point(0, y);
+					}
+					y += ctrl.Height;
+					if (i < stack.Controls.Count - 1)
+					{
+						y += BlockGap;
+					}
+				}
+				int stackTop = base.Padding.Top + headerBar.Height + 4;
+				if (stack.Location.X != base.Padding.Left || stack.Location.Y != stackTop)
+				{
+					stack.Location = new Point(base.Padding.Left, stackTop);
+				}
+				int targetStackH = Math.Max(1, y);
+				if (stack.Height != targetStackH)
+				{
+					stack.Height = targetStackH;
+				}
+				int targetTotalH = stackTop + targetStackH + base.Padding.Bottom;
+				if (base.Height != targetTotalH)
+				{
+					base.Height = targetTotalH;
+					EventHandler handler = HeightChanged;
+					if (handler != null)
+					{
+						handler(this, EventArgs.Empty);
+					}
+				}
+			}
+			finally
+			{
+				relayouting = false;
+			}
+		}
+
+		private void OnTextBlockContentsResized(object sender, ContentsResizedEventArgs e)
+		{
+			RichTextBox box = sender as RichTextBox;
+			if (box == null || box.IsDisposed)
+			{
+				return;
+			}
+			TextBlockMeta meta = box.Tag as TextBlockMeta;
+			if (meta != null && e != null)
+			{
+				meta.ReportedRectHeight = e.NewRectangle.Height;
+			}
+			int targetH = ComputeExactTextHeight(box, contentWidth);
+			// 只在需要增高，或显著高于实际需求时才调整，绝不因为瞬态缩小把字底部切掉
+			if (targetH > box.Height || (box.Height - targetH > 24 && box.IsHandleCreated))
+			{
+				box.Height = targetH;
+				RelayoutBlocks();
+			}
+		}
+
+		/// <summary>
+		/// 使用 Win32 RichEdit 原生 EM_FORMATRANGE API 直接查询排版引擎的真实像素高度（100% 包含所有标题、粗体、行内代码、中英混排与高 DPI 缩放），
+		/// 并与 ContentsResized / TextRenderer 取安全上界，彻底根除文字下半截被切或末行只露字头的问题。
+		/// </summary>
+		private static int MeasureRichEditExactPixels(RichTextBox box, int widthPx)
+		{
+			if (box == null || box.IsDisposed || !box.IsHandleCreated || box.TextLength == 0)
+			{
+				return 0;
+			}
+			try
+			{
+				using (Graphics g = box.CreateGraphics())
+				{
+					float dpiX = g.DpiX > 0 ? g.DpiX : 96f;
+					float dpiY = g.DpiY > 0 ? g.DpiY : 96f;
+					int wTwips = Math.Max(600, (int)Math.Floor((Math.Max(40, widthPx - 4)) * 1440.0 / dpiX));
+					int maxHTwips = 500000;
+
+					RECT rc = new RECT { Left = 0, Top = 0, Right = wTwips, Bottom = maxHTwips };
+					FORMATRANGE fmt = new FORMATRANGE
+					{
+						rc = rc,
+						rcPage = rc,
+						chrg = new CHARRANGE { cpMin = 0, cpMax = -1 }
+					};
+					IntPtr hdc = g.GetHdc();
+					try
+					{
+						fmt.hdc = hdc;
+						fmt.hdcTarget = hdc;
+						SendMessage(box.Handle, EM_FORMATRANGE, IntPtr.Zero, ref fmt);
+						int bottomTwips = fmt.rc.Bottom;
+						SendMessage(box.Handle, EM_FORMATRANGE, IntPtr.Zero, IntPtr.Zero);
+						if (bottomTwips > 0)
+						{
+							return (int)Math.Ceiling(bottomTwips * dpiY / 1440.0) + 10;
+						}
+					}
+					finally
+					{
+						g.ReleaseHdc(hdc);
+					}
+				}
+			}
+			catch
+			{
+			}
+			return 0;
+		}
+
+		private int ComputeExactTextHeight(RichTextBox box, int width)
+		{
+			TextBlockMeta meta = box.Tag as TextBlockMeta;
+			string text = (meta != null && meta.DisplayText != null) ? meta.DisplayText : (box.Text ?? "");
+			bool hasHeading = meta != null && meta.HasHeading;
+			bool hasSpans = meta != null && meta.HasFormattedSpans;
+
+			Font lineFont = hasHeading ? h2Font : (hasSpans ? boldFont : (box.Font ?? bodyFont));
+			int singleLineSafe = Math.Max(lineFont.Height, bodyFont.Height) + 12;
+
+			// 基准 1：Win32 EM_FORMATRANGE 真实排版像素高度（最高精度权威值）
+			int formatRangeHeight = MeasureRichEditExactPixels(box, width);
+
+			// 基准 2：RichEdit ContentsResized 报告的内容矩形高度 + 完整底部保护边
+			int reportedHeight = 0;
+			if (meta != null && meta.ReportedRectHeight > 0)
+			{
+				reportedHeight = meta.ReportedRectHeight + Math.Max(12, (int)(lineFont.Height * 0.55));
+			}
+
+			// 基准 3：TextRenderer 精确换行测量（句柄未创建前的初值 & 兜底）
+			Size measured = TextRenderer.MeasureText(
+				text.Length == 0 ? " " : text,
+				lineFont,
+				new Size(Math.Max(40, width - 8), int.MaxValue),
+				TextFormatFlags.TextBoxControl | TextFormatFlags.WordBreak);
+			int hardLines = 1;
+			for (int i = 0; i < text.Length; i++)
+			{
+				if (text[i] == '\n') hardLines++;
+			}
+			int estHeight = Math.Max(singleLineSafe, measured.Height + hardLines * 4 + 14);
+
+			if (formatRangeHeight > 0)
+			{
+				return Math.Max(singleLineSafe, Math.Max(formatRangeHeight, reportedHeight));
+			}
+			if (reportedHeight > 0)
+			{
+				return Math.Max(singleLineSafe, Math.Max(reportedHeight, estHeight));
+			}
+			return estHeight;
 		}
 
 		private void Render()
@@ -422,13 +647,12 @@ namespace AiDesk
 			DisposeChildren(stack);
 			stack.Controls.Clear();
 			List<ContentSegment> list = ParseSegments(SanitizeDisplayText(rawContent, false));
-			int num = 0;
 			foreach (ContentSegment item in list)
 			{
 				Control control;
 				if (item.IsCode)
 				{
-					control = CreateCodeBlock(item, stack.Width);
+					control = CreateCodeBlock(item, contentWidth);
 				}
 				else
 				{
@@ -439,75 +663,48 @@ namespace AiDesk
 					}
 					List<FormatSpan> spans = null;
 					string displayText = assistant ? ParseInlineMarkdown(value, out spans) : value;
+					bool hasHeading = spans != null && spans.Exists((FormatSpan sp) => sp.Kind == SpanKind.Heading1 || sp.Kind == SpanKind.Heading2 || sp.Kind == SpanKind.Heading3);
+					bool hasSpans = assistant && spans != null && spans.Count > 0;
+
 					RichTextBox richTextBox = CreateSelectableText(displayText, bubbleColor);
-					if (assistant && spans != null && spans.Count > 0)
+					richTextBox.Tag = new TextBlockMeta
+					{
+						DisplayText = displayText,
+						HasHeading = hasHeading,
+						HasFormattedSpans = hasSpans
+					};
+					if (hasSpans)
 					{
 						ApplyMarkdownFormatting(richTextBox, spans);
 					}
-					int num2 = MeasureTextHeight(displayText, stack.Width - 8, (assistant && spans != null && spans.Count > 0) ? boldFont : richTextBox.Font);
-					if (assistant && spans != null && spans.Count > 0)
-					{
-						num2 += 16;
-					}
-					richTextBox.SetBounds(0, 0, stack.Width, num2);
-					Action<RichTextBox> syncHeight = delegate(RichTextBox box)
-					{
-						if (box != null && !box.IsDisposed && box.IsHandleCreated && box.TextLength > 0)
-						{
-							Point firstPt = box.GetPositionFromCharIndex(0);
-							Point lastPt = box.GetPositionFromCharIndex(box.TextLength);
-							int spanHeight = Math.Max(0, lastPt.Y - firstPt.Y);
-							int need = spanHeight + (int)(box.Font.Height * 1.8) + 16;
-							if (need > box.Height)
-							{
-								box.Height = need;
-								UpdateStackLayout();
-							}
-						}
-					};
-					richTextBox.ContentsResized += delegate(object s, ContentsResizedEventArgs e)
-					{
-						RichTextBox box = s as RichTextBox;
-						if (box != null && !box.IsDisposed)
-						{
-							int pad = Math.Max(20, box.Font.Height);
-							int exactHeight = Math.Max(box.Font.Height + pad, e.NewRectangle.Height + pad);
-							if (box.TextLength > 0 && box.IsHandleCreated)
-							{
-								Point firstPt = box.GetPositionFromCharIndex(0);
-								Point lastPt = box.GetPositionFromCharIndex(box.TextLength);
-								int spanHeight = Math.Max(0, lastPt.Y - firstPt.Y) + (int)(box.Font.Height * 1.8) + 16;
-								exactHeight = Math.Max(exactHeight, spanHeight);
-							}
-							if (Math.Abs(box.Height - exactHeight) > 1)
-							{
-								box.Height = exactHeight;
-								UpdateStackLayout();
-							}
-						}
-					};
+					int initH = ComputeExactTextHeight(richTextBox, contentWidth);
+					richTextBox.SetBounds(0, 0, contentWidth, initH);
+					richTextBox.ContentsResized += OnTextBlockContentsResized;
 					richTextBox.HandleCreated += delegate(object s, EventArgs e)
 					{
 						RichTextBox box = s as RichTextBox;
 						if (box != null && !box.IsDisposed)
 						{
-							box.BeginInvoke(new Action(delegate { syncHeight(box); }));
+							box.BeginInvoke(new Action(delegate
+							{
+								if (!box.IsDisposed)
+								{
+									int h = ComputeExactTextHeight(box, contentWidth);
+									if (h > box.Height)
+									{
+										box.Height = h;
+										RelayoutBlocks();
+									}
+								}
+							}));
 						}
-					};
-					richTextBox.SizeChanged += delegate(object s, EventArgs e)
-					{
-						syncHeight(s as RichTextBox);
 					};
 					control = richTextBox;
 				}
-				control.Location = new Point(0, num);
-				control.Margin = new Padding(0, 0, 0, 4);
 				stack.Controls.Add(control);
-				num += control.Height + 4;
 			}
-			stack.Height = Math.Max(1, num);
-			stack.ResumeLayout();
-			base.Height = stack.Bottom + base.Padding.Bottom;
+			stack.ResumeLayout(false);
+			RelayoutBlocks();
 		}
 
 		private void ApplyMarkdownFormatting(RichTextBox rtb, List<FormatSpan> spans)
@@ -655,27 +852,27 @@ namespace AiDesk
 		{
 			string code = segment.Text ?? "";
 			Font font = codeFont;
-			int num = MeasureCodeHeight(code, font, 640);
+			int codeH = MeasureCodeHeight(code, font, 640);
 			Size btnSz = TextRenderer.MeasureText("复制代码", SmallUiFont);
 			int btnW = Math.Max(82, btnSz.Width + 24);
 			int btnH = Math.Max(26, btnSz.Height + 10);
-			int num2 = Math.Max(34, btnH + 8);
-			Panel obj = new Panel
+			int headerH = Math.Max(34, btnH + 8);
+			Panel card = new Panel
 			{
 				Width = width,
-				Height = num2 + num,
+				Height = headerH + codeH,
 				BackColor = Color.FromArgb(239, 241, 245),
 				Padding = new Padding(0)
 			};
-			Panel panel = new Panel
+			Panel bar = new Panel
 			{
 				Dock = DockStyle.Top,
-				Height = num2,
+				Height = headerH,
 				BackColor = Color.FromArgb(239, 241, 245),
 				Padding = new Padding(10, 4, 8, 4)
 			};
 			string langText = string.IsNullOrWhiteSpace(segment.Language) ? "代码" : segment.Language;
-			Label value = new Label
+			Label langLabel = new Label
 			{
 				Text = langText,
 				AutoSize = true,
@@ -703,7 +900,7 @@ namespace AiDesk
 					ShowCopyFeedback(copy, "代码已复制");
 				}
 			};
-			RichTextBox value2 = new RichTextBox
+			RichTextBox codeBox = new RichTextBox
 			{
 				Text = code,
 				Dock = DockStyle.Fill,
@@ -721,29 +918,18 @@ namespace AiDesk
 				TabStop = true,
 				ContextMenuStrip = CreateCopyMenu()
 			};
-			panel.Controls.Add(value);
-			panel.Controls.Add(copy);
-			obj.Controls.Add(value2);
-			obj.Controls.Add(panel);
-			return obj;
-		}
-
-		private static int MeasureTextHeight(string text, int width, Font font)
-		{
-			int num = TextRenderer.MeasureText((text.Length == 0) ? " " : text, font, new Size(Math.Max(40, width - 8), int.MaxValue), TextFormatFlags.TextBoxControl | TextFormatFlags.WordBreak).Height;
-			int lines = 1;
-			for (int i = 0; i < text.Length; i++)
-			{
-				if (text[i] == '\n') lines++;
-			}
-			return Math.Max(font.Height + 12, num + lines * 6 + 24);
+			bar.Controls.Add(langLabel);
+			bar.Controls.Add(copy);
+			card.Controls.Add(codeBox);
+			card.Controls.Add(bar);
+			return card;
 		}
 
 		private static int MeasureCodeHeight(string text, Font font, int maxHeight)
 		{
 			string[] array = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
-			int val = Math.Max(1, array.Length) * (font.Height + 3) + 12;
-			return Math.Min(maxHeight, Math.Max(34, val));
+			int val = Math.Max(1, array.Length) * (font.Height + 4) + 18;
+			return Math.Min(maxHeight, Math.Max(40, val));
 		}
 
 		private static ContextMenuStrip CreateCopyMenu()
