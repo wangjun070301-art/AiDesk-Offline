@@ -1,5 +1,5 @@
 {
-  "version": "3.1.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.1.0/AiDesk.exe",
-  "notes": "0.6B CPU加速包极速并发下载与防崩熔断大升级：1.升级为8线程HTTP Range分片并发下载(提速5-10倍)；2.新增可视化下载进度条弹窗(实时MB/s速度、剩余秒数与取消下载按钮)；3.新增双层熔断兜底(启动或对话期间0.6B投机加速若出任何异常，自动无感退回原本纯净Qwen3-4B继续思考，绝不影响正常使用)"
+  "version": "3.1.1",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.1.1/AiDesk.exe",
+  "notes": "修复0.6B加速包下载完成后校验FileStream未关闭导致File.Move报“另一个进程正在使用此文件”的Bug，同时增加防杀软短暂扫描重试与唯一临时文件名，完整包含v3.1.0的8线程高速下载进度条与双层熔断回退"
 }

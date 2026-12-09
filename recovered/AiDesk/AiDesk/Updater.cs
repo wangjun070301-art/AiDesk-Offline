@@ -20,7 +20,7 @@ namespace AiDesk
 
 	internal static class Updater
 	{
-		public const string CurrentVersion = "3.1.0";
+		public const string CurrentVersion = "3.1.1";
 		public const string Repo = "wangjun070301-art/AiDesk-Offline";
 
 		private static readonly string[] DraftModelUrls = new string[]
@@ -295,7 +295,7 @@ namespace AiDesk
 			string modelsDir = Path.Combine(appRoot, "models");
 			Directory.CreateDirectory(modelsDir);
 			string finalPath = Path.Combine(modelsDir, "draft.gguf");
-			string partPath = finalPath + ".downloading";
+			string partPath = Path.Combine(modelsDir, "draft_" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".downloading");
 
 			try
 			{
@@ -327,16 +327,33 @@ namespace AiDesk
 						DownloadSingleStream(resolvedUrl, partPath, totalLength, onProgress, token);
 					}
 
+					bool validGguf = false;
 					byte[] magic = new byte[4];
 					using (FileStream check = File.OpenRead(partPath))
 					{
 						if (check.Length > 200 * 1048576L && check.Read(magic, 0, 4) == 4 &&
 							magic[0] == (byte)'G' && magic[1] == (byte)'G' && magic[2] == (byte)'U' && magic[3] == (byte)'F')
 						{
-							if (File.Exists(finalPath)) File.Delete(finalPath);
-							File.Move(partPath, finalPath);
-							if (onProgress != null) onProgress("下载与 GGUF 完整性校验完成 (100%)", 100);
-							return true;
+							validGguf = true;
+						}
+					}
+					// FileStream 关闭后再移动，并带重试防 Windows Defender 短暂扫描占用
+					if (validGguf)
+					{
+						for (int mvTry = 0; mvTry < 6; mvTry++)
+						{
+							try
+							{
+								if (File.Exists(finalPath)) File.Delete(finalPath);
+								File.Move(partPath, finalPath);
+								if (onProgress != null) onProgress("下载与 GGUF 完整性校验完成 (100%)", 100);
+								return true;
+							}
+							catch (IOException)
+							{
+								if (mvTry == 5) throw;
+								System.Threading.Thread.Sleep(300);
+							}
 						}
 					}
 					try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
