@@ -626,9 +626,9 @@ internal static class FocusedTests
             File.WriteAllText(bootPath, "# old v1 script", Encoding.UTF8);
             MinerU.EnsureBootstrapUpToDate(tmpRoot);
             string upgraded = File.ReadAllText(bootPath, Encoding.UTF8);
-            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V30", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
-            Assert(upgraded.IndexOf("/extract_pdf", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("page_start", StringComparison.Ordinal) >= 0, "Upgraded bootstrap must include page_start/page_end PDF range support");
-            Console.WriteLine("  [PASS] v3.0 Embedded offline_bootstrap.py auto-upgrade (FastCascadeOcrEngine + page-range PDF)");
+            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V33", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
+            Assert(upgraded.IndexOf("det_limit_side_len=736", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("ThreadingHTTPServer", StringComparison.Ordinal) >= 0, "Upgraded v3.3 bootstrap must include det_limit_side_len=736 & ThreadingHTTPServer");
+            Console.WriteLine("  [PASS] v3.3 Embedded offline_bootstrap.py auto-upgrade (det736 + PNG fastpath + ThreadingHTTPServer)");
         }
         finally { try { Directory.Delete(tmpRoot, true); } catch { } }
     }

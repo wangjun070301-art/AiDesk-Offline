@@ -20,7 +20,7 @@ namespace AiDesk
 
 	internal static class Updater
 	{
-		public const string CurrentVersion = "3.2.0";
+		public const string CurrentVersion = "3.3.0";
 		public const string Repo = "wangjun070301-art/AiDesk-Offline";
 
 		private static readonly string[] DraftModelUrls = new string[]

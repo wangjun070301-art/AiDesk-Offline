@@ -20,8 +20,13 @@ namespace AiDesk
 {
 	internal static class MinerU
 	{
-		private const string CacheVersion = "v5";
-		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V30";
+		private const string CacheVersion = "v6";
+		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V33";
+
+		private static readonly HttpClient SharedOcrHttp = new HttpClient(new HttpClientHandler { UseProxy = false })
+		{
+			Timeout = TimeSpan.FromSeconds(120)
+		};
 
 		private static readonly object OcrServerLock = new object();
 		private static Process ocrServerProcess;
@@ -308,30 +313,25 @@ namespace AiDesk
 				{
 					return null;
 				}
-				using (HttpClient client = new HttpClient(new HttpClientHandler { UseProxy = false }))
+				JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 67108864 };
+				string bodyJson = ser.Serialize(new Dictionary<string, object> { { "path", imagePath } });
+				using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + port + "/ocr"))
 				{
-					client.Timeout = TimeSpan.FromSeconds(30);
-					client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", authToken);
-					JavaScriptSerializer ser = new JavaScriptSerializer();
-					string bodyJson = ser.Serialize(new Dictionary<string, object> { { "path", imagePath } });
-					using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + port + "/ocr"))
+					req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", authToken);
+					req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
+					using (HttpResponseMessage resp = SharedOcrHttp.SendAsync(req, token).GetAwaiter().GetResult())
 					{
-						req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
-						using (token.Register(delegate { client.CancelPendingRequests(); }))
+						if (!resp.IsSuccessStatusCode)
 						{
-							HttpResponseMessage resp = client.SendAsync(req, token).GetAwaiter().GetResult();
-							if (!resp.IsSuccessStatusCode)
-							{
-								return null;
-							}
-							string respJson = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-							Dictionary<string, object> dict = ser.DeserializeObject(respJson) as Dictionary<string, object>;
-							object textObj;
-							if (dict != null && dict.TryGetValue("text", out textObj) && textObj != null)
-							{
-								string txt = textObj.ToString().Trim();
-								return txt.Length > 0 ? txt : null;
-							}
+							return null;
+						}
+						string respJson = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+						Dictionary<string, object> dict = ser.DeserializeObject(respJson) as Dictionary<string, object>;
+						object textObj;
+						if (dict != null && dict.TryGetValue("text", out textObj) && textObj != null)
+						{
+							string txt = textObj.ToString().Trim();
+							return txt.Length > 0 ? txt : null;
 						}
 					}
 				}

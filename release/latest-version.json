@@ -1,5 +1,5 @@
 {
-  "version": "3.2.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.2.0/AiDesk.exe",
-  "notes": "新增两大高爽点效率功能(零改动主界面布局)：1.全局快捷键 Alt+Q 随时随地框选截屏秒问(后台/网课/IDE中一键唤起)；2.历史对话全文关键词搜索弹窗(Ctrl+F或导出菜单秒搜并一键跳转)与精美离线HTML复习笔记导出(暗色代码块+打印PDF排版)"
+  "version": "3.3.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.3.0/AiDesk.exe",
+  "notes": "图片OCR再提速大升级(实测4K截图仅222ms)：1.PNG/BMP电脑截屏走C++原生cv2直通前处理(<5ms)；2.自适应det_limit_side_len=736检测提速2倍(58ms)+极小字自动升档兜底；3.紧凑rec_batch_num=8分桶+flush_denormal+0.70精准Server级联门控；4.C#静态长连接HttpClient+ThreadingHTTPServer多线程微服"
 }
