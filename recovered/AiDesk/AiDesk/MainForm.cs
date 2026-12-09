@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,6 +16,50 @@ namespace AiDesk
 {
 	internal sealed class MainForm : Form
 	{
+		private const int WM_HOTKEY = 0x0312;
+		private const int HOTKEY_ID_CAPTURE = 0xA1D5;
+		private const uint MOD_ALT = 0x0001;
+		private const uint VK_Q = 0x51;
+
+		[DllImport("user32.dll", SetLastError = true)]
+		private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+		[DllImport("user32.dll", SetLastError = true)]
+		private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+		private bool globalHotkeyRegistered;
+
+		protected override void OnHandleCreated(EventArgs e)
+		{
+			base.OnHandleCreated(e);
+			try
+			{
+				globalHotkeyRegistered = RegisterHotKey(Handle, HOTKEY_ID_CAPTURE, MOD_ALT, VK_Q);
+			}
+			catch
+			{
+				globalHotkeyRegistered = false;
+			}
+		}
+
+		protected override void WndProc(ref Message m)
+		{
+			if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID_CAPTURE)
+			{
+				if (!busy && !IsDisposed)
+				{
+					BeginInvoke(new Action(delegate
+					{
+						if (!busy && !IsDisposed)
+						{
+							OnCaptureScreen(this, EventArgs.Empty);
+						}
+					}));
+				}
+				return;
+			}
+			base.WndProc(ref m);
+		}
 		private sealed class WindowStateConfig
 		{
 			public int Width { get; set; }
@@ -898,19 +943,48 @@ namespace AiDesk
 
 		private void OnExportMarkdown(object sender, EventArgs e)
 		{
-			if (conversation == null || conversation.Messages.Count == 0)
-			{
-				SetStatus("当前对话为空，无需导出");
-				return;
-			}
 			ContextMenuStrip menu = new ContextMenuStrip();
-			menu.Items.Add("导出最后回答为 Word (.docx)", null, delegate { ExportLatestOffice(".docx"); });
-			menu.Items.Add("导出最后回答为 Excel (.xlsx)", null, delegate { ExportLatestOffice(".xlsx"); });
-			menu.Items.Add("导出最后回答为 PPT (.pptx)", null, delegate { ExportLatestOffice(".pptx"); });
+			menu.Items.Add("搜索历史对话 (Ctrl+F)", null, delegate { OpenHistorySearchDialog(); });
 			menu.Items.Add(new ToolStripSeparator());
-			menu.Items.Add("导出完整对话为 Word (.docx)", null, delegate { ExportFullConversation(".docx"); });
-			menu.Items.Add("导出完整对话为 Markdown (.md)", null, delegate { ExportFullConversation(".md"); });
+			bool hasMsg = (conversation != null && conversation.Messages.Count > 0);
+			ToolStripItem i1 = menu.Items.Add("导出最后回答为 Word (.docx)", null, delegate { ExportLatestOffice(".docx"); });
+			ToolStripItem i2 = menu.Items.Add("导出最后回答为 Excel (.xlsx)", null, delegate { ExportLatestOffice(".xlsx"); });
+			ToolStripItem i3 = menu.Items.Add("导出最后回答为 PPT (.pptx)", null, delegate { ExportLatestOffice(".pptx"); });
+			menu.Items.Add(new ToolStripSeparator());
+			ToolStripItem i4 = menu.Items.Add("导出完整对话为精美 HTML 复习笔记 (.html)", null, delegate { ExportFullConversation(".html"); });
+			ToolStripItem i5 = menu.Items.Add("导出完整对话为 Word (.docx)", null, delegate { ExportFullConversation(".docx"); });
+			ToolStripItem i6 = menu.Items.Add("导出完整对话为 Markdown (.md)", null, delegate { ExportFullConversation(".md"); });
+			i1.Enabled = i2.Enabled = i3.Enabled = i4.Enabled = i5.Enabled = i6.Enabled = hasMsg;
 			menu.Show(exportButton, new Point(0, exportButton.Height));
+		}
+
+		private void OpenHistorySearchDialog()
+		{
+			if (busy) return;
+			using (HistorySearchDialog dlg = new HistorySearchDialog(root))
+			{
+				if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.SelectedSessionId))
+				{
+					SwitchToSessionById(dlg.SelectedSessionId);
+				}
+			}
+		}
+
+		private void SwitchToSessionById(string sessionId)
+		{
+			List<StoredConversation> sessions = ConversationStore.ListSessions(root);
+			foreach (StoredConversation s in sessions)
+			{
+				if (string.Equals(s.Id, sessionId, StringComparison.Ordinal))
+				{
+					conversation = s;
+					conversationSystemPrompt = null;
+					RefreshSessionSelector(s.Id);
+					RenderCurrentConversation();
+					SetStatus("已跳转到历史会话：" + s.ToString());
+					break;
+				}
+			}
 		}
 
 		private string GetLatestAssistantContent()
@@ -989,22 +1063,29 @@ namespace AiDesk
 
 		private void ExportFullConversation(string ext)
 		{
+			string filter = (ext == ".docx") ? "Word 文档|*.docx" : ((ext == ".html") ? "HTML 复习笔记|*.html" : "Markdown 文档|*.md|文本文件|*.txt");
 			using (SaveFileDialog dlg = new SaveFileDialog
 			{
 				Title = "导出完整对话",
-				Filter = (ext == ".docx") ? "Word 文档|*.docx" : "Markdown 文档|*.md|文本文件|*.txt",
-				FileName = "AiDesk-对话记录-" + DateTime.Now.ToString("yyyyMMdd-HHmm") + ext
+				Filter = filter,
+				FileName = "AiDesk-复习笔记-" + DateTime.Now.ToString("yyyyMMdd-HHmm") + ext
 			})
 			{
 				if (dlg.ShowDialog(this) == DialogResult.OK)
 				{
-					string md = ConversationStore.ExportMarkdown(conversation);
-					if (ext == ".docx")
+					if (ext == ".html")
 					{
+						string html = ConversationStore.ExportToPrettyHtml(conversation);
+						File.WriteAllText(dlg.FileName, html, new UTF8Encoding(false));
+					}
+					else if (ext == ".docx")
+					{
+						string md = ConversationStore.ExportMarkdown(conversation);
 						OfficeSuite.ExportMarkdownToDocx(conversation.Title, md, dlg.FileName);
 					}
 					else
 					{
+						string md = ConversationStore.ExportMarkdown(conversation);
 						File.WriteAllText(dlg.FileName, md, new UTF8Encoding(false));
 					}
 					SetStatus("已导出：" + Path.GetFileName(dlg.FileName));
@@ -1195,6 +1276,11 @@ namespace AiDesk
 
 		protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
 		{
+			if (keyData == (Keys.Control | Keys.F))
+			{
+				OpenHistorySearchDialog();
+				return true;
+			}
 			if (keyData == (Keys.V | Keys.Control) && !(base.ActiveControl is TextBox))
 			{
 				OnInputKeyDown(this, new KeyEventArgs(keyData));
@@ -2480,6 +2566,11 @@ namespace AiDesk
 
 		private void OnFormClosing(object sender, FormClosingEventArgs e)
 		{
+			if (globalHotkeyRegistered)
+			{
+				try { UnregisterHotKey(Handle, HOTKEY_ID_CAPTURE); } catch { }
+				globalHotkeyRegistered = false;
+			}
 			try { streamTimer.Stop(); } catch { }
 			try { SaveWindowState(); } catch { }
 			try { closing.Cancel(); } catch { }

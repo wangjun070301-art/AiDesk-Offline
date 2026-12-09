@@ -34,6 +34,7 @@ internal static class FocusedTests
             TestV26LoopGuardAndZeroMojibake();
             TestV27BootstrapSelfDeploy();
             TestV29BuiltinPythonCSharpKnowledgeBase();
+            TestV32HistorySearchAndPrettyHtmlExport();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -671,6 +672,32 @@ internal static class FocusedTests
             string casual = kb.BuildRagContextBlock("你好呀今天天气真不错", 3, 1800);
             Assert(string.IsNullOrEmpty(casual), "Casual non-programming chat must not trigger noisy KB injection");
             Console.WriteLine("  [PASS] v3.0 Full 6-Book KB + Oral Synonym Expansion + Single-Doc Delete (docs=" + beforeDocs + ", zero casual noise)");
+        }
+        finally { try { Directory.Delete(tmpRoot, true); } catch { } }
+    }
+
+    private static void TestV32HistorySearchAndPrettyHtmlExport()
+    {
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "AiDeskHistV32_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpRoot);
+        try
+        {
+            StoredConversation c1 = new StoredConversation { Id = "sess-cs", Mode = "code", Title = "C# 委托学习" };
+            c1.Messages.Add(new StoredMessage { Role = "user", Content = "帮我写一个 C# EventHandler 委托示例" });
+            c1.Messages.Add(new StoredMessage { Role = "assistant", Content = "```csharp\npublic event EventHandler TooHot;\n```" });
+            ConversationStore.Save(tmpRoot, c1);
+
+            StoredConversation c2 = new StoredConversation { Id = "sess-py", Mode = "code", Title = "Python 异步" };
+            c2.Messages.Add(new StoredMessage { Role = "user", Content = "asyncio TaskGroup 怎么用" });
+            c2.Messages.Add(new StoredMessage { Role = "assistant", Content = "```python\nasync with asyncio.TaskGroup() as tg:\n    pass\n```" });
+            ConversationStore.Save(tmpRoot, c2);
+
+            List<ConversationSearchHit> hits = ConversationStore.SearchSessions(tmpRoot, "TaskGroup");
+            Assert(hits.Count == 2 && hits[0].SessionId == "sess-py", "History search must find exact matching session across multiple sessions");
+
+            string html = ConversationStore.ExportToPrettyHtml(c1);
+            Assert(html.IndexOf("<!DOCTYPE html>", StringComparison.Ordinal) >= 0 && html.IndexOf("<pre><code>", StringComparison.Ordinal) >= 0 && html.IndexOf("EventHandler", StringComparison.Ordinal) >= 0, "Pretty HTML export must render styled code blocks");
+            Console.WriteLine("  [PASS] v3.2 Multi-session full-text history search & styled HTML study-note export");
         }
         finally { try { Directory.Delete(tmpRoot, true); } catch { } }
     }

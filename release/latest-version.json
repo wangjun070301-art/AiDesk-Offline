@@ -1,5 +1,5 @@
 {
-  "version": "3.1.2",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.1.2/AiDesk.exe",
-  "notes": "纯CPU模式启动就绪后主动友好提示用户一键下载0.6B 2倍速无损加速包(点“是”直接弹出8线程高速进度条下载激活，点“否”记住选择不再打扰，后续可随时在知识库菜单开启)"
+  "version": "3.2.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.2.0/AiDesk.exe",
+  "notes": "新增两大高爽点效率功能(零改动主界面布局)：1.全局快捷键 Alt+Q 随时随地框选截屏秒问(后台/网课/IDE中一键唤起)；2.历史对话全文关键词搜索弹窗(Ctrl+F或导出菜单秒搜并一键跳转)与精美离线HTML复习笔记导出(暗色代码块+打印PDF排版)"
 }
