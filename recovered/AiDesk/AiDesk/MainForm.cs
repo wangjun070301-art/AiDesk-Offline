@@ -102,6 +102,11 @@ namespace AiDesk
 			Interval = 50
 		};
 
+		private readonly System.Windows.Forms.Timer resizeDebounceTimer = new System.Windows.Forms.Timer
+		{
+			Interval = 60
+		};
+
 		private readonly object streamLock = new object();
 
 		private readonly StringBuilder streamBuffer = new StringBuilder();
@@ -301,19 +306,27 @@ namespace AiDesk
 				try
 				{
 					await llama.EnsureRunningAsync("code", closing.Token);
+					ComputeProfile activeProfile = llama.ActiveProfile;
+					if (activeProfile != null)
+					{
+						streamTimer.Interval = Math.Max(50, activeProfile.StreamIntervalMs);
+					}
 					SetStatus("就绪 · " + llama.ActiveBackend);
 					// v2.6.0: 启动就绪后在后台静默预热固定 System Prompt KV Cache，首次提问秒级响应
 					Task unusedWarmup = llama.WarmupPromptCacheAsync(PromptComposer.FixedBaseSystemInstruction(), closing.Token);
-					// v2.7.0: 延迟 2 秒静默预热常驻 OCR + 页级混合 PDF 微服，首张图片/PDF 识别接近零等待
-					Task unusedOcrWarmup = Task.Delay(2000, closing.Token).ContinueWith(delegate(Task t)
+					// v3.4.0: 低内存/极低配纯 CPU 自动跳过常驻 OCR 预热（按需启动并空闲 60s 回收），高/中配照常秒识预热
+					if (activeProfile == null || !activeProfile.SkipStartupOcrPrewarm)
 					{
-						if (!t.IsCanceled && !closing.IsCancellationRequested)
+						Task unusedOcrWarmup = Task.Delay(2000, closing.Token).ContinueWith(delegate(Task t)
 						{
-							MinerU.PrewarmOcrServerInBackground(root);
-						}
-					}, TaskScheduler.Default);
-					// v3.1.2: 纯 CPU 模式下若尚未安装 0.6B 加速包且用户未关闭过提示，主动友好提示一键开启 2倍速加速
-					if (llama.IsCpuMode && !llama.HasDraftModel)
+							if (!t.IsCanceled && !closing.IsCancellationRequested && !busy)
+							{
+								MinerU.PrewarmOcrServerInBackground(root);
+							}
+						}, TaskScheduler.Default);
+					}
+					// v3.1.2: 纯 CPU 且内存允许时若尚未安装 0.6B 加速包且用户未关闭过提示，主动友好提示一键开启 2倍速加速
+					if (llama.IsCpuMode && !llama.HasDraftModel && (activeProfile == null || activeProfile.AllowDraftModel))
 					{
 						Task unusedDraftTip = PromptDraftTurboOnCpuStartupAsync();
 					}
@@ -721,10 +734,20 @@ namespace AiDesk
 				UpdateScrollFollowState();
 			};
 			messageHost.MouseWheel += OnMessageHostMouseWheel;
+			resizeDebounceTimer.Tick += delegate
+			{
+				resizeDebounceTimer.Stop();
+				if (!IsDisposed)
+				{
+					LayoutTranscript();
+					PositionScrollButton();
+				}
+			};
 			messageHost.Resize += delegate
 			{
-				LayoutTranscript();
 				PositionScrollButton();
+				resizeDebounceTimer.Stop();
+				resizeDebounceTimer.Start();
 			};
 
 			scrollBottomButton = new Button
@@ -1912,7 +1935,7 @@ namespace AiDesk
 					messageList.PerformLayout();
 					messageHost.PerformLayout();
 					if (autoFollowScroll) ScrollToBottom();
-					ConversationStore.Save(root, conversation);
+					ConversationStore.SaveBackground(root, conversation);
 					RefreshSessionSelector(conversation.Id);
 					SetStatus("就绪 · 0ms 本地直通（零模型推理耗时）");
 					return;

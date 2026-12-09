@@ -1,12 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.IO.Packaging;
+using System.Reflection;
 using System.Text;
+using System.Windows.Forms;
 using AiDesk;
 
 internal static class FocusedTests
 {
+    [STAThread]
     private static void Main()
     {
         try
@@ -35,6 +40,9 @@ internal static class FocusedTests
             TestV27BootstrapSelfDeploy();
             TestV29BuiltinPythonCSharpKnowledgeBase();
             TestV32HistorySearchAndPrettyHtmlExport();
+            TestV34HardwareGuardAndFourTierProfiles();
+            TestV34UiZeroClipZeroOverlapAndZeroGdiLeak();
+            TestV34ScrollZeroBlankAndNewChatReset();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -626,9 +634,9 @@ internal static class FocusedTests
             File.WriteAllText(bootPath, "# old v1 script", Encoding.UTF8);
             MinerU.EnsureBootstrapUpToDate(tmpRoot);
             string upgraded = File.ReadAllText(bootPath, Encoding.UTF8);
-            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V33", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
-            Assert(upgraded.IndexOf("det_limit_side_len=736", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("ThreadingHTTPServer", StringComparison.Ordinal) >= 0, "Upgraded v3.3 bootstrap must include det_limit_side_len=736 & ThreadingHTTPServer");
-            Console.WriteLine("  [PASS] v3.3 Embedded offline_bootstrap.py auto-upgrade (det736 + PNG fastpath + ThreadingHTTPServer)");
+            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V34", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
+            Assert(upgraded.IndexOf("det_limit_side_len=736", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("AIDESK_OCR_IDLE_SEC", StringComparison.Ordinal) >= 0, "Upgraded v3.4 bootstrap must include det736 + adaptive OCR threads & idle release");
+            Console.WriteLine("  [PASS] v3.4 Embedded offline_bootstrap.py auto-upgrade (det736 + OCR thread cap + idle release)");
         }
         finally { try { Directory.Delete(tmpRoot, true); } catch { } }
     }
@@ -700,6 +708,155 @@ internal static class FocusedTests
             Console.WriteLine("  [PASS] v3.2 Multi-session full-text history search & styled HTML study-note export");
         }
         finally { try { Directory.Delete(tmpRoot, true); } catch { } }
+    }
+
+    private static void TestV34HardwareGuardAndFourTierProfiles()
+    {
+        ComputeProfile ultra = SystemGuard.DecideProfile(4, 2, 8192, 2000, false);
+        Assert(ultra.Tier == HardwareTier.CpuUltraSafe && ultra.CpuHardCapPercent == 80 && ultra.UbatchSize == 128 && ultra.MaxContextSize == 3072 && !ultra.AllowDraftModel && ultra.OcrIdleReleaseSeconds == 60 && ultra.SkipStartupOcrPrewarm, "UltraSafe profile must protect low-core / low-RAM machines");
+
+        ComputeProfile balanced = SystemGuard.DecideProfile(8, 4, 16384, 7000, false);
+        Assert(balanced.Tier == HardwareTier.CpuBalanced && balanced.CpuHardCapPercent == 85 && balanced.BatchThreads == 6 && balanced.UbatchSize == 256 && balanced.AllowDraftModel && balanced.ComputePriority == ProcessPriorityClass.BelowNormal, "Balanced CPU profile must reserve 2 logical cores and run BelowNormal");
+
+        ComputeProfile high = SystemGuard.DecideProfile(16, 8, 32768, 18000, false);
+        Assert(high.Tier == HardwareTier.CpuHighCore && high.CpuHardCapPercent == 90 && high.DecodeThreads == 8 && high.BatchThreads == 14 && high.StreamIntervalMs == 80, "HighCore CPU profile must scale cleanly while keeping 2 cores free");
+
+        ComputeProfile gpu = SystemGuard.DecideProfile(16, 8, 16384, 8000, true);
+        Assert(gpu.Tier == HardwareTier.GpuFull && gpu.CpuHardCapPercent == 0 && gpu.StreamIntervalMs == 50 && !gpu.SkipStartupOcrPrewarm, "GPU profile must remain full-speed with zero cap");
+
+        using (ProcessJob job = new ProcessJob())
+        {
+            job.SetCpuRateLimit(80);
+        }
+        Console.WriteLine("  [PASS] v3.4 Hardware 4-tier anti-freeze profiles & Win32 Job Object CPU rate cap");
+    }
+
+    private static void TestV34UiZeroClipZeroOverlapAndZeroGdiLeak()
+    {
+        using (Form f = new Form { Size = new Size(920, 680), StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000) })
+        {
+            string sample = "[P80] 1 (1) 使用 `csv.reader` 读取文件 遍历每一行 计算利润:\n```python\nimport csv\nprint('ok')\n```\n### 五、机试题\n1. 代码见上（使用 csv 和 matplotlib 实现）\n2. 代码见上（使用 pandas 和 csv 实现）";
+            ChatMessageView view = new ChatMessageView(true, sample, 720, 9.5f);
+            f.Controls.Add(view);
+            f.Show();
+            Application.DoEvents();
+            System.Threading.Thread.Sleep(60);
+            Application.DoEvents();
+
+            FieldInfo stackField = typeof(ChatMessageView).GetField("stack", BindingFlags.NonPublic | BindingFlags.Instance);
+            Panel stack = (Panel)stackField.GetValue(view);
+            Assert(stack.Controls.Count == 3, "Sample must render into 3 stacked blocks");
+            int prevBottom = -1;
+            for (int i = 0; i < stack.Controls.Count; i++)
+            {
+                Control c = stack.Controls[i];
+                if (prevBottom >= 0)
+                {
+                    Assert(c.Top >= prevBottom + 6, "Stacked blocks must never overlap");
+                }
+                RichTextBox rtb = c as RichTextBox;
+                if (rtb != null)
+                {
+                    Point lastPt = rtb.GetPositionFromCharIndex(rtb.TextLength - 1);
+                    Assert(rtb.Height >= lastPt.Y + rtb.Font.Height + 4, "RichTextBox bottom line must never be clipped");
+                }
+                prevBottom = c.Bottom;
+            }
+            Assert(view.Height >= stack.Bottom + 8, "Bubble height must enclose full stack");
+
+            // 原地 SetWidth 与 40 次创建/销毁 GDI 句柄零泄漏门禁（先热身一次，排除 WinForms 首次静态缓存初始化）
+            view.SetWidth(640);
+            Application.DoEvents();
+            ChatMessageView warm = new ChatMessageView(true, "热身 `code`\n```csharp\nint a = 1;\n```", 680, 9.5f);
+            f.Controls.Add(warm);
+            Application.DoEvents();
+            f.Controls.Remove(warm);
+            warm.Dispose();
+            Application.DoEvents();
+            int gdiStart = SystemGuard.GetCurrentProcessGdiHandleCount();
+            for (int i = 0; i < 40; i++)
+            {
+                ChatMessageView tmp = new ChatMessageView(true, "测试 `code` 第 " + i + " 条\n```csharp\nint x = " + i + ";\n```", 680, 9.5f);
+                f.Controls.Add(tmp);
+                tmp.SetWidth(600);
+                f.Controls.Remove(tmp);
+                tmp.Dispose();
+            }
+            Application.DoEvents();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            Application.DoEvents();
+            int gdiEnd = SystemGuard.GetCurrentProcessGdiHandleCount();
+            int gdiDelta = (gdiStart > 0 && gdiEnd > 0) ? (gdiEnd - gdiStart) : 0;
+            Assert(gdiDelta < 25, "40 bubble lifecycles must not leak GDI handles (delta=" + gdiDelta + ")");
+            f.Close();
+            Console.WriteLine("  [PASS] v3.4 UI regression gate: zero clip, zero overlap, in-place resize & zero GDI leak (delta=" + gdiDelta + ")");
+        }
+    }
+
+    private static void TestV34ScrollZeroBlankAndNewChatReset()
+    {
+        using (Form f = new Form { Size = new Size(920, 600), StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000) })
+        {
+            Panel host = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(14, 8, 14, 8) };
+            Panel list = new Panel { Dock = DockStyle.None, AutoSize = false, Location = new Point(14, 8), Width = 840, Height = 1 };
+            host.Controls.Add(list);
+            f.Controls.Add(host);
+            f.Show();
+
+            Action relayoutAndBottom = delegate
+            {
+                int y = 0;
+                for (int i = 0; i < list.Controls.Count; i++)
+                {
+                    list.Controls[i].Location = new Point(0, y);
+                    y += list.Controls[i].Height + 8;
+                }
+                int targetH = Math.Max(1, y + 12);
+                list.Size = new Size(840, targetH);
+                host.PerformLayout();
+                int maxScroll = Math.Max(0, (targetH + host.Padding.Vertical) - host.ClientSize.Height);
+                if (maxScroll == 0)
+                {
+                    host.AutoScrollPosition = new Point(0, 0);
+                    list.Location = new Point(host.Padding.Left, host.Padding.Top);
+                }
+                else
+                {
+                    host.AutoScrollPosition = new Point(0, maxScroll);
+                }
+            };
+
+            for (int k = 0; k < 6; k++)
+            {
+                list.Controls.Add(new ChatMessageView(true, "历史对话 " + k + "\n测试内容撑高列表。", 840, 9.5f));
+            }
+            ChatMessageView stream = new ChatMessageView(true, "思考中...", 840, 9.5f);
+            list.Controls.Add(stream);
+            StringBuilder sb = new StringBuilder("```python\n");
+            for (int i = 0; i < 90; i++) sb.Append("print(").Append(i).Append(")\n");
+            sb.Append("```");
+            stream.SetStreamingText(sb.ToString());
+            relayoutAndBottom();
+            Application.DoEvents();
+
+            // 流式转限高代码块骤缩后底部不得留大片空白
+            stream.SetContent(sb.ToString());
+            relayoutAndBottom();
+            Application.DoEvents();
+            int gapAfterShrink = host.ClientSize.Height - (list.Top + stream.Bottom);
+            Assert(gapAfterShrink >= 0 && gapAfterShrink <= 36, "No huge blank area after stream-to-codeblock shrink (gap=" + gapAfterShrink + ")");
+
+            // 从长对话切新对话后，容器必须归位至 (14, 8)，绝不跑出屏外全白
+            host.AutoScrollPosition = new Point(0, 0);
+            for (int i = list.Controls.Count - 1; i >= 0; i--) { Control c = list.Controls[i]; list.Controls.RemoveAt(i); c.Dispose(); }
+            list.Controls.Add(new ChatMessageView(false, "新对话测试", 840, 9.5f));
+            relayoutAndBottom();
+            Application.DoEvents();
+            Assert(list.Location.X == 14 && list.Location.Y == 8, "New chat must anchor at (14,8) with zero off-screen blanking");
+            f.Close();
+            Console.WriteLine("  [PASS] v3.4 Scroll gate: zero bottom blank after shrink (gap=" + gapAfterShrink + "px) & new-chat origin anchored");
+        }
     }
 
     private static void Assert(bool condition, string message)

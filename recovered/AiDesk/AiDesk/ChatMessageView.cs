@@ -247,34 +247,57 @@ namespace AiDesk
 			Render();
 		}
 
-		private void RebuildFonts()
+		private sealed class FontSet
 		{
-			DisposeFonts();
-			bodyFont = new Font("Microsoft YaHei UI", baseFontSize);
-			boldFont = new Font("Microsoft YaHei UI", baseFontSize, FontStyle.Bold);
-			h1Font = new Font("Microsoft YaHei UI", baseFontSize + 3f, FontStyle.Bold);
-			h2Font = new Font("Microsoft YaHei UI", baseFontSize + 2f, FontStyle.Bold);
-			h3Font = new Font("Microsoft YaHei UI", baseFontSize + 1f, FontStyle.Bold);
-			codeFont = new Font("Consolas", baseFontSize);
-			inlineCodeFont = new Font("Consolas", Math.Max(8f, baseFontSize - 0.5f));
+			public Font Body;
+			public Font Bold;
+			public Font H1;
+			public Font H2;
+			public Font H3;
+			public Font Code;
+			public Font InlineCode;
 		}
 
-		private void DisposeFonts()
+		private static readonly Dictionary<int, FontSet> SharedFontCache = new Dictionary<int, FontSet>();
+
+		private static FontSet GetOrCreateFontSet(float size)
 		{
-			if (bodyFont != null) { bodyFont.Dispose(); bodyFont = null; }
-			if (boldFont != null) { boldFont.Dispose(); boldFont = null; }
-			if (h1Font != null) { h1Font.Dispose(); h1Font = null; }
-			if (h2Font != null) { h2Font.Dispose(); h2Font = null; }
-			if (h3Font != null) { h3Font.Dispose(); h3Font = null; }
-			if (codeFont != null) { codeFont.Dispose(); codeFont = null; }
-			if (inlineCodeFont != null) { inlineCodeFont.Dispose(); inlineCodeFont = null; }
+			int key = (int)Math.Round(size * 10f);
+			FontSet set;
+			if (!SharedFontCache.TryGetValue(key, out set))
+			{
+				set = new FontSet
+				{
+					Body = new Font("Microsoft YaHei UI", size),
+					Bold = new Font("Microsoft YaHei UI", size, FontStyle.Bold),
+					H1 = new Font("Microsoft YaHei UI", size + 3f, FontStyle.Bold),
+					H2 = new Font("Microsoft YaHei UI", size + 2f, FontStyle.Bold),
+					H3 = new Font("Microsoft YaHei UI", size + 1f, FontStyle.Bold),
+					Code = new Font("Consolas", size),
+					InlineCode = new Font("Consolas", Math.Max(8f, size - 0.5f))
+				};
+				SharedFontCache[key] = set;
+			}
+			return set;
+		}
+
+		private void RebuildFonts()
+		{
+			FontSet set = GetOrCreateFontSet(baseFontSize);
+			bodyFont = set.Body;
+			boldFont = set.Bold;
+			h1Font = set.H1;
+			h2Font = set.H2;
+			h3Font = set.H3;
+			codeFont = set.Code;
+			inlineCodeFont = set.InlineCode;
 		}
 
 		protected override void Dispose(bool disposing)
 		{
 			if (disposing)
 			{
-				DisposeFonts();
+				DisposeChildren(stack);
 			}
 			base.Dispose(disposing);
 		}
@@ -302,22 +325,50 @@ namespace AiDesk
 		{
 			int safeW = Math.Max(180, width);
 			int targetContentW = Math.Max(120, safeW - base.Padding.Horizontal);
-			if (safeW != base.Width || targetContentW != contentWidth || stack.Width != targetContentW)
+			if (safeW == base.Width && targetContentW == contentWidth && stack.Width == targetContentW)
 			{
-				base.Width = safeW;
-				contentWidth = targetContentW;
-				stack.Location = new Point(base.Padding.Left, base.Padding.Top + headerBar.Height + 4);
-				stack.Width = contentWidth;
-				if (streamingBox != null)
+				return;
+			}
+			base.Width = safeW;
+			contentWidth = targetContentW;
+			stack.Location = new Point(base.Padding.Left, base.Padding.Top + headerBar.Height + 4);
+			stack.Width = contentWidth;
+			if (streamingBox != null)
+			{
+				streamingBox.Width = contentWidth;
+				UpdateStreamingBoxHeight();
+				return;
+			}
+			// 原地调整现有子控件宽度与高度，不再销毁重建全部 RichTextBox，彻底消除拖动窗口卡顿与 GDI 抖动
+			if (stack.Controls.Count == 0)
+			{
+				Render();
+				return;
+			}
+			stack.SuspendLayout();
+			try
+			{
+				for (int i = 0; i < stack.Controls.Count; i++)
 				{
-					streamingBox.Width = contentWidth;
-					UpdateStreamingBoxHeight();
-				}
-				else
-				{
-					Render();
+					Control ctrl = stack.Controls[i];
+					ctrl.Width = contentWidth;
+					RichTextBox rtb = ctrl as RichTextBox;
+					if (rtb != null)
+					{
+						TextBlockMeta meta = rtb.Tag as TextBlockMeta;
+						if (meta != null)
+						{
+							meta.ReportedRectHeight = 0;
+						}
+						rtb.Height = ComputeExactTextHeight(rtb, contentWidth);
+					}
 				}
 			}
+			finally
+			{
+				stack.ResumeLayout(false);
+			}
+			RelayoutBlocks();
 		}
 
 		public void SetContent(string content)
@@ -452,12 +503,30 @@ namespace AiDesk
 			{
 				return;
 			}
-			int h = ComputeExactTextHeight(streamingBox, contentWidth);
+			// 流式输出期采用极轻量测高（不频繁调 Win32 GetHdc/EM_FORMATRANGE），显著降低纯 CPU 界面开销
+			int h = MeasureStreamingFastHeight(lastStreamText, contentWidth);
 			if (streamingBox.Height != h)
 			{
 				streamingBox.Height = h;
 				RelayoutBlocks();
 			}
+		}
+
+		private int MeasureStreamingFastHeight(string text, int width)
+		{
+			string s = string.IsNullOrEmpty(text) ? " " : text;
+			Font f = bodyFont;
+			Size measured = TextRenderer.MeasureText(
+				s,
+				f,
+				new Size(Math.Max(40, width - 10), int.MaxValue),
+				TextFormatFlags.TextBoxControl | TextFormatFlags.WordBreak);
+			int hardLines = 1;
+			for (int i = 0; i < s.Length; i++)
+			{
+				if (s[i] == '\n') hardLines++;
+			}
+			return Math.Max(f.Height + 14, measured.Height + hardLines * 3 + 18);
 		}
 
 		public void SetStatus(string text)
@@ -932,27 +1001,34 @@ namespace AiDesk
 			return Math.Min(maxHeight, Math.Max(40, val));
 		}
 
+		// 全局共享单一右键菜单，避免长对话反复 new ContextMenuStrip() 造成 Win32 GDI/USER 句柄泄漏
+		private static ContextMenuStrip sharedCopyMenu;
+
 		private static ContextMenuStrip CreateCopyMenu()
 		{
-			ContextMenuStrip menu = new ContextMenuStrip();
-			menu.Items.Add("复制选中", null, delegate
+			if (sharedCopyMenu == null || sharedCopyMenu.IsDisposed)
 			{
-				RichTextBox richTextBox = menu.SourceControl as RichTextBox;
-				if (richTextBox != null && richTextBox.SelectionLength > 0)
+				ContextMenuStrip menu = new ContextMenuStrip();
+				menu.Items.Add("复制选中", null, delegate
 				{
-					CopyText(richTextBox.SelectedText, "已复制选中文本");
-				}
-			});
-			menu.Items.Add("全选", null, delegate
-			{
-				RichTextBox richTextBox = menu.SourceControl as RichTextBox;
-				if (richTextBox != null)
+					RichTextBox richTextBox = menu.SourceControl as RichTextBox;
+					if (richTextBox != null && richTextBox.SelectionLength > 0)
+					{
+						CopyText(richTextBox.SelectedText, "已复制选中文本");
+					}
+				});
+				menu.Items.Add("全选", null, delegate
 				{
-					richTextBox.SelectAll();
-					richTextBox.Focus();
-				}
-			});
-			return menu;
+					RichTextBox richTextBox = menu.SourceControl as RichTextBox;
+					if (richTextBox != null)
+					{
+						richTextBox.SelectAll();
+						richTextBox.Focus();
+					}
+				});
+				sharedCopyMenu = menu;
+			}
+			return sharedCopyMenu;
 		}
 
 		public void ShowCopyFeedback(Control anchor, string text)
@@ -1040,8 +1116,22 @@ namespace AiDesk
 			for (int i = parent.Controls.Count - 1; i >= 0; i--)
 			{
 				Control control = parent.Controls[i];
+				DetachSharedMenus(control);
 				parent.Controls.RemoveAt(i);
 				control.Dispose();
+			}
+		}
+
+		private static void DetachSharedMenus(Control ctrl)
+		{
+			if (ctrl == null) return;
+			if (ctrl.ContextMenuStrip == sharedCopyMenu)
+			{
+				ctrl.ContextMenuStrip = null;
+			}
+			foreach (Control child in ctrl.Controls)
+			{
+				DetachSharedMenus(child);
 			}
 		}
 

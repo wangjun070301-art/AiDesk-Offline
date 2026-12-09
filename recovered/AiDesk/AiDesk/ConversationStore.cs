@@ -100,6 +100,54 @@ namespace AiDesk
 			}
 		}
 
+		private static readonly object AsyncSaveLock = new object();
+
+		/// <summary>
+		/// 后台异步原子保存会话，避免在 U 盘或慢速机械盘上阻塞 UI 主线程。
+		/// </summary>
+		public static void SaveBackground(string root, StoredConversation conversation)
+		{
+			if (conversation == null || string.IsNullOrWhiteSpace(root))
+			{
+				return;
+			}
+			if (string.IsNullOrWhiteSpace(conversation.Id))
+			{
+				conversation.Id = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
+			}
+			conversation.UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+			RefreshTitle(conversation);
+			Trim(conversation);
+			string snapshotJson = new JavaScriptSerializer { MaxJsonLength = 67108864 }.Serialize(conversation);
+			string sessionId = SanitizeId(conversation.Id);
+			System.Threading.Tasks.Task.Run(delegate
+			{
+				lock (AsyncSaveLock)
+				{
+					try
+					{
+						string dir = SessionsDir(root);
+						Directory.CreateDirectory(dir);
+						string target = Path.Combine(dir, sessionId + ".json");
+						string temp = target + ".tmp";
+						File.WriteAllText(temp, snapshotJson, Encoding.UTF8);
+						if (File.Exists(target))
+						{
+							File.Replace(temp, target, null);
+						}
+						else
+						{
+							File.Move(temp, target);
+						}
+						PruneOldSessions(root);
+					}
+					catch
+					{
+					}
+				}
+			});
+		}
+
 		public static void Save(string root, StoredConversation conversation)
 		{
 			if (conversation == null)

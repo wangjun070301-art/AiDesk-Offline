@@ -7,7 +7,17 @@ namespace AiDesk
 	internal sealed class ProcessJob : IDisposable
 	{
 		private const int JobObjectExtendedLimitInformation = 9;
+		private const int JobObjectCpuRateControlInformation = 15;
 		private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+		private const uint JOB_OBJECT_CPU_RATE_CONTROL_ENABLE = 0x00000001;
+		private const uint JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP = 0x00000004;
+
+		[StructLayout(LayoutKind.Sequential)]
+		private struct JOBOBJECT_CPU_RATE_CONTROL_INFORMATION
+		{
+			public uint ControlFlags;
+			public uint CpuRate;
+		}
 
 		[StructLayout(LayoutKind.Sequential)]
 		private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
@@ -78,6 +88,40 @@ namespace AiDesk
 			finally
 			{
 				Marshal.FreeHGlobal(ptr);
+			}
+		}
+
+		/// <summary>
+		/// 通过 Windows 内核 Job Object 硬性封顶子进程最高 CPU 占用率（1..100），物理保留算力给桌面与鼠标，杜绝低配机卡死。
+		/// </summary>
+		public bool SetCpuRateLimit(int maxPercent)
+		{
+			if (handle == IntPtr.Zero || maxPercent <= 0 || maxPercent >= 100)
+			{
+				return false;
+			}
+			try
+			{
+				JOBOBJECT_CPU_RATE_CONTROL_INFORMATION info = new JOBOBJECT_CPU_RATE_CONTROL_INFORMATION
+				{
+					ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+					CpuRate = (uint)(Math.Max(10, Math.Min(99, maxPercent)) * 100)
+				};
+				int length = Marshal.SizeOf(typeof(JOBOBJECT_CPU_RATE_CONTROL_INFORMATION));
+				IntPtr ptr = Marshal.AllocHGlobal(length);
+				try
+				{
+					Marshal.StructureToPtr(info, ptr, false);
+					return SetInformationJobObject(handle, JobObjectCpuRateControlInformation, ptr, (uint)length);
+				}
+				finally
+				{
+					Marshal.FreeHGlobal(ptr);
+				}
+			}
+			catch
+			{
+				return false;
 			}
 		}
 

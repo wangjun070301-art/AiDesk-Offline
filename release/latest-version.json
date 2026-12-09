@@ -1,5 +1,5 @@
 {
-  "version": "3.3.4",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.3.4/AiDesk.exe",
-  "notes": "修复关键显示Bug：彻底解决从长对话点击“新对话”后发送消息时，对话列表坐标残留负偏移导致整个回复区全白看不见的问题；清空对话及内容不足一屏时强制将滚动偏移归零并把对话容器锚定在可视区顶部(14,8)"
+  "version": "3.4.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.4.0/AiDesk.exe",
+  "notes": "纯CPU防卡死内核守护+UI零故障终极升级：1.新增SystemGuard四档硬件自适应+Win32 Job Object内核级CPU硬封顶(低配80%/中配85%/高配90%)与BelowNormal优先级倒挂，彻底告别低配电脑鼠标卡死；2.低配纯CPU自动缩减ubatch=128与ctx=3072、限制OCR OpenMP线程并空闲60秒自动释放内存，保护8GB老本不爆盘；3.UI窗口缩放60ms防抖+原地调宽+全局共享右键菜单(零GDI泄漏)+流式轻量化节流+U盘异步原子存盘；4.4项UI/硬件/句柄防回归门禁入库"
 }

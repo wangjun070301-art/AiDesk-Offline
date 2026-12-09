@@ -41,6 +41,13 @@ namespace AiDesk
 
 		private volatile bool draftDisabledForSession;
 
+		private ComputeProfile activeProfile;
+
+		public ComputeProfile ActiveProfile
+		{
+			get { return activeProfile ?? SystemGuard.DetectCurrentProfile(false); }
+		}
+
 		public bool IsLoading
 		{
 			get { return isLoading; }
@@ -203,33 +210,31 @@ namespace AiDesk
 					devices.Add(new KeyValuePair<string, string>(null, "CPU"));
 				}
 
-				int gpuThreads = Math.Max(2, Math.Min(4, Environment.ProcessorCount));
-				int physCores = DetectPhysicalCoreCount();
-				int cpuDecodeThreads = Math.Max(2, Math.Min(8, physCores));
-				int logicalCores = Math.Max(cpuDecodeThreads, Environment.ProcessorCount);
 				string optionalDraftPath = Path.Combine(root, "models", "draft.gguf");
-				bool hasDraftModel = !draftDisabledForSession && File.Exists(optionalDraftPath);
 				Exception lastError = null;
 
 				for (int i = 0; i < devices.Count; i++)
 				{
 					KeyValuePair<string, string> device = devices[i];
 					bool isGpu = !string.IsNullOrEmpty(device.Key);
+					ComputeProfile profile = SystemGuard.DetectCurrentProfile(isGpu);
+					bool hasDraftModel = !isGpu && !draftDisabledForSession && profile.AllowDraftModel && File.Exists(optionalDraftPath);
 
-					// GPU 优先尝试 FA + KV Q8_0；纯 CPU 改用原生 f16 KV + 4096 上下文，彻底杜绝反量化减速与结巴乱码
+					// GPU 优先尝试 FA + KV Q8_0；纯 CPU 按硬件四档自适应防卡死策略启动
 					int maxAttempts = isGpu ? 2 : (hasDraftModel ? 2 : 1);
 					for (int attempt = 0; attempt < maxAttempts; attempt++)
 					{
 						Stop();
 						activeMode = mode;
-						activeBackend = device.Value;
+						activeProfile = profile;
+						activeBackend = isGpu ? device.Value : profile.TierLabel;
 						StringBuilder arguments = new StringBuilder(baseArgs.ToString());
 						if (isGpu)
 						{
 							arguments.Append("--ctx-size ").Append(config.ContextSize).Append(' ');
-							arguments.Append("--batch-size 2048 --ubatch-size 512 ");
-							arguments.Append("--threads ").Append(gpuThreads).Append(' ');
-							arguments.Append("--threads-batch ").Append(gpuThreads).Append(' ');
+							arguments.Append("--batch-size ").Append(profile.BatchSize).Append(" --ubatch-size ").Append(profile.UbatchSize).Append(' ');
+							arguments.Append("--threads ").Append(profile.DecodeThreads).Append(' ');
+							arguments.Append("--threads-batch ").Append(profile.BatchThreads).Append(' ');
 							arguments.Append("--device ").Append(device.Key).Append(" --gpu-layers all ");
 							if (attempt == 0)
 							{
@@ -238,24 +243,24 @@ namespace AiDesk
 						}
 						else
 						{
-							int cpuCtx = Math.Min(config.ContextSize, 6144);
+							int cpuCtx = Math.Min(config.ContextSize, profile.MaxContextSize);
 							arguments.Append("--device none --gpu-layers 0 ");
 							arguments.Append("--ctx-size ").Append(cpuCtx).Append(' ');
-							arguments.Append("--batch-size 512 --ubatch-size 512 ");
-							arguments.Append("--threads ").Append(cpuDecodeThreads).Append(' ');
-							arguments.Append("--threads-batch ").Append(logicalCores).Append(' ');
+							arguments.Append("--batch-size ").Append(profile.BatchSize).Append(" --ubatch-size ").Append(profile.UbatchSize).Append(' ');
+							arguments.Append("--threads ").Append(profile.DecodeThreads).Append(' ');
+							arguments.Append("--threads-batch ").Append(profile.BatchThreads).Append(' ');
 							arguments.Append("--flash-attn off ");
 							if (attempt == 0 && hasDraftModel)
 							{
 								arguments.Append("--model-draft \"").Append(optionalDraftPath).Append("\" --device-draft none --gpu-layers-draft 0 --draft-max 8 ");
-								activeBackend = "CPU · 投机加速";
+								activeBackend = profile.TierLabel + " · 投机加速";
 							}
 						}
 						arguments.Append("--log-file \"").Append(logFile).Append("\" ");
 
 						try
 						{
-							StartProcess(serverExe, runtimeDir, arguments.ToString());
+							StartProcess(serverExe, runtimeDir, arguments.ToString(), profile);
 							await WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
 							return;
 						}
@@ -319,7 +324,7 @@ namespace AiDesk
 			}
 		}
 
-		private void StartProcess(string server, string workingDirectory, string arguments)
+		private void StartProcess(string server, string workingDirectory, string arguments, ComputeProfile profile)
 		{
 			ProcessStartInfo startInfo = new ProcessStartInfo
 			{
@@ -338,14 +343,8 @@ namespace AiDesk
 			{
 				throw new InvalidOperationException("无法启动本地模型进程。");
 			}
-			try
-			{
-				process.PriorityClass = ProcessPriorityClass.AboveNormal;
-			}
-			catch
-			{
-			}
-			processJob.Assign(process);
+			// 通过内核 Job Object 硬性 CPU 封顶与优先级倒挂，彻底杜绝纯 CPU 低配电脑满载假死
+			SystemGuard.ApplyProcessGuard(process, processJob, profile, false);
 			string runDirectory = Path.Combine(root, "run");
 			Directory.CreateDirectory(runDirectory);
 			WritePidFile(Path.Combine(runDirectory, "server.pid"), process.Id);

@@ -21,7 +21,7 @@ namespace AiDesk
 	internal static class MinerU
 	{
 		private const string CacheVersion = "v6";
-		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V33";
+		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V34";
 
 		private static readonly HttpClient SharedOcrHttp = new HttpClient(new HttpClientHandler { UseProxy = false })
 		{
@@ -258,7 +258,7 @@ namespace AiDesk
 						{
 							throw new InvalidOperationException("MinerU 启动失败。");
 						}
-						job.Assign(process);
+						SystemGuard.ApplyProcessGuard(process, job, SystemGuard.DetectCurrentProfile(false), true);
 						Task<string> stderrTask = process.StandardError.ReadToEndAsync();
 						Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
 						using (token.Register(delegate
@@ -526,7 +526,7 @@ namespace AiDesk
 					authToken = null;
 					return false;
 				}
-				ocrServerJob.Assign(ocrServerProcess);
+				SystemGuard.ApplyProcessGuard(ocrServerProcess, ocrServerJob, SystemGuard.DetectCurrentProfile(false), true);
 				ocrServerPort = port;
 				ocrServerToken = authToken;
 			}
@@ -606,6 +606,18 @@ namespace AiDesk
 			Set(startInfo, "NO_ALBUMENTATIONS_UPDATE", "1");
 			Set(startInfo, "PYTHONUTF8", "1");
 			Set(startInfo, "PYTHONDONTWRITEBYTECODE", "1");
+			// 防止 PyTorch / OpenMP / OpenCV 掀起线程风暴占满 100% CPU，并按内存水位注入低配自动回收时长
+			ComputeProfile ocrProfile = SystemGuard.DetectCurrentProfile(false);
+			string ocrThreadsStr = Math.Max(1, ocrProfile.OcrThreads).ToString();
+			Set(startInfo, "OMP_NUM_THREADS", ocrThreadsStr);
+			Set(startInfo, "MKL_NUM_THREADS", ocrThreadsStr);
+			Set(startInfo, "OPENBLAS_NUM_THREADS", ocrThreadsStr);
+			Set(startInfo, "TORCH_NUM_THREADS", ocrThreadsStr);
+			Set(startInfo, "AIDESK_OCR_THREADS", ocrThreadsStr);
+			if (ocrProfile.OcrIdleReleaseSeconds > 0)
+			{
+				Set(startInfo, "AIDESK_OCR_IDLE_SEC", ocrProfile.OcrIdleReleaseSeconds.ToString());
+			}
 			Set(startInfo, "TEMP", workDir);
 			Set(startInfo, "TMP", workDir);
 			Set(startInfo, "HOME", workDir);
