@@ -1,5 +1,5 @@
 {
-  "version": "3.0.3",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.0.3/AiDesk.exe",
-  "notes": "修复 .NET Framework 4.0 原生不支持 HTTP 308 Permanent Redirect 导致魔搭 0.6B CPU 投机加速包下载失败的问题，改为手动完整跟踪 301/302/303/307/308 重定向"
+  "version": "3.1.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.1.0/AiDesk.exe",
+  "notes": "0.6B CPU加速包极速并发下载与防崩熔断大升级：1.升级为8线程HTTP Range分片并发下载(提速5-10倍)；2.新增可视化下载进度条弹窗(实时MB/s速度、剩余秒数与取消下载按钮)；3.新增双层熔断兜底(启动或对话期间0.6B投机加速若出任何异常，自动无感退回原本纯净Qwen3-4B继续思考，绝不影响正常使用)"
 }

@@ -39,6 +39,8 @@ namespace AiDesk
 
 		private bool disposed;
 
+		private volatile bool draftDisabledForSession;
+
 		public bool IsLoading
 		{
 			get { return isLoading; }
@@ -54,9 +56,29 @@ namespace AiDesk
 			get { return !string.IsNullOrEmpty(activeBackend) && activeBackend.StartsWith("CPU", StringComparison.OrdinalIgnoreCase); }
 		}
 
+		public bool IsDraftActive
+		{
+			get { return !string.IsNullOrEmpty(activeBackend) && activeBackend.IndexOf("投机加速", StringComparison.Ordinal) >= 0; }
+		}
+
 		public bool HasDraftModel
 		{
 			get { return File.Exists(Path.Combine(root, "models", "draft.gguf")); }
+		}
+
+		public void ReenableDraftForSession()
+		{
+			draftDisabledForSession = false;
+		}
+
+		/// <summary>
+		/// 投机加速运行异常时一键熔断：屏蔽本次会话草稿模型并自动重启回退至原生 4B 稳定模式，确保随时可用。
+		/// </summary>
+		public async Task FallbackToPureMainModelAsync(CancellationToken cancellationToken)
+		{
+			draftDisabledForSession = true;
+			Stop();
+			await EnsureRunningAsync("code", cancellationToken).ConfigureAwait(false);
 		}
 
 		internal static int DetectPhysicalCoreCount()
@@ -186,7 +208,7 @@ namespace AiDesk
 				int cpuDecodeThreads = Math.Max(2, Math.Min(8, physCores));
 				int logicalCores = Math.Max(cpuDecodeThreads, Environment.ProcessorCount);
 				string optionalDraftPath = Path.Combine(root, "models", "draft.gguf");
-				bool hasDraftModel = File.Exists(optionalDraftPath);
+				bool hasDraftModel = !draftDisabledForSession && File.Exists(optionalDraftPath);
 				Exception lastError = null;
 
 				for (int i = 0; i < devices.Count; i++)

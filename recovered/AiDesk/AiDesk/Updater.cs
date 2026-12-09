@@ -20,7 +20,7 @@ namespace AiDesk
 
 	internal static class Updater
 	{
-		public const string CurrentVersion = "3.0.3";
+		public const string CurrentVersion = "3.1.0";
 		public const string Repo = "wangjun070301-art/AiDesk-Offline";
 
 		private static readonly string[] DraftModelUrls = new string[]
@@ -287,9 +287,9 @@ namespace AiDesk
 		}
 
 		/// <summary>
-		/// 一键从魔搭国内 CDN 下载 378 MB 的 Qwen3-0.6B Q4_K_M 草稿模型，开启纯 CPU 无损 1.8x-2.5x 投机解码加速。
+		/// 一键从魔搭国内 CDN 通过 8 线程 HTTP Range 极速并发下载 378 MB 的 Qwen3-0.6B Q4_K_M 草稿模型，带实时 MB/s 与百分比回调。
 		/// </summary>
-		public static bool DownloadDraftSpeculativeModel(string appRoot, Action<string> onProgress, System.Threading.CancellationToken token, out string error)
+		public static bool DownloadDraftSpeculativeModel(string appRoot, Action<string, int> onProgress, System.Threading.CancellationToken token, out string error)
 		{
 			error = null;
 			string modelsDir = Path.Combine(appRoot, "models");
@@ -300,6 +300,7 @@ namespace AiDesk
 			try
 			{
 				ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls;
+				ServicePointManager.DefaultConnectionLimit = 32;
 			}
 			catch
 			{
@@ -310,86 +311,20 @@ namespace AiDesk
 				try
 				{
 					if (File.Exists(partPath)) File.Delete(partPath);
-					// .NET Framework 4.0 的 AllowAutoRedirect 不认识 2015 年新增的 HTTP 308 Permanent Redirect，手动跟踪 301/302/303/307/308 全跳转
-					string curUrl = initialUrl;
-					HttpWebResponse finalResp = null;
-					for (int hop = 0; hop < 8; hop++)
+					if (onProgress != null) onProgress("正在连接魔搭国内高速节点并解析真实下载地址...", 0);
+
+					string resolvedUrl;
+					long totalLength;
+					bool supportsRange;
+					ResolveRedirectAndProbe(initialUrl, token, out resolvedUrl, out totalLength, out supportsRange);
+
+					if (supportsRange && totalLength > 20 * 1048576L)
 					{
-						token.ThrowIfCancellationRequested();
-						HttpWebRequest req = (HttpWebRequest)WebRequest.Create(curUrl);
-						req.UserAgent = "AiDesk-Updater/" + CurrentVersion;
-						req.Timeout = 20000;
-						req.ReadWriteTimeout = 30000;
-						req.AllowAutoRedirect = false;
-
-						HttpWebResponse resp = null;
-						using (token.Register(delegate { try { req.Abort(); } catch { } }))
-						{
-							try
-							{
-								resp = (HttpWebResponse)req.GetResponse();
-							}
-							catch (WebException wex)
-							{
-								resp = wex.Response as HttpWebResponse;
-								if (resp == null) throw;
-							}
-						}
-
-						int code = (int)resp.StatusCode;
-						if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
-						{
-							string loc = resp.Headers["Location"];
-							resp.Close();
-							if (string.IsNullOrWhiteSpace(loc))
-							{
-								throw new InvalidOperationException("重定向缺少 Location 头（HTTP " + code + "）");
-							}
-							curUrl = new Uri(new Uri(curUrl), loc).AbsoluteUri;
-							continue;
-						}
-						if (code < 200 || code >= 300)
-						{
-							resp.Close();
-							throw new InvalidOperationException("HTTP " + code);
-						}
-						finalResp = resp;
-						break;
+						DownloadMultiThreadRange(resolvedUrl, partPath, totalLength, 8, onProgress, token);
 					}
-					if (finalResp == null)
+					else
 					{
-						throw new InvalidOperationException("重定向次数过多。");
-					}
-
-					using (finalResp)
-					using (Stream input = finalResp.GetResponseStream())
-					using (FileStream output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
-					{
-						long total = finalResp.ContentLength;
-						long written = 0;
-						byte[] buf = new byte[65536];
-						DateTime lastReport = DateTime.UtcNow;
-						int n;
-						while ((n = input.Read(buf, 0, buf.Length)) > 0)
-						{
-							token.ThrowIfCancellationRequested();
-							output.Write(buf, 0, n);
-							written += n;
-							if (onProgress != null && (DateTime.UtcNow - lastReport).TotalMilliseconds >= 350)
-							{
-								lastReport = DateTime.UtcNow;
-								double mb = written / 1048576.0;
-								if (total > 0)
-								{
-									double pct = Math.Min(100.0, written * 100.0 / total);
-									onProgress(string.Format("正在下载 CPU 2倍速加速包 (0.6B)：{0:F1} / {1:F1} MB ({2:F0}%)", mb, total / 1048576.0, pct));
-								}
-								else
-								{
-									onProgress(string.Format("正在下载 CPU 2倍速加速包 (0.6B)：已下载 {0:F1} MB", mb));
-								}
-							}
-						}
+						DownloadSingleStream(resolvedUrl, partPath, totalLength, onProgress, token);
 					}
 
 					byte[] magic = new byte[4];
@@ -400,6 +335,7 @@ namespace AiDesk
 						{
 							if (File.Exists(finalPath)) File.Delete(finalPath);
 							File.Move(partPath, finalPath);
+							if (onProgress != null) onProgress("下载与 GGUF 完整性校验完成 (100%)", 100);
 							return true;
 						}
 					}
@@ -423,6 +359,220 @@ namespace AiDesk
 				error = "无法从魔搭或镜像站下载 0.6B 加速包，请检查网络。";
 			}
 			return false;
+		}
+
+		private static void ResolveRedirectAndProbe(string initialUrl, System.Threading.CancellationToken token, out string finalUrl, out long contentLength, out bool supportsRange)
+		{
+			string curUrl = initialUrl;
+			contentLength = -1;
+			supportsRange = false;
+			for (int hop = 0; hop < 8; hop++)
+			{
+				token.ThrowIfCancellationRequested();
+				HttpWebRequest req = (HttpWebRequest)WebRequest.Create(curUrl);
+				req.Method = "GET";
+				req.AddRange(0, 0);
+				req.UserAgent = "AiDesk-Updater/" + CurrentVersion;
+				req.Timeout = 15000;
+				req.ReadWriteTimeout = 15000;
+				req.AllowAutoRedirect = false;
+
+				HttpWebResponse resp = null;
+				using (token.Register(delegate { try { req.Abort(); } catch { } }))
+				{
+					try { resp = (HttpWebResponse)req.GetResponse(); }
+					catch (WebException wex)
+					{
+						resp = wex.Response as HttpWebResponse;
+						if (resp == null) throw;
+					}
+				}
+				int code = (int)resp.StatusCode;
+				if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+				{
+					string loc = resp.Headers["Location"];
+					resp.Close();
+					if (string.IsNullOrWhiteSpace(loc)) throw new InvalidOperationException("重定向缺少 Location 头");
+					curUrl = new Uri(new Uri(curUrl), loc).AbsoluteUri;
+					continue;
+				}
+				if (code == 206)
+				{
+					string cr = resp.Headers["Content-Range"];
+					if (!string.IsNullOrEmpty(cr))
+					{
+						int slash = cr.LastIndexOf('/');
+						long parsed;
+						if (slash > 0 && long.TryParse(cr.Substring(slash + 1).Trim(), out parsed) && parsed > 0)
+						{
+							contentLength = parsed;
+							supportsRange = true;
+						}
+					}
+					resp.Close();
+					finalUrl = curUrl;
+					return;
+				}
+				if (code >= 200 && code < 300)
+				{
+					contentLength = resp.ContentLength;
+					supportsRange = false;
+					resp.Close();
+					finalUrl = curUrl;
+					return;
+				}
+				resp.Close();
+				throw new InvalidOperationException("HTTP " + code);
+			}
+			throw new InvalidOperationException("重定向次数过多。");
+		}
+
+		private static void DownloadMultiThreadRange(string url, string partPath, long totalBytes, int threadCount, Action<string, int> onProgress, System.Threading.CancellationToken token)
+		{
+			// 预分配目标文件，8 线程各自独立写入互不重叠的字节区间
+			using (FileStream pre = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+			{
+				pre.SetLength(totalBytes);
+			}
+			long chunkSize = (totalBytes + threadCount - 1) / threadCount;
+			long totalDownloaded = 0;
+			Stopwatch sw = Stopwatch.StartNew();
+			object reportLock = new object();
+			long lastReportMs = 0;
+			Exception firstError = null;
+
+			System.Threading.Tasks.Task[] tasks = new System.Threading.Tasks.Task[threadCount];
+			for (int t = 0; t < threadCount; t++)
+			{
+				long start = t * chunkSize;
+				if (start >= totalBytes)
+				{
+					tasks[t] = System.Threading.Tasks.Task.FromResult(0);
+					continue;
+				}
+				long end = Math.Min(totalBytes - 1, start + chunkSize - 1);
+				tasks[t] = System.Threading.Tasks.Task.Run(delegate
+				{
+					int retries = 3;
+					long cursor = start;
+					while (cursor <= end)
+					{
+						token.ThrowIfCancellationRequested();
+						try
+						{
+							HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+							req.UserAgent = "AiDesk-Updater/" + CurrentVersion;
+							req.Timeout = 20000;
+							req.ReadWriteTimeout = 30000;
+							req.AllowAutoRedirect = true;
+							req.AddRange(cursor, end);
+
+							using (token.Register(delegate { try { req.Abort(); } catch { } }))
+							using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+							using (Stream input = resp.GetResponseStream())
+							using (FileStream fs = new FileStream(partPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 65536))
+							{
+								fs.Seek(cursor, SeekOrigin.Begin);
+								byte[] buf = new byte[65536];
+								int n;
+								while ((n = input.Read(buf, 0, buf.Length)) > 0)
+								{
+									token.ThrowIfCancellationRequested();
+									fs.Write(buf, 0, n);
+									cursor += n;
+									long curTotal = System.Threading.Interlocked.Add(ref totalDownloaded, n);
+									long nowMs = sw.ElapsedMilliseconds;
+									if (onProgress != null && nowMs - System.Threading.Interlocked.Read(ref lastReportMs) >= 300)
+									{
+										lock (reportLock)
+										{
+											if (nowMs - lastReportMs >= 300)
+											{
+												lastReportMs = nowMs;
+												double mb = curTotal / 1048576.0;
+												double totalMb = totalBytes / 1048576.0;
+												int pct = Math.Max(0, Math.Min(99, (int)(curTotal * 100L / totalBytes)));
+												double sec = Math.Max(0.2, nowMs / 1000.0);
+												double speed = mb / sec;
+												double eta = (speed > 0.05) ? Math.Max(0.0, (totalMb - mb) / speed) : 0.0;
+												onProgress(string.Format("8线程极速下载中：{0:F1} / {1:F1} MB ({2}%) · {3:F1} MB/s · 约剩 {4:F0} 秒", mb, totalMb, pct, speed, eta), pct);
+											}
+										}
+									}
+								}
+							}
+						}
+						catch (OperationCanceledException)
+						{
+							throw;
+						}
+						catch (Exception ex)
+						{
+							retries--;
+							if (retries <= 0)
+							{
+								System.Threading.Interlocked.CompareExchange(ref firstError, ex, null);
+								throw;
+							}
+							System.Threading.Thread.Sleep(600);
+						}
+					}
+				}, token);
+			}
+
+			try
+			{
+				System.Threading.Tasks.Task.WaitAll(tasks);
+			}
+			catch (AggregateException ae)
+			{
+				if (token.IsCancellationRequested) throw new OperationCanceledException(token);
+				throw firstError ?? ae.Flatten().InnerException ?? ae;
+			}
+		}
+
+		private static void DownloadSingleStream(string url, string partPath, long totalBytes, Action<string, int> onProgress, System.Threading.CancellationToken token)
+		{
+			HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+			req.UserAgent = "AiDesk-Updater/" + CurrentVersion;
+			req.Timeout = 20000;
+			req.ReadWriteTimeout = 30000;
+			req.AllowAutoRedirect = true;
+			Stopwatch sw = Stopwatch.StartNew();
+
+			using (token.Register(delegate { try { req.Abort(); } catch { } }))
+			using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+			using (Stream input = resp.GetResponseStream())
+			using (FileStream output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+			{
+				long total = (totalBytes > 0) ? totalBytes : resp.ContentLength;
+				long written = 0;
+				byte[] buf = new byte[65536];
+				long lastMs = 0;
+				int n;
+				while ((n = input.Read(buf, 0, buf.Length)) > 0)
+				{
+					token.ThrowIfCancellationRequested();
+					output.Write(buf, 0, n);
+					written += n;
+					long nowMs = sw.ElapsedMilliseconds;
+					if (onProgress != null && nowMs - lastMs >= 300)
+					{
+						lastMs = nowMs;
+						double mb = written / 1048576.0;
+						double speed = mb / Math.Max(0.2, nowMs / 1000.0);
+						if (total > 0)
+						{
+							int pct = Math.Max(0, Math.Min(99, (int)(written * 100L / total)));
+							onProgress(string.Format("正在下载加速包：{0:F1} / {1:F1} MB ({2}%) · {3:F1} MB/s", mb, total / 1048576.0, pct, speed), pct);
+						}
+						else
+						{
+							onProgress(string.Format("正在下载加速包：{0:F1} MB · {1:F1} MB/s", mb, speed), 50);
+						}
+					}
+				}
+			}
 		}
 
 		public static bool RemoveDraftSpeculativeModel(string appRoot)
