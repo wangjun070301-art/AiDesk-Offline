@@ -20,7 +20,7 @@ namespace AiDesk
 
 	internal static class Updater
 	{
-		public const string CurrentVersion = "3.0.2";
+		public const string CurrentVersion = "3.0.3";
 		public const string Repo = "wangjun070301-art/AiDesk-Offline";
 
 		private static readonly string[] DraftModelUrls = new string[]
@@ -305,23 +305,67 @@ namespace AiDesk
 			{
 			}
 
-			foreach (string url in DraftModelUrls)
+			foreach (string initialUrl in DraftModelUrls)
 			{
 				try
 				{
 					if (File.Exists(partPath)) File.Delete(partPath);
-					HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-					req.UserAgent = "AiDesk-Updater/" + CurrentVersion;
-					req.Timeout = 20000;
-					req.ReadWriteTimeout = 30000;
-					req.AllowAutoRedirect = true;
+					// .NET Framework 4.0 的 AllowAutoRedirect 不认识 2015 年新增的 HTTP 308 Permanent Redirect，手动跟踪 301/302/303/307/308 全跳转
+					string curUrl = initialUrl;
+					HttpWebResponse finalResp = null;
+					for (int hop = 0; hop < 8; hop++)
+					{
+						token.ThrowIfCancellationRequested();
+						HttpWebRequest req = (HttpWebRequest)WebRequest.Create(curUrl);
+						req.UserAgent = "AiDesk-Updater/" + CurrentVersion;
+						req.Timeout = 20000;
+						req.ReadWriteTimeout = 30000;
+						req.AllowAutoRedirect = false;
 
-					using (token.Register(delegate { try { req.Abort(); } catch { } }))
-					using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-					using (Stream input = resp.GetResponseStream())
+						HttpWebResponse resp = null;
+						using (token.Register(delegate { try { req.Abort(); } catch { } }))
+						{
+							try
+							{
+								resp = (HttpWebResponse)req.GetResponse();
+							}
+							catch (WebException wex)
+							{
+								resp = wex.Response as HttpWebResponse;
+								if (resp == null) throw;
+							}
+						}
+
+						int code = (int)resp.StatusCode;
+						if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+						{
+							string loc = resp.Headers["Location"];
+							resp.Close();
+							if (string.IsNullOrWhiteSpace(loc))
+							{
+								throw new InvalidOperationException("重定向缺少 Location 头（HTTP " + code + "）");
+							}
+							curUrl = new Uri(new Uri(curUrl), loc).AbsoluteUri;
+							continue;
+						}
+						if (code < 200 || code >= 300)
+						{
+							resp.Close();
+							throw new InvalidOperationException("HTTP " + code);
+						}
+						finalResp = resp;
+						break;
+					}
+					if (finalResp == null)
+					{
+						throw new InvalidOperationException("重定向次数过多。");
+					}
+
+					using (finalResp)
+					using (Stream input = finalResp.GetResponseStream())
 					using (FileStream output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
 					{
-						long total = resp.ContentLength;
+						long total = finalResp.ContentLength;
 						long written = 0;
 						byte[] buf = new byte[65536];
 						DateTime lastReport = DateTime.UtcNow;
