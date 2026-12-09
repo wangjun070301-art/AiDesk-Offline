@@ -28,6 +28,8 @@ internal static class FocusedTests
             TestAgentToolboxFileOpsAndTodoTools();
             TestDynamicToolPruningAndJsonRepair();
             TestParallelToolsAndCustomPlugin();
+            TestZeroLlmInstantFastPath();
+            TestCpuTuningAndOcrDownscale();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -306,10 +308,10 @@ internal static class FocusedTests
 
     private static void TestUpdaterVersioning()
     {
-        Assert(Updater.CompareVersions("2.4.0", "2.3.0") > 0, "2.4.0 > 2.3.0");
-        Assert(Updater.CompareVersions("v2.5.0", "2.4.0") > 0, "v2.5.0 > 2.4.0");
-        Assert(Updater.CompareVersions("2.4.0", "2.4.0") == 0, "2.4.0 == 2.4.0");
-        Assert(Updater.CompareVersions("1.9.9", "2.4.0") < 0, "1.9.9 < 2.4.0");
+        Assert(Updater.CompareVersions("2.5.0", "2.4.0") > 0, "2.5.0 > 2.4.0");
+        Assert(Updater.CompareVersions("v2.6.0", "2.5.0") > 0, "v2.6.0 > 2.5.0");
+        Assert(Updater.CompareVersions("2.5.0", "2.5.0") == 0, "2.5.0 == 2.5.0");
+        Assert(Updater.CompareVersions("1.9.9", "2.5.0") < 0, "1.9.9 < 2.5.0");
         Console.WriteLine("  [PASS] Updater semantic version comparison (v" + Updater.CurrentVersion + ")");
     }
 
@@ -531,6 +533,51 @@ internal static class FocusedTests
             Assert(b.Results.Count == 3 && b.Results[0].Success && b.Results[1].Success && b.Results[2].Success, "Parallel batch + custom plugin must all succeed");
             Assert(b.Results[2].Output.IndexOf("HI_AiDesk24", StringComparison.Ordinal) >= 0, "Custom JSON plugin must substitute {{who}} and execute");
             Console.WriteLine("  [PASS] Parallel multi-tool execution & hot-pluggable data\\tools\\ JSON plugin");
+        }
+        finally { try { Directory.Delete(tmpDir, true); } catch { } }
+    }
+
+    private static void TestZeroLlmInstantFastPath()
+    {
+        string tmpDir = Path.GetTempPath();
+        string mathAns = AgentToolbox.TryInstantFastPath(tmpDir, "算一下 (125.5*4+sqrt(144))/2 等于多少", false);
+        Assert(!string.IsNullOrEmpty(mathAns) && mathAns.IndexOf("257", StringComparison.Ordinal) >= 0, "Fast-path math must return 257");
+
+        string hexAns = AgentToolbox.TryInstantFastPath(tmpDir, "255 转 十六进制", false);
+        Assert(!string.IsNullOrEmpty(hexAns) && hexAns.IndexOf("FF", StringComparison.OrdinalIgnoreCase) >= 0, "Fast-path base conversion must return FF");
+
+        string timeAns = AgentToolbox.TryInstantFastPath(tmpDir, "今天星期几？", false);
+        Assert(!string.IsNullOrEmpty(timeAns) && timeAns.IndexOf("星期", StringComparison.Ordinal) >= 0, "Fast-path time must return weekday");
+
+        string sysAns = AgentToolbox.TryInstantFastPath(tmpDir, "系统体检", false);
+        Assert(!string.IsNullOrEmpty(sysAns) && sysAns.IndexOf("CPU", StringComparison.Ordinal) >= 0, "Fast-path system_info must succeed");
+
+        string normalChat = AgentToolbox.TryInstantFastPath(tmpDir, "请帮我写一篇关于人工智能发展的论文大纲", false);
+        Assert(normalChat == null, "Normal open-ended chat must fall through to LLM");
+        Console.WriteLine("  [PASS] Zero-LLM 0ms instant fast-path router (math, hex, time, sysinfo)");
+    }
+
+    private static void TestCpuTuningAndOcrDownscale()
+    {
+        int phys = LlamaService.DetectPhysicalCoreCount();
+        Assert(phys >= 1 && phys <= Environment.ProcessorCount, "Physical core count must be valid");
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskOcrOpt_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string bigImg = Path.Combine(tmpDir, "big4k.png");
+            using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(3200, 2400))
+            {
+                bmp.Save(bigImg, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            string optImg = MinerU.PrepareOptimizedImageForOcr(bigImg, tmpDir, 1600);
+            Assert(File.Exists(optImg) && !string.Equals(optImg, bigImg, StringComparison.OrdinalIgnoreCase), "4K image must be downscaled to temp PNG");
+            using (System.Drawing.Image resized = System.Drawing.Image.FromFile(optImg))
+            {
+                Assert(resized.Width == 1600 && resized.Height == 1200, "Aspect ratio must be preserved at 1600x1200, got " + resized.Width + "x" + resized.Height);
+            }
+            Console.WriteLine("  [PASS] Pure-CPU physical core tuning (" + phys + " cores) & 4K->1600px OCR preprocessor");
         }
         finally { try { Directory.Delete(tmpDir, true); } catch { } }
     }

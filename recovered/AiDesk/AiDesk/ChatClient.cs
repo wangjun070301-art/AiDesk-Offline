@@ -79,6 +79,7 @@ namespace AiDesk
 				{ "stream", true },
 				{ "temperature", temperature },
 				{ "top_p", 0.85 },
+				{ "min_p", 0.05 },
 				{ "top_k", 20 },
 				{ "repeat_penalty", 1.05 },
 				{ "presence_penalty", 0.0 },

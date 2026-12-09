@@ -35,6 +35,22 @@ namespace AiDesk
 
 		private bool disposed;
 
+		public bool IsCpuMode
+		{
+			get { return string.Equals(activeBackend, "CPU", StringComparison.OrdinalIgnoreCase); }
+		}
+
+		internal static int DetectPhysicalCoreCount()
+		{
+			int logical = Math.Max(1, Environment.ProcessorCount);
+			// 现代 x86 CPU 普遍启用 2x 超线程；纯 CPU 解码受内存带宽限制，物理核数通常比超线程逻辑核快 30%-50%
+			if (logical >= 4)
+			{
+				return Math.Max(2, logical / 2);
+			}
+			return logical;
+		}
+
 		public string ActiveBackend
 		{
 			get { return activeBackend; }
@@ -121,8 +137,6 @@ namespace AiDesk
 			}
 			baseArgs.Append("--host 127.0.0.1 --port ").Append(port).Append(' ');
 			baseArgs.Append("--api-key ").Append(apiKey).Append(' ');
-			baseArgs.Append("--ctx-size ").Append(config.ContextSize).Append(' ');
-			baseArgs.Append("--batch-size 2048 --ubatch-size 512 ");
 			baseArgs.Append("--parallel 1 --no-webui --no-warmup --cache-prompt ");
 
 			bool usedCache = false;
@@ -141,6 +155,10 @@ namespace AiDesk
 			}
 
 			int gpuThreads = Math.Max(2, Math.Min(4, Environment.ProcessorCount));
+			int physCores = DetectPhysicalCoreCount();
+			int logicalCores = Math.Max(physCores, Environment.ProcessorCount);
+			string optionalDraftPath = Path.Combine(root, "models", "draft.gguf");
+			bool hasDraftModel = File.Exists(optionalDraftPath);
 			Exception lastError = null;
 
 			for (int i = 0; i < devices.Count; i++)
@@ -148,8 +166,8 @@ namespace AiDesk
 				KeyValuePair<string, string> device = devices[i];
 				bool isGpu = !string.IsNullOrEmpty(device.Key);
 
-				// GPU 模式先尝试高性能参数（FA + KV Q8 + fit），若驱动不兼容则降级为基础 GPU 参数，再失败才切下一个设备
-				int maxAttempts = isGpu ? 2 : 1;
+				// GPU 与 CPU 均先尝试高性能参数（FA + KV Q8_0），若驱动或旧 CPU 指令集不兼容则自动回退基础参数
+				int maxAttempts = 2;
 				for (int attempt = 0; attempt < maxAttempts; attempt++)
 				{
 					Stop();
@@ -158,6 +176,8 @@ namespace AiDesk
 					StringBuilder arguments = new StringBuilder(baseArgs.ToString());
 					if (isGpu)
 					{
+						arguments.Append("--ctx-size ").Append(config.ContextSize).Append(' ');
+						arguments.Append("--batch-size 2048 --ubatch-size 512 ");
 						arguments.Append("--threads ").Append(gpuThreads).Append(' ');
 						arguments.Append("--threads-batch ").Append(gpuThreads).Append(' ');
 						arguments.Append("--device ").Append(device.Key).Append(" --gpu-layers all ");
@@ -168,8 +188,19 @@ namespace AiDesk
 					}
 					else
 					{
-						arguments.Append("--threads ").Append(config.Threads).Append(' ');
-						arguments.Append("--threads-batch ").Append(config.Threads).Append(' ');
+						int cpuCtx = Math.Min(config.ContextSize, 8192);
+						arguments.Append("--ctx-size ").Append(cpuCtx).Append(' ');
+						arguments.Append("--batch-size 512 --ubatch-size 256 ");
+						arguments.Append("--threads ").Append(physCores).Append(' ');
+						arguments.Append("--threads-batch ").Append(logicalCores).Append(' ');
+						if (attempt == 0)
+						{
+							arguments.Append("--flash-attn auto -ctk q8_0 -ctv q8_0 ");
+							if (hasDraftModel)
+							{
+								arguments.Append("--model-draft \"").Append(optionalDraftPath).Append("\" --draft-max 8 ");
+							}
+						}
 					}
 					arguments.Append("--log-file \"").Append(logFile).Append("\" ");
 

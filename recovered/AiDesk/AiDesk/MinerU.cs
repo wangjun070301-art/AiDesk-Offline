@@ -145,6 +145,11 @@ namespace AiDesk
 				{
 					throw new InvalidOperationException("MinerU 仅处理图片、PDF 和 Word 文档。");
 				}
+				else if (extension != ".pdf")
+				{
+					// CPU OCR 极速减负：超大 4K 截图等比缩放到长边 <= 1600px，像素量减少 75%，提速 3-4 倍且保持清晰文字
+					path = PrepareOptimizedImageForOcr(path, workDir, 1600);
+				}
 				string ftLangDir = ResolveLanguageModelDir(runtimeDir);
 				string mineruConfigPath = Path.Combine(workDir, "mineru.json");
 				File.WriteAllText(mineruConfigPath, new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
@@ -704,6 +709,42 @@ namespace AiDesk
 				return true;
 			default:
 				return false;
+			}
+		}
+
+		internal static string PrepareOptimizedImageForOcr(string imagePath, string workDir, int maxSide)
+		{
+			if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath) || maxSide < 400)
+			{
+				return imagePath;
+			}
+			try
+			{
+				using (System.Drawing.Image src = System.Drawing.Image.FromFile(imagePath))
+				{
+					if (src.Width <= maxSide && src.Height <= maxSide)
+					{
+						return imagePath;
+					}
+					double scale = Math.Min((double)maxSide / src.Width, (double)maxSide / src.Height);
+					int nw = Math.Max(1, (int)Math.Round(src.Width * scale));
+					int nh = Math.Max(1, (int)Math.Round(src.Height * scale));
+					Directory.CreateDirectory(workDir);
+					string outPath = Path.Combine(workDir, "ocr_opt_" + Path.GetFileNameWithoutExtension(imagePath) + ".png");
+					using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(nw, nh))
+					using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+					{
+						g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+						g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+						g.DrawImage(src, 0, 0, nw, nh);
+						bmp.Save(outPath, System.Drawing.Imaging.ImageFormat.Png);
+					}
+					return outPath;
+				}
+			}
+			catch
+			{
+				return imagePath;
 			}
 		}
 

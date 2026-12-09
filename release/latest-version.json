@@ -1,5 +1,5 @@
 {
-  "version": "2.4.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.4.0/AiDesk.exe",
-  "notes": "工具箱百倍级引擎优化：动态工具裁剪(Prompt瘦身70%+)、容错JSON自修复(自动修Windows路径反斜杠/尾逗号)、多工具并行执行+毫秒耗时统计、data\\tools\\热插拔自定义插件与0ms直通快捷工具"
+  "version": "2.5.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.5.0/AiDesk.exe",
+  "notes": "纯CPU极限提速与提准引擎：物理核精准调优+CPU KV Q8_0减半带宽+可选0.6B投机采样槽位、0ms零模型直通快车道(算术/时间/换算/体检/待办秒回)、min_p=0.05防幻觉采样与CPU OCR 1600px极速缩放预处理"
 }

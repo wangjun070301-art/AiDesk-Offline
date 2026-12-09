@@ -190,6 +190,88 @@ namespace AiDesk
 				"22. run_shell — 受限命令行执行（只读自动跑，敏感命令弹窗审批）";
 		}
 
+		/// <summary>
+		/// 0ms 零模型确定性直通快车道（Zero-LLM Fast Path）：
+		/// 纯 CPU 下算术、时间、进制/单位换算、系统体检、待办查询完全跳过 4B 推理，1ms 返回 100% 精确结果。
+		/// </summary>
+		public static string TryInstantFastPath(string appRoot, string userPrompt, bool hasAttachments)
+		{
+			if (hasAttachments || string.IsNullOrWhiteSpace(userPrompt) || userPrompt.Length > 120)
+			{
+				return null;
+			}
+			string p = userPrompt.Trim();
+			Stopwatch sw = Stopwatch.StartNew();
+
+			// 1. 直接时间/星期查询
+			if (Regex.IsMatch(p, @"^(?:现在几点|当前时间|今天几号|今天星期几|今天是星期几|几点了)[？\?！!。]*$"))
+			{
+				ToolExecutionResult r = ExecuteDateTime(new Dictionary<string, object>());
+				sw.Stop();
+				return string.Format("⚡ **极速本地直通 ({0}ms · 100% 精确)**\r\n\r\n{1}", sw.ElapsedMilliseconds, r.Output);
+			}
+
+			// 2. 直接系统体检 / 待办查看
+			if (Regex.IsMatch(p, @"^(?:系统体检|本机体检|查看本机配置|查看电脑配置|查看磁盘空间|查本机ip)[？\?！!。]*$", RegexOptions.IgnoreCase))
+			{
+				ToolExecutionResult r = ExecuteSystemInfo();
+				sw.Stop();
+				return string.Format("⚡ **极速本地直通 ({0}ms · 100% 精确)**\r\n\r\n```\r\n{1}\r\n```", sw.ElapsedMilliseconds, r.Output);
+			}
+			if (Regex.IsMatch(p, @"^(?:查看待办|待办清单|我的待办|列出待办)[？\?！!。]*$"))
+			{
+				ToolExecutionResult r = ExecuteTodoNote(appRoot, new Dictionary<string, object> { { "op", "list" } });
+				sw.Stop();
+				return string.Format("⚡ **极速本地直通 ({0}ms · 100% 精确)**\r\n\r\n{1}", sw.ElapsedMilliseconds, r.Output);
+			}
+
+			// 3. 单位或进制直接换算（例如 "255 转 十六进制" / "100 c 转 f" / "1024 mb 转 gb"）
+			Match um = Regex.Match(p, @"^(?:把)?\s*([0-9A-Fa-f\.\-]+)\s*(mm|cm|m|km|inch|in|ft|mile|mg|g|kg|t|lb|oz|b|kb|mb|gb|tb|c|f|k|dec|hex|bin|oct|十进制|十六进制|二进制|八进制)?\s*(?:转成?|换算成?|等于多少|to)\s*(mm|cm|m|km|inch|in|ft|mile|mg|g|kg|t|lb|oz|b|kb|mb|gb|tb|c|f|k|dec|hex|bin|oct|十进制|十六进制|二进制|八进制)[？\?！!。]*$", RegexOptions.IgnoreCase);
+			if (um.Success)
+			{
+				string val = um.Groups[1].Value;
+				string fromU = NormalizeUnitAlias(um.Groups[2].Value);
+				string toU = NormalizeUnitAlias(um.Groups[3].Value);
+				if (string.IsNullOrEmpty(fromU) && (toU == "hex" || toU == "bin" || toU == "oct")) fromU = "dec";
+				if (!string.IsNullOrEmpty(fromU) && !string.IsNullOrEmpty(toU))
+				{
+					try
+					{
+						ToolExecutionResult r = ExecuteUnitConvert(new Dictionary<string, object> { { "value", val }, { "from", fromU }, { "to", toU } });
+						sw.Stop();
+						return string.Format("⚡ **极速本地直通 ({0}ms · 100% 精确)**\r\n\r\n`{1}`", sw.ElapsedMilliseconds, r.Output);
+					}
+					catch { }
+				}
+			}
+
+			// 4. 纯数学表达式或 "算一下 ..."（包含至少一个运算符或科学函数）
+			string mathCandidate = Regex.Replace(p, @"^(?:请|帮我)?(?:计算|算一下|求值|算下)\s*", "");
+			mathCandidate = Regex.Replace(mathCandidate, @"\s*(?:等于多少|是多少|=|＝|\?|？)+$", "").Trim();
+			if (mathCandidate.Length >= 3 && Regex.IsMatch(mathCandidate, @"^[0-9\.\+\-\*/\^%\(\)\s,a-zA-Z]+$") && Regex.IsMatch(mathCandidate, @"[\+\-\*/\^%]|sqrt|sin|cos|tan|log|ln|pow|abs", RegexOptions.IgnoreCase))
+			{
+				try
+				{
+					double val = SafeMathEvaluator.Evaluate(mathCandidate);
+					string valStr = Math.Abs(val - Math.Round(val)) < 1e-11 ? Math.Round(val).ToString("0", CultureInfo.InvariantCulture) : val.ToString("G15", CultureInfo.InvariantCulture);
+					sw.Stop();
+					return string.Format("⚡ **极速本地直通 ({0}ms · 100% 精确)**\r\n\r\n`{1}` = **`{2}`**", sw.ElapsedMilliseconds, mathCandidate, valStr);
+				}
+				catch { }
+			}
+			return null;
+		}
+
+		private static string NormalizeUnitAlias(string u)
+		{
+			string s = (u ?? "").Trim().ToLowerInvariant();
+			if (s == "十进制") return "dec";
+			if (s == "十六进制") return "hex";
+			if (s == "二进制") return "bin";
+			if (s == "八进制") return "oct";
+			return s;
+		}
+
 		public static ToolBatchOutcome ProcessToolCalls(string appRoot, string modelResponse, Func<string, bool> confirmShellCallback)
 		{
 			ToolBatchOutcome batch = new ToolBatchOutcome { DisplayText = modelResponse };

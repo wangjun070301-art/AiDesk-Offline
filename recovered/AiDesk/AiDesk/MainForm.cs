@@ -1525,6 +1525,22 @@ namespace AiDesk
 			bubble.SetStatus("生成中");
 			try
 			{
+				// v2.5.0: 0ms 零模型确定性直通快车道（纯 CPU 下算术/时间/进制换算/系统体检/待办 1ms 秒回！）
+				string instantAnswer = AgentToolbox.TryInstantFastPath(root, prompt, hasAttachment);
+				if (!string.IsNullOrEmpty(instantAnswer))
+				{
+					streamTimer.Stop();
+					assistantMessage.Content = instantAnswer;
+					bubble.SetContent(instantAnswer);
+					bubble.SetStatus("");
+					messageList.PerformLayout();
+					messageHost.PerformLayout();
+					if (autoFollowScroll) ScrollToBottom();
+					ConversationStore.Save(root, conversation);
+					RefreshSessionSelector(conversation.Id);
+					SetStatus("就绪 · 0ms 本地直通（零模型推理耗时）");
+					return;
+				}
 				SetStatus((llama.ActiveMode == "code") ? "正在回答..." : ("正在加载" + config.CodeModelName + "..."));
 				await llama.EnsureRunningAsync("code", requestCancellation.Token);
 				UserIntent turnIntent = PromptComposer.ClassifyIntent(hasAttachment, prompt);
