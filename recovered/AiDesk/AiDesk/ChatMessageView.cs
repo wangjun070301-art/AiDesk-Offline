@@ -161,13 +161,14 @@ namespace AiDesk
 				Visible = false,
 				Location = new Point(Math.Max(60, width - 190), 10)
 			};
+			int headerBottom = Math.Max(28, copyAllButton.Bottom + 6);
 			stack = new FlowLayoutPanel
 			{
 				AutoSize = false,
 				FlowDirection = FlowDirection.TopDown,
 				WrapContents = false,
 				BackColor = bubbleColor,
-				Location = new Point(12, 28),
+				Location = new Point(12, headerBottom),
 				Width = width - 24,
 				Height = 1,
 				TabStop = false
@@ -637,7 +638,10 @@ namespace AiDesk
 			string code = segment.Text ?? "";
 			Font font = codeFont;
 			int num = MeasureCodeHeight(code, font, 640);
-			int num2 = 32;
+			Size btnSz = TextRenderer.MeasureText("复制代码", SmallUiFont);
+			int btnW = Math.Max(80, btnSz.Width + 22);
+			int btnH = Math.Max(26, btnSz.Height + 10);
+			int num2 = Math.Max(34, btnH + 8);
 			Panel obj = new Panel
 			{
 				Width = width,
@@ -652,25 +656,27 @@ namespace AiDesk
 				BackColor = Color.FromArgb(239, 241, 245),
 				Location = new Point(0, 0)
 			};
+			string langText = string.IsNullOrWhiteSpace(segment.Language) ? "代码" : segment.Language;
+			Size lblSz = TextRenderer.MeasureText(langText, SmallUiFont);
 			Label value = new Label
 			{
-				Text = (string.IsNullOrWhiteSpace(segment.Language) ? "代码" : segment.Language),
+				Text = langText,
 				AutoSize = true,
 				Font = SmallUiFont,
 				ForeColor = MutedColor,
 				BackColor = Color.Transparent,
-				Location = new Point(10, 8)
+				Location = new Point(10, Math.Max(4, (num2 - lblSz.Height) / 2))
 			};
 			Button copy = new Button
 			{
 				Text = "复制代码",
-				Width = 72,
-				Height = 24,
+				Width = btnW,
+				Height = btnH,
 				FlatStyle = FlatStyle.Flat,
 				BackColor = Color.FromArgb(247, 248, 250),
 				ForeColor = TextColor,
 				Font = SmallUiFont,
-				Location = new Point(width - 82, 4)
+				Location = new Point(Math.Max(80, width - btnW - 8), Math.Max(3, (num2 - btnH) / 2))
 			};
 			copy.FlatAppearance.BorderColor = BorderColor;
 			copy.Click += delegate

@@ -1,5 +1,5 @@
 {
-  "version": "3.0.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.0.0/AiDesk.exe",
-  "notes": "AiDesk v3.0.0 里程碑大版本(零破坏原有界面与功能)：1.新增一键开启纯CPU 2倍速无损投机加速包(魔搭直下378MB Qwen3-0.6B，1.8x-2.5x无损提速)；2.知识库升级为6套全语言权威库(Py/C#/Java/C++/Vue+TS/Linux+Docker)+口语同义词扩展+可视化管理弹窗(查看/检索测试/单篇删除)；3.批量附件识别实时队列进度与PDF指定页码范围提取"
+  "version": "3.0.1",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.0.1/AiDesk.exe",
+  "notes": "修复高DPI(150%/200%)下代码块右上角“复制代码”按钮被压扁裁剪以及与顶部“复制全文”按钮边缘重叠的显示问题，改为按实际字体高度自适应排布"
 }
