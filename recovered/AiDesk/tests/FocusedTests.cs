@@ -33,6 +33,7 @@ internal static class FocusedTests
             TestV26CodeRoutingAndModernCSharp();
             TestV26LoopGuardAndZeroMojibake();
             TestV27BootstrapSelfDeploy();
+            TestV29BuiltinPythonCSharpKnowledgeBase();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -250,7 +251,7 @@ internal static class FocusedTests
         Directory.CreateDirectory(tmpDir);
         try
         {
-            KnowledgeBase kb = new KnowledgeBase(tmpDir);
+            KnowledgeBase kb = new KnowledgeBase(tmpDir, false);
             StringBuilder noise = new StringBuilder();
             for (int i = 0; i < 60; i++)
             {
@@ -264,7 +265,7 @@ internal static class FocusedTests
             Assert(!string.IsNullOrEmpty(rag) && rag.IndexOf("9876", StringComparison.Ordinal) >= 0 && rag.IndexOf("量子通信规范.md", StringComparison.Ordinal) >= 0, "Hybrid RAG must recall exact source & fact");
 
             // Persistence reload check
-            KnowledgeBase reloaded = new KnowledgeBase(tmpDir);
+            KnowledgeBase reloaded = new KnowledgeBase(tmpDir, false);
             Assert(reloaded.DocumentCount == 2 && reloaded.ChunkCount == kb.ChunkCount, "KB must persist & reload cleanly");
             Console.WriteLine("  [PASS] Hybrid RAG KnowledgeBase (BM25 + CJK Bigram + RRF + persistence)");
         }
@@ -627,6 +628,31 @@ internal static class FocusedTests
             Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V28", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
             Assert(upgraded.IndexOf("/extract_pdf", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("FastCascadeOcrEngine", StringComparison.Ordinal) >= 0, "Upgraded bootstrap must include FastCascadeOcrEngine and /extract_pdf");
             Console.WriteLine("  [PASS] v2.8 Embedded offline_bootstrap.py auto-upgrade (FastCascadeOcrEngine + pipelined PDF)");
+        }
+        finally { try { Directory.Delete(tmpRoot, true); } catch { } }
+    }
+
+    private static void TestV29BuiltinPythonCSharpKnowledgeBase()
+    {
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "AiDeskKbV29_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpRoot);
+        try
+        {
+            KnowledgeBase kb = new KnowledgeBase(tmpRoot);
+            Assert(kb.DocumentCount >= 4 && kb.ChunkCount >= 14, "Builtin Python & C# KB must auto-seed on first launch, got docs=" + kb.DocumentCount + " chunks=" + kb.ChunkCount);
+
+            string csharpHit = kb.BuildRagContextBlock("C# 委托和事件 EventHandler 怎么写避免内存泄漏", 3, 1800);
+            Assert(!string.IsNullOrEmpty(csharpHit) && csharpHit.IndexOf("EventHandler", StringComparison.Ordinal) >= 0, "C# delegate query must recall CSharp_Latest_Guide");
+
+            string efHit = kb.BuildRagContextBlock("EF Core 查询性能优化 AsNoTracking 和 ExecuteDeleteAsync", 3, 1800);
+            Assert(!string.IsNullOrEmpty(efHit) && efHit.IndexOf("AsNoTracking", StringComparison.Ordinal) >= 0, "EF Core query must recall Frameworks_Patterns guide");
+
+            string pyHit = kb.BuildRagContextBlock("Python 3.13 3.14 无GIL自由线程和PEP 695泛型", 3, 1800);
+            Assert(!string.IsNullOrEmpty(pyHit) && pyHit.IndexOf("PEP 695", StringComparison.Ordinal) >= 0, "Python 3.13/3.14 query must recall Python_Latest_Guide");
+
+            string casual = kb.BuildRagContextBlock("你好呀今天天气真不错", 3, 1800);
+            Assert(string.IsNullOrEmpty(casual), "Casual non-programming chat must not trigger noisy KB injection");
+            Console.WriteLine("  [PASS] v2.9 Auto-seeded Python 3.14 & C# 14 KB (docs=" + kb.DocumentCount + ", cards=" + kb.ChunkCount + ", zero casual noise)");
         }
         finally { try { Directory.Delete(tmpRoot, true); } catch { } }
     }

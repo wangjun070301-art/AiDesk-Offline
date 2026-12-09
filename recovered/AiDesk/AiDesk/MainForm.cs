@@ -263,6 +263,7 @@ namespace AiDesk
 				}
 			};
 			BuildLayout();
+			UpdateKbButtonLabel();
 			RestoreWindowState();
 			base.FormClosing += OnFormClosing;
 			RefreshSessionSelector(null);
@@ -1596,14 +1597,16 @@ namespace AiDesk
 						effectivePrompt = activeRepoMap + "\r\n\r\n" + effectivePrompt;
 					}
 				}
-				// P2: 若用户已导入本地持久化知识库，自动检索 Top-5 精准出处片段注入
+				// P2: 若本地持久化知识库已就绪，自动检索最相关片段注入（纯 CPU 精炼 Top-3 / 1800 字符，快准兼得）
 				if (knowledgeBase != null && knowledgeBase.ChunkCount > 0)
 				{
 					string ragQuery = !string.IsNullOrWhiteSpace(lastUserInput) ? lastUserInput : effectivePrompt.Substring(0, Math.Min(240, effectivePrompt.Length));
-					int ragBudget = Math.Min(4200, Math.Max(0, budget - effectivePrompt.Length - 400));
-					if (ragBudget > 600)
+					int ragCap = llama.IsCpuMode ? 1800 : 4200;
+					int ragTopK = llama.IsCpuMode ? 3 : 5;
+					int ragBudget = Math.Min(ragCap, Math.Max(0, budget - effectivePrompt.Length - 400));
+					if (ragBudget > 500)
 					{
-						string kbBlock = knowledgeBase.BuildRagContextBlock(ragQuery, 5, ragBudget);
+						string kbBlock = knowledgeBase.BuildRagContextBlock(ragQuery, ragTopK, ragBudget);
 						if (!string.IsNullOrWhiteSpace(kbBlock))
 						{
 							effectivePrompt = kbBlock + "\r\n\r\n" + effectivePrompt;
@@ -2058,6 +2061,13 @@ namespace AiDesk
 				string expDir = Path.Combine(root, "data", "exports");
 				Directory.CreateDirectory(expDir);
 				System.Diagnostics.Process.Start("explorer.exe", expDir);
+			});
+			menu.Items.Add(new ToolStripSeparator());
+			menu.Items.Add("恢复/更新内置 Python & C# 最新知识库", null, delegate
+			{
+				int added = knowledgeBase.SeedBuiltinProgrammingKnowledge(true);
+				UpdateKbButtonLabel();
+				SetStatus(string.Format("已更新内置 Python & C# 权威知识库（当前共 {0} 篇 / {1} 个知识卡片，本次刷新 {2} 条）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount, added));
 			});
 			menu.Items.Add(new ToolStripSeparator());
 			menu.Items.Add(string.Format("清空知识库（当前 {0} 篇 / {1} 切片）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount), null, delegate

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Web.Script.Serialization;
 
@@ -28,7 +29,9 @@ namespace AiDesk
 	{
 		private const int ChunkSize = 620;
 		private const int ChunkOverlap = 110;
+		private readonly string kbRootDir;
 		private readonly string indexPath;
+		private readonly string builtinSeedMarkerPath;
 		private readonly List<KbChunk> chunks = new List<KbChunk>();
 		private readonly HashSet<string> indexedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -42,11 +45,84 @@ namespace AiDesk
 		public int ChunkCount { get { return chunks.Count; } }
 
 		public KnowledgeBase(string appRoot)
+			: this(appRoot, true)
 		{
-			string kbDir = Path.Combine(appRoot, "data", "kb");
-			Directory.CreateDirectory(kbDir);
-			indexPath = Path.Combine(kbDir, "index.json");
+		}
+
+		public KnowledgeBase(string appRoot, bool autoSeedBuiltin)
+		{
+			kbRootDir = Path.Combine(appRoot, "data", "kb");
+			Directory.CreateDirectory(kbRootDir);
+			indexPath = Path.Combine(kbRootDir, "index.json");
+			builtinSeedMarkerPath = Path.Combine(kbRootDir, "builtin_v29.seeded");
 			Load();
+			if (autoSeedBuiltin && !File.Exists(builtinSeedMarkerPath))
+			{
+				SeedBuiltinProgrammingKnowledge(false);
+			}
+		}
+
+		/// <summary>
+		/// 自动加载/更新内嵌的最新 Python 3.12-3.14、C# 12-14 (.NET 8-10) 与 SQL/Git/算法权威离线知识库。
+		/// </summary>
+		public int SeedBuiltinProgrammingKnowledge(bool forceOverwrite)
+		{
+			int totalAdded = 0;
+			try
+			{
+				string builtinDir = Path.Combine(kbRootDir, "builtin");
+				Directory.CreateDirectory(builtinDir);
+				Assembly asm = Assembly.GetExecutingAssembly();
+				string[][] items = new string[][]
+				{
+					new string[] { "AiDesk.kb.Python_Latest_Guide.md", "Python_Latest_Guide.md", "Python 3.12-3.14 最新知识库" },
+					new string[] { "AiDesk.kb.CSharp_Latest_Guide.md", "CSharp_Latest_Guide.md", "C# 12-14 & .NET 8-10 最新知识库" },
+					new string[] { "AiDesk.kb.Python_CSharp_Frameworks_Patterns.md", "Python_CSharp_Frameworks_Patterns.md", "Python/C# 主流框架与设计模式库" },
+					new string[] { "AiDesk.kb.Dev_General_Guide.md", "Dev_General_Guide.md", "SQL/Git/算法排错速查库" }
+				};
+				foreach (string[] item in items)
+				{
+					string resName = item[0];
+					string fileName = item[1];
+					string sourceTitle = item[2];
+					string diskFile = Path.Combine(builtinDir, fileName);
+					string content = null;
+					using (Stream s = asm.GetManifestResourceStream(resName))
+					{
+						if (s != null)
+						{
+							using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+							{
+								content = sr.ReadToEnd();
+							}
+						}
+					}
+					if (string.IsNullOrWhiteSpace(content) && File.Exists(diskFile))
+					{
+						content = File.ReadAllText(diskFile, Encoding.UTF8);
+					}
+					if (string.IsNullOrWhiteSpace(content)) continue;
+					try
+					{
+						if (forceOverwrite || !File.Exists(diskFile))
+						{
+							File.WriteAllText(diskFile, content, new UTF8Encoding(false));
+						}
+					}
+					catch
+					{
+					}
+					if (forceOverwrite || !indexedSources.Contains(sourceTitle))
+					{
+						totalAdded += IndexText(sourceTitle, content);
+					}
+				}
+				try { File.WriteAllText(builtinSeedMarkerPath, "v2.9", Encoding.UTF8); } catch { }
+			}
+			catch
+			{
+			}
+			return totalAdded;
 		}
 
 		public int IndexText(string sourceName, string text)
@@ -68,35 +144,69 @@ namespace AiDesk
 			}
 
 			int added = 0;
-			int pos = 0;
 			int idx = 0;
-			while (pos < normalized.Length)
+			// 语义小节优先切块：若文档含 Markdown "## " 标题，按小节完整切片，绝不截断代码块
+			if (normalized.IndexOf("\n## ", StringComparison.Ordinal) >= 0)
 			{
-				int len = Math.Min(ChunkSize, normalized.Length - pos);
-				if (pos + len < normalized.Length)
+				string[] sections = normalized.Split(new string[] { "\n## " }, StringSplitOptions.RemoveEmptyEntries);
+				for (int si = 0; si < sections.Length; si++)
 				{
-					int breakAt = normalized.LastIndexOf('\n', pos + len - 1, Math.Min(160, len));
-					if (breakAt > pos + 200)
+					string sec = (si == 0 ? sections[si] : ("## " + sections[si])).Trim();
+					if (sec.Length < 15) continue;
+					if (sec.Length <= 1250)
 					{
-						len = breakAt - pos;
+						chunks.Add(new KbChunk { Source = sourceName, ChunkIndex = ++idx, Text = sec });
+						added++;
+					}
+					else
+					{
+						int sp = 0;
+						while (sp < sec.Length)
+						{
+							int slen = Math.Min(ChunkSize, sec.Length - sp);
+							string slice = sec.Substring(sp, slen).Trim();
+							if (slice.Length > 0)
+							{
+								chunks.Add(new KbChunk { Source = sourceName, ChunkIndex = ++idx, Text = slice });
+								added++;
+							}
+							if (sp + slen >= sec.Length) break;
+							sp += Math.Max(160, slen - ChunkOverlap);
+						}
 					}
 				}
-				string slice = normalized.Substring(pos, len).Trim();
-				if (slice.Length > 0)
+			}
+			else
+			{
+				int pos = 0;
+				while (pos < normalized.Length)
 				{
-					chunks.Add(new KbChunk
+					int len = Math.Min(ChunkSize, normalized.Length - pos);
+					if (pos + len < normalized.Length)
 					{
-						Source = sourceName,
-						ChunkIndex = ++idx,
-						Text = slice
-					});
-					added++;
+						int breakAt = normalized.LastIndexOf('\n', pos + len - 1, Math.Min(160, len));
+						if (breakAt > pos + 200)
+						{
+							len = breakAt - pos;
+						}
+					}
+					string slice = normalized.Substring(pos, len).Trim();
+					if (slice.Length > 0)
+					{
+						chunks.Add(new KbChunk
+						{
+							Source = sourceName,
+							ChunkIndex = ++idx,
+							Text = slice
+						});
+						added++;
+					}
+					if (pos + len >= normalized.Length)
+					{
+						break;
+					}
+					pos += Math.Max(120, len - ChunkOverlap);
 				}
-				if (pos + len >= normalized.Length)
-				{
-					break;
-				}
-				pos += Math.Max(120, len - ChunkOverlap);
 			}
 
 			if (added > 0)
@@ -191,18 +301,21 @@ namespace AiDesk
 			List<string> qBigrams = TokenizeCjkBigrams(query);
 			int n = chunks.Count;
 
-			// 1. BM25 词项打分
+			// 1. BM25 词项打分（同步记录是否命中英文/代码标识符，杜绝单字虚词误召回）
 			Dictionary<int, double> bm25Scores = new Dictionary<int, double>();
+			HashSet<int> latinMatchedDocs = new HashSet<int>();
 			const double k1 = 1.5;
 			const double b = 0.75;
 			foreach (string term in qWords)
 			{
 				Dictionary<int, int> post;
 				if (!wordPostings.TryGetValue(term, out post) || post.Count == 0) continue;
+				bool isLatinTerm = term.Length >= 2 && term[0] < 128;
 				double idf = Math.Log(1.0 + (n - post.Count + 0.5) / (post.Count + 0.5));
 				foreach (KeyValuePair<int, int> kv in post)
 				{
 					int docId = kv.Key;
+					if (isLatinTerm) latinMatchedDocs.Add(docId);
 					int tf = kv.Value;
 					double dl = chunkWordLengths[docId];
 					double score = idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgWordLen)));
@@ -245,8 +358,18 @@ namespace AiDesk
 				rrf[kv.Key] = (rrf.TryGetValue(kv.Key, out prev) ? prev : 0.0) + (1.0 / (rrfK + rank));
 			}
 
+			// 4. 相关性门槛过滤：必须命中有效中文双字词(bg >= 2.2) 或 英文代码词项(latin + bm >= 1.2)，彻底杜绝闲聊误召回
 			foreach (KeyValuePair<int, double> kv in rrf.OrderByDescending(delegate(KeyValuePair<int, double> x) { return x.Value; }).Take(Math.Max(1, topK)))
 			{
+				double bm = 0.0;
+				double bg = 0.0;
+				bm25Scores.TryGetValue(kv.Key, out bm);
+				bigramScores.TryGetValue(kv.Key, out bg);
+				bool hasStrongSignal = (bg >= 2.2) || (latinMatchedDocs.Contains(kv.Key) && bm >= 1.2);
+				if (!hasStrongSignal)
+				{
+					continue;
+				}
 				results.Add(new KbHit { Chunk = chunks[kv.Key], Score = kv.Value });
 			}
 			return results;
@@ -315,10 +438,15 @@ namespace AiDesk
 		private static List<string> TokenizeWords(string text)
 		{
 			List<string> tokens = new List<string>();
+			if (string.IsNullOrEmpty(text)) return tokens;
+			// 规范化 C# / .NET / C++ 等带符号语言名，确保精准命中
+			string norm = text.Replace("C#", " csharp ").Replace("c#", " csharp ")
+				.Replace(".NET", " dotnet ").Replace(".net", " dotnet ")
+				.Replace("C++", " cpp ").Replace("c++", " cpp ");
 			StringBuilder latin = new StringBuilder();
-			for (int i = 0; i < text.Length; i++)
+			for (int i = 0; i < norm.Length; i++)
 			{
-				char ch = text[i];
+				char ch = norm[i];
 				if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')
 				{
 					latin.Append(char.ToLowerInvariant(ch));
