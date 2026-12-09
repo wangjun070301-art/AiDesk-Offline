@@ -62,6 +62,15 @@ namespace AiDesk
 			}
 			base.WndProc(ref m);
 		}
+		private sealed class NoAutoJumpPanel : Panel
+		{
+			protected override Point ScrollToControl(Control activeControl)
+			{
+				// 禁止 WinForms 在窗口重新激活或子控件获得焦点时擅自把滚动条拉回顶部
+				return DisplayRectangle.Location;
+			}
+		}
+
 		private sealed class WindowStateConfig
 		{
 			public int Width { get; set; }
@@ -252,6 +261,36 @@ namespace AiDesk
 
 			base.Shown += async delegate
 			{
+				// 首帧渲染后强制定位到最新对话底部，并保持跟随最新消息
+				BeginInvoke(new Action(delegate
+				{
+					if (!IsDisposed)
+					{
+						LayoutTranscript();
+						autoFollowScroll = true;
+						ScrollToBottom();
+					}
+				}));
+				Task unusedScrollGuard = Task.Delay(180).ContinueWith(delegate
+				{
+					if (!IsDisposed && IsHandleCreated)
+					{
+						try
+						{
+							BeginInvoke(new Action(delegate
+							{
+								if (!IsDisposed && autoFollowScroll)
+								{
+									RelayoutMessageList();
+									ScrollToBottom();
+								}
+							}));
+						}
+						catch
+						{
+						}
+					}
+				}, TaskScheduler.Default);
 				Task unused = Task.Run(delegate { ConversationStore.CleanupTempFiles(root, 7); });
 				Task unusedUpdateCheck = CheckUpdateSilentlyOnStartupAsync();
 				busy = true;
@@ -513,30 +552,30 @@ namespace AiDesk
 			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 发送
 			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 重试
 
-			captureButton = MakeFlatButton("截图", 58, OnCaptureScreen);
-			attachButton = MakeFlatButton("添加文件", 78, OnAttach);
-			projectButton = MakeFlatButton("添加项目", 78, OnProject);
-			removeAttachmentButton = MakeFlatButton("移除", 54, OnRemoveAttachment);
-			clearAttachmentsButton = MakeFlatButton("清空", 54, OnClearAttachments);
-			undoOfficeButton = MakeFlatButton("撤销修改", 78, OnUndoOffice);
+			captureButton = MakeFlatButton("截图", 50, OnCaptureScreen);
+			attachButton = MakeFlatButton("添加文件", 70, OnAttach);
+			projectButton = MakeFlatButton("添加项目", 70, OnProject);
+			removeAttachmentButton = MakeFlatButton("移除", 46, OnRemoveAttachment);
+			clearAttachmentsButton = MakeFlatButton("清空", 46, OnClearAttachments);
+			undoOfficeButton = MakeFlatButton("撤销修改", 70, OnUndoOffice);
 			undoOfficeButton.Enabled = false;
-			previewResultButton = MakeFlatButton("预览结果", 78, OnPreviewGenerated);
+			previewResultButton = MakeFlatButton("预览结果", 70, OnPreviewGenerated);
 			previewResultButton.Enabled = false;
-			regenerateButton = MakeFlatButton("重答", 56, OnRegenerate);
-			stopButton = MakeFlatButton("停止", 54, OnStop);
+			regenerateButton = MakeFlatButton("重答", 48, OnRegenerate);
+			stopButton = MakeFlatButton("停止", 48, OnStop);
 			stopButton.Enabled = false;
-			sendButton = MakeFlatButton("发送", 68, OnSend);
+			sendButton = MakeFlatButton("发送", 62, OnSend);
 			sendButton.BackColor = AccentColor;
 			sendButton.ForeColor = Color.White;
 			sendButton.FlatAppearance.BorderSize = 0;
-			retryButton = MakeFlatButton("重试", 54, OnRetry);
+			retryButton = MakeFlatButton("重试", 48, OnRetry);
 			retryButton.Visible = false;
 
 			promptTemplate = new ComboBox
 			{
-				Width = S(124),
+				Width = S(104),
 				Height = S(30),
-				Margin = new Padding(0, S(3), S(6), 0),
+				Margin = new Padding(0, S(3), S(4), 0),
 				DropDownStyle = ComboBoxStyle.DropDownList,
 				AccessibleName = "提问模板"
 			};
@@ -655,7 +694,7 @@ namespace AiDesk
 				UpdateFooterHeight();
 			};
 
-			messageHost = new Panel
+			messageHost = new NoAutoJumpPanel
 			{
 				Dock = DockStyle.Fill,
 				AutoScroll = true,
@@ -891,6 +930,17 @@ namespace AiDesk
 			LayoutTranscript();
 			autoFollowScroll = true;
 			ScrollToBottom();
+			if (IsHandleCreated)
+			{
+				BeginInvoke(new Action(delegate
+				{
+					if (!IsDisposed && autoFollowScroll)
+					{
+						RelayoutMessageList();
+						ScrollToBottom();
+					}
+				}));
+			}
 			UpdateContextMeter();
 			UpdateRegenerateState();
 		}
@@ -2240,7 +2290,13 @@ namespace AiDesk
 
 		private void ScrollToBottom()
 		{
-			messageHost.AutoScrollPosition = new Point(0, messageHost.VerticalScroll.Maximum);
+			if (messageHost == null || messageList == null || messageHost.IsDisposed)
+			{
+				return;
+			}
+			int contentBottom = messageList.Height + messageHost.Padding.Vertical;
+			int maxScroll = Math.Max(0, contentBottom - messageHost.ClientSize.Height);
+			messageHost.AutoScrollPosition = new Point(0, maxScroll);
 			if (scrollBottomButton != null)
 			{
 				scrollBottomButton.Visible = false;

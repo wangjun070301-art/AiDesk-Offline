@@ -1,5 +1,5 @@
 {
-  "version": "3.3.1",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.3.1/AiDesk.exe",
-  "notes": "UI排版引擎彻底重写+多图多文件交互升级：1.重写ChatMessageView与外层对话列表(去除FlowLayoutPanel改用确定性垂直堆叠+Win32 EM_FORMATRANGE像素级测高+实时高度同步)，彻底根除文字下半截被切、代码块盖字、末行显示不全问题；2.全窗口任意位置直接拖拽多图/多文件/文件夹，全部追加绝不替换旧图；3.Ctrl+V支持一次粘贴多个文件；4.Alt+Q支持后台静默连续截多张图；5.附件栏新增“待发 N 项”徽章"
+  "version": "3.3.2",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.3.2/AiDesk.exe",
+  "notes": "滚动跟随与界面细节完善：1.彻底修复每次打开/切回窗口滚动条跳回最顶部问题(新增NoAutoJumpPanel禁止WinForms自动拉顶+启动首帧/切会话精准锁定最新对话底部)；2.顺手修复窄窗/高DPI下底部工具栏“直接提问”遮挡“撤销修改”按钮问题；3.包含v3.3.1的UI排版重写(零截断)与全窗口拖拽多图/多文件、Alt+Q静默连截"
 }
