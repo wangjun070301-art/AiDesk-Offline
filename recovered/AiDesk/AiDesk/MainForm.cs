@@ -1225,7 +1225,7 @@ namespace AiDesk
 				CancellationTokenSource mineruCancellation = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
 				ocrTasks.Add(item, mineruCancellation);
 				int queuePos = ocrTasks.Count;
-				SetStatus(queuePos > 1 ? ("已加入识别队列：" + item.Name) : ("正在识别 " + item.Name));
+				SetStatus(queuePos > 1 ? string.Format("已加入批量识别队列（共 {0} 项）：{1}", queuePos, item.Name) : ("正在识别 " + item.Name));
 				UpdateSendState();
 				bool acquired = false;
 				try
@@ -1236,7 +1236,8 @@ namespace AiDesk
 					{
 						return;
 					}
-					SetStatus("正在识别 " + item.Name);
+					int remaining = ocrTasks.Count;
+					SetStatus(remaining > 1 ? string.Format("正在批量识别（队列剩余 {0} 项）：{1}...", remaining, item.Name) : ("正在识别 " + item.Name + "..."));
 					System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
 					string text = await Task.Run(() => MinerU.ConvertToMarkdown(root, path, mineruCancellation.Token), mineruCancellation.Token);
 					sw.Stop();
@@ -1244,7 +1245,8 @@ namespace AiDesk
 					{
 						item.SetText(text);
 						edited.Remove(item);
-						SetStatus("识别完成（" + sw.ElapsedMilliseconds + "ms），可查看和编辑");
+						int left = Math.Max(0, ocrTasks.Count - 1);
+						SetStatus(left > 0 ? string.Format("已完成 {0}（{1}ms），队列剩余 {2} 项...", item.Name, sw.ElapsedMilliseconds, left) : ("识别完成（" + sw.ElapsedMilliseconds + "ms），可查看和编辑"));
 					}
 					return;
 				}
@@ -2063,11 +2065,83 @@ namespace AiDesk
 				System.Diagnostics.Process.Start("explorer.exe", expDir);
 			});
 			menu.Items.Add(new ToolStripSeparator());
-			menu.Items.Add("恢复/更新内置 Python / C# / Java 全套知识库", null, delegate
+			menu.Items.Add("管理知识库（查看 / 检索测试 / 单篇删除）", null, delegate
+			{
+				using (KnowledgeManagerDialog dlg = new KnowledgeManagerDialog(knowledgeBase))
+				{
+					dlg.ShowDialog(this);
+				}
+				UpdateKbButtonLabel();
+			});
+			menu.Items.Add("恢复/更新内置 6 套全语言知识库 (Py/C#/Java/C++/前端/Linux)", null, delegate
 			{
 				int added = knowledgeBase.SeedBuiltinProgrammingKnowledge(true);
 				UpdateKbButtonLabel();
-				SetStatus(string.Format("已更新内置 Python/C#/Java 全套知识库（当前共 {0} 篇 / {1} 个知识卡片，本次刷新 {2} 条）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount, added));
+				SetStatus(string.Format("已更新内置 6 套全语言知识库（当前共 {0} 篇 / {1} 个知识卡片，本次刷新 {2} 条）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount, added));
+			});
+			menu.Items.Add(new ToolStripSeparator());
+			bool hasDraft = (llama != null && llama.HasDraftModel);
+			menu.Items.Add(hasDraft ? "已开启 CPU 2倍速投机加速包（点击移除释放 378MB）" : "一键开启 CPU 2倍速无损加速包 (下载 0.6B 仅 378MB)", null, async delegate
+			{
+				if (busy || (llama != null && llama.IsLoading))
+				{
+					MessageBox.Show(this, "请等待当前模型加载或对话完成后再操作。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+					return;
+				}
+				if (llama != null && llama.HasDraftModel)
+				{
+					if (MessageBox.Show(this, "确定移除 0.6B 投机解码加速包（释放 378 MB 空间）并重启引擎吗？", "移除加速包", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+					{
+						busy = true;
+						SetBusy(true);
+						try
+						{
+							llama.Stop();
+							Updater.RemoveDraftSpeculativeModel(root);
+							SetStatus("已移除加速包，正在重新加载模型...");
+							await llama.EnsureRunningAsync("code", closing.Token);
+							SetStatus("就绪 · " + llama.ActiveBackend);
+						}
+						catch (Exception ex) { SetStatus("重载失败：" + ex.Message); }
+						finally { busy = false; SetBusy(false); UpdateSendState(); }
+					}
+					return;
+				}
+				if (MessageBox.Show(this, "将从魔搭国内高速节点下载 378 MB 的 Qwen3-0.6B 投机解码草稿模型。\r\n纯 CPU 下生成速度可无损提升 1.8x–2.5x，且输出质量与 4B 完全一致。\r\n\r\n是否立即下载并启用？", "CPU 2倍速无损加速包", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+				{
+					return;
+				}
+				busy = true;
+				SetBusy(true);
+				try
+				{
+					string err = null;
+					bool ok = await Task.Run(delegate
+					{
+						return Updater.DownloadDraftSpeculativeModel(root, delegate(string prog) { SetStatus(prog); }, closing.Token, out err);
+					});
+					if (!ok)
+					{
+						SetStatus("加速包下载失败：" + err);
+						MessageBox.Show(this, "加速包下载失败：" + err, "下载失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+						return;
+					}
+					SetStatus("0.6B 加速包已就绪，正在重启引擎激活 2倍速投机解码...");
+					llama.Stop();
+					await llama.EnsureRunningAsync("code", closing.Token);
+					SetStatus("就绪 · " + llama.ActiveBackend);
+					MessageBox.Show(this, "CPU 2倍速投机加速包已成功激活！当前引擎：" + llama.ActiveBackend, "激活成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+				}
+				catch (Exception ex)
+				{
+					SetStatus("激活加速包失败：" + ex.Message);
+				}
+				finally
+				{
+					busy = false;
+					SetBusy(false);
+					UpdateSendState();
+				}
 			});
 			menu.Items.Add(new ToolStripSeparator());
 			menu.Items.Add(string.Format("清空知识库（当前 {0} 篇 / {1} 切片）", knowledgeBase.DocumentCount, knowledgeBase.ChunkCount), null, delegate

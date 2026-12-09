@@ -51,7 +51,12 @@ namespace AiDesk
 
 		public bool IsCpuMode
 		{
-			get { return string.Equals(activeBackend, "CPU", StringComparison.OrdinalIgnoreCase); }
+			get { return !string.IsNullOrEmpty(activeBackend) && activeBackend.StartsWith("CPU", StringComparison.OrdinalIgnoreCase); }
+		}
+
+		public bool HasDraftModel
+		{
+			get { return File.Exists(Path.Combine(root, "models", "draft.gguf")); }
 		}
 
 		internal static int DetectPhysicalCoreCount()
@@ -220,7 +225,8 @@ namespace AiDesk
 							arguments.Append("--flash-attn off ");
 							if (attempt == 0 && hasDraftModel)
 							{
-								arguments.Append("--model-draft \"").Append(optionalDraftPath).Append("\" --draft-max 8 ");
+								arguments.Append("--model-draft \"").Append(optionalDraftPath).Append("\" --device-draft none --gpu-layers-draft 0 --draft-max 8 ");
+								activeBackend = "CPU · 投机加速";
 							}
 						}
 						arguments.Append("--log-file \"").Append(logFile).Append("\" ");

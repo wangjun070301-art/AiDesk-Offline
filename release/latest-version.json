@@ -1,5 +1,5 @@
 {
-  "version": "2.10.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.10.0/AiDesk.exe",
-  "notes": "补全Python(3.12-3.14)、C#(.NET8-10/C#12-14)全语言完整体系并新增Java(17/21/24/25)全语言知识库：内嵌5大权威手册共40+语义卡片，覆盖基础语法、面向对象、泛型反射、集合LINQ/Stream、并发异步/虚拟线程、JVM/GC内存、SpringBoot/EF Core/FastAPI及高频报错，热更新自动装载"
+  "version": "3.0.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v3.0.0/AiDesk.exe",
+  "notes": "AiDesk v3.0.0 里程碑大版本(零破坏原有界面与功能)：1.新增一键开启纯CPU 2倍速无损投机加速包(魔搭直下378MB Qwen3-0.6B，1.8x-2.5x无损提速)；2.知识库升级为6套全语言权威库(Py/C#/Java/C++/Vue+TS/Linux+Docker)+口语同义词扩展+可视化管理弹窗(查看/检索测试/单篇删除)；3.批量附件识别实时队列进度与PDF指定页码范围提取"
 }

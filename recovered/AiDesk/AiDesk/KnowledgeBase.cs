@@ -54,7 +54,7 @@ namespace AiDesk
 			kbRootDir = Path.Combine(appRoot, "data", "kb");
 			Directory.CreateDirectory(kbRootDir);
 			indexPath = Path.Combine(kbRootDir, "index.json");
-			builtinSeedMarkerPath = Path.Combine(kbRootDir, "builtin_v210.seeded");
+			builtinSeedMarkerPath = Path.Combine(kbRootDir, "builtin_v300.seeded");
 			Load();
 			if (autoSeedBuiltin && !File.Exists(builtinSeedMarkerPath))
 			{
@@ -78,6 +78,7 @@ namespace AiDesk
 					new string[] { "AiDesk.kb.Python_Latest_Guide.md", "Python_Latest_Guide.md", "Python 全语言完整知识库(3.12-3.14)" },
 					new string[] { "AiDesk.kb.CSharp_Latest_Guide.md", "CSharp_Latest_Guide.md", "C# & .NET 全语言完整知识库(12-14)" },
 					new string[] { "AiDesk.kb.Java_Latest_Guide.md", "Java_Latest_Guide.md", "Java 全语言完整知识库(17-25)" },
+					new string[] { "AiDesk.kb.Cpp_Web_Linux_Guide.md", "Cpp_Web_Linux_Guide.md", "C++/前端Vue+TS/Linux+Docker速查库" },
 					new string[] { "AiDesk.kb.Python_CSharp_Frameworks_Patterns.md", "Python_CSharp_Frameworks_Patterns.md", "主流框架与设计模式知识库" },
 					new string[] { "AiDesk.kb.Dev_General_Guide.md", "Dev_General_Guide.md", "SQL/Git/算法排错速查库" }
 				};
@@ -118,7 +119,7 @@ namespace AiDesk
 						totalAdded += IndexText(sourceTitle, content);
 					}
 				}
-				try { File.WriteAllText(builtinSeedMarkerPath, "v2.10", Encoding.UTF8); } catch { }
+				try { File.WriteAllText(builtinSeedMarkerPath, "v3.0", Encoding.UTF8); } catch { }
 			}
 			catch
 			{
@@ -290,6 +291,70 @@ namespace AiDesk
 			try { if (File.Exists(indexPath)) File.Delete(indexPath); } catch { }
 		}
 
+		public List<KeyValuePair<string, int>> ListDocumentStats()
+		{
+			Dictionary<string, int> counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+			foreach (KbChunk c in chunks)
+			{
+				int prev;
+				counts[c.Source] = counts.TryGetValue(c.Source, out prev) ? (prev + 1) : 1;
+			}
+			List<KeyValuePair<string, int>> list = new List<KeyValuePair<string, int>>(counts);
+			list.Sort(delegate(KeyValuePair<string, int> a, KeyValuePair<string, int> b)
+			{
+				return string.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase);
+			});
+			return list;
+		}
+
+		public bool RemoveDocument(string sourceName)
+		{
+			if (string.IsNullOrWhiteSpace(sourceName)) return false;
+			int removed = chunks.RemoveAll(delegate(KbChunk c) { return string.Equals(c.Source, sourceName, StringComparison.OrdinalIgnoreCase); });
+			if (removed > 0)
+			{
+				indexedSources.Remove(sourceName);
+				RebuildMemoryIndex();
+				Save();
+				return true;
+			}
+			return false;
+		}
+
+		/// <summary>
+		/// 编程口语同义词扩展：把日常大白话（如“卡死”“协程”“空指针”“野指针”）精准映射到专业术语，显著提升中文口语召回率。
+		/// </summary>
+		internal static string ExpandProgrammingQuery(string query)
+		{
+			if (string.IsNullOrWhiteSpace(query)) return query ?? "";
+			string[][] synonyms = new string[][]
+			{
+				new string[] { "卡死", "死锁 ConfigureAwait SemaphoreSlim ReentrantLock" },
+				new string[] { "死锁", "ConfigureAwait SemaphoreSlim ReentrantLock async" },
+				new string[] { "协程", "asyncio TaskGroup async await" },
+				new string[] { "空指针", "NullReferenceException NullPointerException Optional Nullable" },
+				new string[] { "内存泄漏", "IDisposable ThreadLocal weakref GC unique_ptr" },
+				new string[] { "野指针", "unique_ptr shared_ptr RAII" },
+				new string[] { "多核", "GIL 自由线程 线程池 虚拟线程 ProcessPoolExecutor" },
+				new string[] { "并发", "asyncio TaskGroup ThreadPoolExecutor 虚拟线程 Channel SemaphoreSlim" },
+				new string[] { "跨线程", "InvokeRequired BeginInvoke WinForms" },
+				new string[] { "事务失效", "Transactional Spring 代理" },
+				new string[] { "防注入", "SQL 注入 参数化 t-strings MyBatis" },
+				new string[] { "乱码", "UnicodeDecodeError encoding utf-8" },
+				new string[] { "跨域", "CORS Nginx proxy" },
+				new string[] { "救砖", "git reflog reset revert" }
+			};
+			StringBuilder sb = new StringBuilder(query);
+			foreach (string[] pair in synonyms)
+			{
+				if (query.IndexOf(pair[0], StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					sb.Append(' ').Append(pair[1]);
+				}
+			}
+			return sb.ToString();
+		}
+
 		public List<KbHit> Query(string query, int topK)
 		{
 			List<KbHit> results = new List<KbHit>();
@@ -298,8 +363,9 @@ namespace AiDesk
 				return results;
 			}
 
-			List<string> qWords = TokenizeWords(query);
-			List<string> qBigrams = TokenizeCjkBigrams(query);
+			string expandedQuery = ExpandProgrammingQuery(query);
+			List<string> qWords = TokenizeWords(expandedQuery);
+			List<string> qBigrams = TokenizeCjkBigrams(expandedQuery);
 			int n = chunks.Count;
 
 			// 1. BM25 词项打分（同步记录是否命中英文/代码标识符，杜绝单字虚词误召回）

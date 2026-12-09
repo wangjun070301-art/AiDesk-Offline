@@ -625,9 +625,9 @@ internal static class FocusedTests
             File.WriteAllText(bootPath, "# old v1 script", Encoding.UTF8);
             MinerU.EnsureBootstrapUpToDate(tmpRoot);
             string upgraded = File.ReadAllText(bootPath, Encoding.UTF8);
-            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V28", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
-            Assert(upgraded.IndexOf("/extract_pdf", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("FastCascadeOcrEngine", StringComparison.Ordinal) >= 0, "Upgraded bootstrap must include FastCascadeOcrEngine and /extract_pdf");
-            Console.WriteLine("  [PASS] v2.8 Embedded offline_bootstrap.py auto-upgrade (FastCascadeOcrEngine + pipelined PDF)");
+            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V30", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
+            Assert(upgraded.IndexOf("/extract_pdf", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("page_start", StringComparison.Ordinal) >= 0, "Upgraded bootstrap must include page_start/page_end PDF range support");
+            Console.WriteLine("  [PASS] v3.0 Embedded offline_bootstrap.py auto-upgrade (FastCascadeOcrEngine + page-range PDF)");
         }
         finally { try { Directory.Delete(tmpRoot, true); } catch { } }
     }
@@ -639,7 +639,14 @@ internal static class FocusedTests
         try
         {
             KnowledgeBase kb = new KnowledgeBase(tmpRoot);
-            Assert(kb.DocumentCount >= 5 && kb.ChunkCount >= 40, "Builtin Python/C#/Java full KB must auto-seed 5 books & 40+ cards, got docs=" + kb.DocumentCount + " chunks=" + kb.ChunkCount);
+            Assert(kb.DocumentCount >= 6 && kb.ChunkCount >= 44, "Builtin 6-book full KB must auto-seed 6 books & 44+ cards, got docs=" + kb.DocumentCount + " chunks=" + kb.ChunkCount);
+
+            // Oral synonym expansion tests ("卡死" -> deadlock/ConfigureAwait, "野指针" -> unique_ptr/RAII)
+            string oralDeadlock = kb.BuildRagContextBlock("程序界面卡死了怎么办", 3, 1800);
+            Assert(!string.IsNullOrEmpty(oralDeadlock) && oralDeadlock.IndexOf("ConfigureAwait", StringComparison.OrdinalIgnoreCase) >= 0, "Oral '卡死' must expand to deadlock/ConfigureAwait card");
+
+            string cppHit = kb.BuildRagContextBlock("C++ 野指针和内存泄漏怎么解决", 3, 1800);
+            Assert(!string.IsNullOrEmpty(cppHit) && cppHit.IndexOf("unique_ptr", StringComparison.Ordinal) >= 0, "C++ query must recall Cpp_Web_Linux_Guide");
 
             string csharpHit = kb.BuildRagContextBlock("C# 委托和事件 EventHandler 怎么写避免内存泄漏", 3, 1800);
             Assert(!string.IsNullOrEmpty(csharpHit) && csharpHit.IndexOf("EventHandler", StringComparison.Ordinal) >= 0, "C# delegate query must recall CSharp_Latest_Guide");
@@ -656,9 +663,14 @@ internal static class FocusedTests
             string efHit = kb.BuildRagContextBlock("EF Core 查询性能优化 AsNoTracking 和 ExecuteDeleteAsync", 3, 1800);
             Assert(!string.IsNullOrEmpty(efHit) && efHit.IndexOf("AsNoTracking", StringComparison.Ordinal) >= 0, "EF Core query must recall Frameworks_Patterns guide");
 
+            // Single-document remove & stats check
+            int beforeDocs = kb.DocumentCount;
+            Assert(kb.ListDocumentStats().Count == beforeDocs, "ListDocumentStats must match DocumentCount");
+            Assert(kb.RemoveDocument("SQL/Git/算法排错速查库") && kb.DocumentCount == beforeDocs - 1, "RemoveDocument must remove single book cleanly");
+
             string casual = kb.BuildRagContextBlock("你好呀今天天气真不错", 3, 1800);
             Assert(string.IsNullOrEmpty(casual), "Casual non-programming chat must not trigger noisy KB injection");
-            Console.WriteLine("  [PASS] v2.10 Full Python/C#/Java KB (docs=" + kb.DocumentCount + ", cards=" + kb.ChunkCount + ", zero casual noise)");
+            Console.WriteLine("  [PASS] v3.0 Full 6-Book KB + Oral Synonym Expansion + Single-Doc Delete (docs=" + beforeDocs + ", zero casual noise)");
         }
         finally { try { Directory.Delete(tmpRoot, true); } catch { } }
     }

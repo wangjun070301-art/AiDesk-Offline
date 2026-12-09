@@ -20,8 +20,8 @@ namespace AiDesk
 {
 	internal static class MinerU
 	{
-		private const string CacheVersion = "v4";
-		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V28";
+		private const string CacheVersion = "v5";
+		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V30";
 
 		private static readonly object OcrServerLock = new object();
 		private static Process ocrServerProcess;

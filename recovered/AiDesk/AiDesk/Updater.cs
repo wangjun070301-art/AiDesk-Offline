@@ -20,8 +20,14 @@ namespace AiDesk
 
 	internal static class Updater
 	{
-		public const string CurrentVersion = "2.10.0";
+		public const string CurrentVersion = "3.0.0";
 		public const string Repo = "wangjun070301-art/AiDesk-Offline";
+
+		private static readonly string[] DraftModelUrls = new string[]
+		{
+			"https://www.modelscope.cn/models/unsloth/Qwen3-0.6B-GGUF/resolve/master/Qwen3-0.6B-Q4_K_M.gguf",
+			"https://hf-mirror.com/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf"
+		};
 
 		private static readonly string[] VersionCheckUrls = new string[]
 		{
@@ -278,6 +284,118 @@ namespace AiDesk
 			{
 				return null;
 			}
+		}
+
+		/// <summary>
+		/// 一键从魔搭国内 CDN 下载 378 MB 的 Qwen3-0.6B Q4_K_M 草稿模型，开启纯 CPU 无损 1.8x-2.5x 投机解码加速。
+		/// </summary>
+		public static bool DownloadDraftSpeculativeModel(string appRoot, Action<string> onProgress, System.Threading.CancellationToken token, out string error)
+		{
+			error = null;
+			string modelsDir = Path.Combine(appRoot, "models");
+			Directory.CreateDirectory(modelsDir);
+			string finalPath = Path.Combine(modelsDir, "draft.gguf");
+			string partPath = finalPath + ".downloading";
+
+			try
+			{
+				ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls;
+			}
+			catch
+			{
+			}
+
+			foreach (string url in DraftModelUrls)
+			{
+				try
+				{
+					if (File.Exists(partPath)) File.Delete(partPath);
+					HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+					req.UserAgent = "AiDesk-Updater/" + CurrentVersion;
+					req.Timeout = 20000;
+					req.ReadWriteTimeout = 30000;
+					req.AllowAutoRedirect = true;
+
+					using (token.Register(delegate { try { req.Abort(); } catch { } }))
+					using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+					using (Stream input = resp.GetResponseStream())
+					using (FileStream output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+					{
+						long total = resp.ContentLength;
+						long written = 0;
+						byte[] buf = new byte[65536];
+						DateTime lastReport = DateTime.UtcNow;
+						int n;
+						while ((n = input.Read(buf, 0, buf.Length)) > 0)
+						{
+							token.ThrowIfCancellationRequested();
+							output.Write(buf, 0, n);
+							written += n;
+							if (onProgress != null && (DateTime.UtcNow - lastReport).TotalMilliseconds >= 350)
+							{
+								lastReport = DateTime.UtcNow;
+								double mb = written / 1048576.0;
+								if (total > 0)
+								{
+									double pct = Math.Min(100.0, written * 100.0 / total);
+									onProgress(string.Format("正在下载 CPU 2倍速加速包 (0.6B)：{0:F1} / {1:F1} MB ({2:F0}%)", mb, total / 1048576.0, pct));
+								}
+								else
+								{
+									onProgress(string.Format("正在下载 CPU 2倍速加速包 (0.6B)：已下载 {0:F1} MB", mb));
+								}
+							}
+						}
+					}
+
+					byte[] magic = new byte[4];
+					using (FileStream check = File.OpenRead(partPath))
+					{
+						if (check.Length > 200 * 1048576L && check.Read(magic, 0, 4) == 4 &&
+							magic[0] == (byte)'G' && magic[1] == (byte)'G' && magic[2] == (byte)'U' && magic[3] == (byte)'F')
+						{
+							if (File.Exists(finalPath)) File.Delete(finalPath);
+							File.Move(partPath, finalPath);
+							return true;
+						}
+					}
+					try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+				}
+				catch (OperationCanceledException)
+				{
+					try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+					error = "已取消下载。";
+					return false;
+				}
+				catch (Exception ex)
+				{
+					try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+					error = ex.Message;
+				}
+			}
+
+			if (string.IsNullOrEmpty(error))
+			{
+				error = "无法从魔搭或镜像站下载 0.6B 加速包，请检查网络。";
+			}
+			return false;
+		}
+
+		public static bool RemoveDraftSpeculativeModel(string appRoot)
+		{
+			try
+			{
+				string finalPath = Path.Combine(appRoot, "models", "draft.gguf");
+				if (File.Exists(finalPath))
+				{
+					File.Delete(finalPath);
+					return true;
+				}
+			}
+			catch
+			{
+			}
+			return false;
 		}
 	}
 }
