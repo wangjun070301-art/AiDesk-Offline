@@ -1556,8 +1556,8 @@ namespace AiDesk
 				UserIntent turnIntent = PromptComposer.ClassifyIntent(hasAttachment, prompt);
 				// v2.6.0: 锁定不可变固定 System Prompt，最大化 llama-server KV Cache 前缀命中率（纯 CPU 多轮追问免重算）
 				conversationSystemPrompt = PromptComposer.FixedBaseSystemInstruction();
-				int effectiveCtx = llama.IsCpuMode ? Math.Min(config.ContextSize, 4096) : config.ContextSize;
-				int effectiveMaxOut = llama.IsCpuMode ? Math.Min(config.MaxTokens, 1536) : config.MaxTokens;
+				int effectiveCtx = llama.IsCpuMode ? Math.Min(config.ContextSize, 6144) : config.ContextSize;
+				int effectiveMaxOut = llama.IsCpuMode ? Math.Min(config.MaxTokens, 2560) : config.MaxTokens;
 				chat.MaxTokensOverride = effectiveMaxOut;
 				int budget = PromptComposer.RequestCharacterBudget(effectiveCtx, effectiveMaxOut);
 				string effectivePrompt = prompt;
@@ -1749,6 +1749,10 @@ namespace AiDesk
 				if (stats != null && stats.TruncatedByLoopGuard)
 				{
 					processedAnswer = processedAnswer + "\r\n\r\n[注意] *（已自动触发防复读熔断截断，避免无意义重复输出）*";
+				}
+				else if (stats != null && string.Equals(stats.FinishReason, "length", StringComparison.OrdinalIgnoreCase))
+				{
+					processedAnswer = processedAnswer + "\r\n\r\n[提示] *（已达到单次最大输出长度，发送“继续”可接着输出剩余内容）*";
 				}
 				if (generatedOfficeFiles.Count > 0)
 				{

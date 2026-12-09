@@ -1,5 +1,5 @@
 {
-  "version": "2.7.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.7.0/AiDesk.exe",
-  "notes": "图片OCR与文件识别百倍提速大版本：启动2秒后静默预热常驻OCR微服、4K图像EXIF扶正+1600px缩放+CLAHE暗光增强(实测741ms)、页级混合PDF路由(扫描页782ms/电子页2ms)、含图Word原生提取+插图并发OCR绕开LibreOffice、双栏分栏与表格重构，热更新自动同步升级内置Python引擎"
+  "version": "2.7.1",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v2.7.1/AiDesk.exe",
+  "notes": "修复纯CPU模式下输出不完整与偶发字符重复Bug：CPU分支显式锁定--device none --gpu-layers 0杜绝集显Vulkan误卸载损坏token、纯CPU上下文提升至6144与单次输出提升至2560、对齐Qwen3官方repeat_penalty=1.0防代码拼写异常、代码块高度增至640px，含v2.7.0全部图片OCR与PDF百倍提速"
 }

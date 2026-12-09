@@ -22,6 +22,8 @@ namespace AiDesk
 
 		public bool TruncatedByLoopGuard { get; set; }
 
+		public string FinishReason { get; set; }
+
 		public double TokensPerSecond
 		{
 			get
@@ -85,9 +87,8 @@ namespace AiDesk
 				{ "top_p", 0.85 },
 				{ "min_p", 0.05 },
 				{ "top_k", 20 },
-				{ "repeat_penalty", 1.10 },
-				{ "repeat_last_n", 64 },
-				{ "presence_penalty", 0.08 },
+				{ "repeat_penalty", 1.0 },
+				{ "presence_penalty", 0.0 },
 				{ "cache_prompt", true },
 				{ "max_tokens", (MaxTokensOverride > 0) ? MaxTokensOverride : maxTokens },
 				{
@@ -207,8 +208,13 @@ namespace AiDesk
 									string deltaText;
 									bool reasoning;
 									int usageCompletionTokens;
-									if (TryReadChunk(serializer, data, out deltaText, out reasoning, out usageCompletionTokens))
+									string finishReason;
+									if (TryReadChunk(serializer, data, out deltaText, out reasoning, out usageCompletionTokens, out finishReason))
 									{
+										if (!string.IsNullOrEmpty(finishReason))
+										{
+											stats.FinishReason = finishReason;
+										}
 										if (usageCompletionTokens > 0)
 										{
 											stats.CompletionTokens = usageCompletionTokens;
@@ -292,11 +298,12 @@ namespace AiDesk
 			return false;
 		}
 
-		private static bool TryReadChunk(JavaScriptSerializer serializer, string json, out string text, out bool reasoning, out int completionTokens)
+		private static bool TryReadChunk(JavaScriptSerializer serializer, string json, out string text, out bool reasoning, out int completionTokens, out string finishReason)
 		{
 			text = null;
 			reasoning = false;
 			completionTokens = 0;
+			finishReason = null;
 			try
 			{
 				Dictionary<string, object> root = serializer.DeserializeObject(json) as Dictionary<string, object>;
@@ -332,6 +339,11 @@ namespace AiDesk
 				if (first == null)
 				{
 					return completionTokens > 0;
+				}
+				object frObj;
+				if (first.TryGetValue("finish_reason", out frObj) && frObj != null)
+				{
+					finishReason = frObj.ToString();
 				}
 				object deltaObj;
 				if (!first.TryGetValue("delta", out deltaObj))

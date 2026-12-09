@@ -211,7 +211,8 @@ namespace AiDesk
 						}
 						else
 						{
-							int cpuCtx = Math.Min(config.ContextSize, 4096);
+							int cpuCtx = Math.Min(config.ContextSize, 6144);
+							arguments.Append("--device none --gpu-layers 0 ");
 							arguments.Append("--ctx-size ").Append(cpuCtx).Append(' ');
 							arguments.Append("--batch-size 512 --ubatch-size 512 ");
 							arguments.Append("--threads ").Append(cpuDecodeThreads).Append(' ');

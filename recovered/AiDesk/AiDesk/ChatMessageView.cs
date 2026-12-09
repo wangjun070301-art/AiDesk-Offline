@@ -636,7 +636,7 @@ namespace AiDesk
 		{
 			string code = segment.Text ?? "";
 			Font font = codeFont;
-			int num = MeasureCodeHeight(code, font, 420);
+			int num = MeasureCodeHeight(code, font, 640);
 			int num2 = 32;
 			Panel obj = new Panel
 			{
