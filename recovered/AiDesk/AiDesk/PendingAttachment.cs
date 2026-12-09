@@ -53,7 +53,8 @@ namespace AiDesk
 
 		public override string ToString()
 		{
-			return (IsDocument ? "[文档] " : "[代码] ") + Name + (Ready ? "" : (string.IsNullOrWhiteSpace(Error) ? "（识别中）" : "（失败）"));
+			string tag = IsImage ? "[图片] " : (IsDocument ? "[文档] " : "[代码] ");
+			return tag + Name + (Ready ? "" : (string.IsNullOrWhiteSpace(Error) ? "（识别中）" : "（失败）"));
 		}
 	}
 }

@@ -29,6 +29,8 @@ namespace AiDesk
 
 		private bool globalHotkeyRegistered;
 
+		private bool capturingScreen;
+
 		protected override void OnHandleCreated(EventArgs e)
 		{
 			base.OnHandleCreated(e);
@@ -46,13 +48,13 @@ namespace AiDesk
 		{
 			if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID_CAPTURE)
 			{
-				if (!busy && !IsDisposed)
+				if (!busy && !capturingScreen && !IsDisposed)
 				{
 					BeginInvoke(new Action(delegate
 					{
-						if (!busy && !IsDisposed)
+						if (!busy && !capturingScreen && !IsDisposed)
 						{
-							OnCaptureScreen(this, EventArgs.Empty);
+							CaptureScreenAsync(true);
 						}
 					}));
 				}
@@ -174,6 +176,8 @@ namespace AiDesk
 		private Label contextMeterLabel;
 
 		private Panel attachmentBar;
+
+		private Label attachmentCountLabel;
 
 		private ComboBox attachmentList;
 
@@ -433,6 +437,18 @@ namespace AiDesk
 				Dock = DockStyle.Top,
 				Height = S(32)
 			};
+			attachmentCountLabel = new Label
+			{
+				Dock = DockStyle.Left,
+				AutoSize = false,
+				Width = S(78),
+				Text = "待发 0 项",
+				TextAlign = ContentAlignment.MiddleCenter,
+				Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold),
+				ForeColor = AccentColor,
+				BackColor = Color.FromArgb(234, 242, 255),
+				Margin = new Padding(0, 0, S(6), 0)
+			};
 			attachmentList = new ComboBox
 			{
 				Dock = DockStyle.Fill,
@@ -448,6 +464,7 @@ namespace AiDesk
 			previewAttachmentButton.Dock = DockStyle.Right;
 			previewAttachmentButton.Height = S(28);
 			attachTopRow.Controls.Add(attachmentList);
+			attachTopRow.Controls.Add(attachmentCountLabel);
 			attachTopRow.Controls.Add(previewAttachmentButton);
 			attachmentEditor = new TextBox
 			{
@@ -691,6 +708,40 @@ namespace AiDesk
 			scrollBottomButton.BringToFront();
 			base.Controls.Add(footer);
 			base.Controls.Add(header);
+			EnableFileDropRecursive(this);
+		}
+
+		private void EnableFileDropRecursive(Control ctrl)
+		{
+			if (ctrl == null)
+			{
+				return;
+			}
+			try
+			{
+				ctrl.AllowDrop = true;
+				ctrl.DragEnter -= OnDragEnter;
+				ctrl.DragEnter += OnDragEnter;
+				ctrl.DragDrop -= OnDragDrop;
+				ctrl.DragDrop += OnDragDrop;
+				ctrl.ControlAdded -= OnChildControlAddedForDrop;
+				ctrl.ControlAdded += OnChildControlAddedForDrop;
+			}
+			catch
+			{
+			}
+			foreach (Control child in ctrl.Controls)
+			{
+				EnableFileDropRecursive(child);
+			}
+		}
+
+		private void OnChildControlAddedForDrop(object sender, ControlEventArgs e)
+		{
+			if (e != null && e.Control != null)
+			{
+				EnableFileDropRecursive(e.Control);
+			}
 		}
 
 		private void PositionScrollButton()
@@ -1093,15 +1144,26 @@ namespace AiDesk
 			}
 		}
 
-		private async void OnCaptureScreen(object sender, EventArgs e)
+		private void OnCaptureScreen(object sender, EventArgs e)
 		{
-			if (busy)
+			CaptureScreenAsync(false);
+		}
+
+		private async void CaptureScreenAsync(bool fromGlobalHotkey)
+		{
+			if (busy || capturingScreen)
 			{
 				return;
 			}
+			capturingScreen = true;
+			bool wasForeground = !fromGlobalHotkey || (Form.ActiveForm == this && WindowState != FormWindowState.Minimized);
 			FormWindowState prevState = WindowState;
-			Opacity = 0;
-			await Task.Delay(180);
+			double prevOpacity = Opacity;
+			if (wasForeground)
+			{
+				Opacity = 0;
+				await Task.Delay(180);
+			}
 			string captured = null;
 			try
 			{
@@ -1115,9 +1177,13 @@ namespace AiDesk
 			}
 			finally
 			{
-				Opacity = 1;
-				WindowState = prevState;
-				Activate();
+				if (wasForeground)
+				{
+					Opacity = prevOpacity;
+					WindowState = prevState;
+					Activate();
+				}
+				capturingScreen = false;
 			}
 			if (!string.IsNullOrEmpty(captured))
 			{
@@ -1143,18 +1209,51 @@ namespace AiDesk
 			{
 				return;
 			}
-			string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
-			if (files == null || files.Length == 0)
+			string[] items = e.Data.GetData(DataFormats.FileDrop) as string[];
+			if (items == null || items.Length == 0)
 			{
 				return;
 			}
-			foreach (string file in files)
+			List<string> filesToAdd = new List<string>();
+			foreach (string entry in items)
 			{
-				if (File.Exists(file))
+				if (File.Exists(entry))
 				{
-					await AddAttachment(file);
+					filesToAdd.Add(entry);
+				}
+				else if (Directory.Exists(entry))
+				{
+					try
+					{
+						int addedFromDir = 0;
+						foreach (string sub in Directory.EnumerateFiles(entry, "*", SearchOption.AllDirectories))
+						{
+							if (sub.IndexOf("\\.git\\", StringComparison.OrdinalIgnoreCase) < 0 && sub.IndexOf("\\bin\\", StringComparison.OrdinalIgnoreCase) < 0 && sub.IndexOf("\\obj\\", StringComparison.OrdinalIgnoreCase) < 0 && sub.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) < 0)
+							{
+								filesToAdd.Add(sub);
+								addedFromDir++;
+								if (addedFromDir >= 8)
+								{
+									break;
+								}
+							}
+						}
+					}
+					catch
+					{
+					}
 				}
 			}
+			if (filesToAdd.Count == 0)
+			{
+				return;
+			}
+			List<Task> tasks = new List<Task>();
+			foreach (string file in filesToAdd)
+			{
+				tasks.Add(AddAttachment(file));
+			}
+			await Task.WhenAll(tasks);
 		}
 
 		private async void OnSend(object sender, EventArgs e)
@@ -1291,21 +1390,26 @@ namespace AiDesk
 
 		private async Task<bool> TryPasteImage()
 		{
-			string text;
+			List<string> files;
 			try
 			{
-				text = ClipboardImages.SaveIfPresent(root);
+				files = ClipboardImages.SaveAllIfPresent(root);
 			}
 			catch (Exception ex)
 			{
-				SetStatus("剪贴板图片读取失败：" + ex.Message);
+				SetStatus("剪贴板读取失败：" + ex.Message);
 				return true;
 			}
-			if (string.IsNullOrWhiteSpace(text))
+			if (files == null || files.Count == 0)
 			{
 				return false;
 			}
-			await AddAttachment(text);
+			List<Task> tasks = new List<Task>();
+			foreach (string path in files)
+			{
+				tasks.Add(AddAttachment(path));
+			}
+			await Task.WhenAll(tasks);
 			return true;
 		}
 
@@ -1421,6 +1525,10 @@ namespace AiDesk
 			attachmentList.DataSource = attachments.ToArray();
 			attachmentList.SelectedItem = selected;
 			attachmentList.EndUpdate();
+			if (attachmentCountLabel != null)
+			{
+				attachmentCountLabel.Text = string.Format("待发 {0} 项", attachments.Count);
+			}
 			attachmentBar.Visible = attachments.Count > 0;
 			UpdateFooterHeight();
 			ShowSelectedAttachment();
@@ -1481,10 +1589,12 @@ namespace AiDesk
 				if (dialog.ShowDialog(this) == DialogResult.OK)
 				{
 					string[] fileNames = dialog.FileNames;
+					List<Task> tasks = new List<Task>();
 					foreach (string path in fileNames)
 					{
-						await AddAttachment(path);
+						tasks.Add(AddAttachment(path));
 					}
+					await Task.WhenAll(tasks);
 				}
 			}
 		}

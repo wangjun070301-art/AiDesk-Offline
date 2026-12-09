@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -10,11 +11,20 @@ namespace AiDesk
 {
 	internal static class ClipboardImages
 	{
-		public static string SaveIfPresent(string root)
+		private static readonly string[] PasteableExtensions = new string[]
 		{
-			string text = Path.Combine(root, "data", "clipboard");
-			Directory.CreateDirectory(text);
-			if (!Clipboard.ContainsImage() && Clipboard.ContainsFileDropList())
+			".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp",
+			".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+			".csv", ".txt", ".md", ".py", ".cs", ".java", ".js", ".ts",
+			".c", ".h", ".cpp", ".hpp", ".html", ".css", ".json", ".xml", ".yaml", ".yml", ".sql", ".go", ".rs"
+		};
+
+		public static List<string> SaveAllIfPresent(string root)
+		{
+			List<string> results = new List<string>();
+			string dir = Path.Combine(root, "data", "clipboard");
+			Directory.CreateDirectory(dir);
+			if (Clipboard.ContainsFileDropList())
 			{
 				StringEnumerator enumerator = Clipboard.GetFileDropList().GetEnumerator();
 				try
@@ -22,9 +32,13 @@ namespace AiDesk
 					while (enumerator.MoveNext())
 					{
 						string current = enumerator.Current;
-						if (File.Exists(current) && new string[6] { ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp" }.Contains(Path.GetExtension(current).ToLowerInvariant()))
+						if (File.Exists(current))
 						{
-							return current;
+							string ext = (Path.GetExtension(current) ?? "").ToLowerInvariant();
+							if (PasteableExtensions.Contains(ext))
+							{
+								results.Add(current);
+							}
 						}
 					}
 				}
@@ -36,21 +50,31 @@ namespace AiDesk
 						disposable.Dispose();
 					}
 				}
+				if (results.Count > 0)
+				{
+					return results;
+				}
 			}
 			if (!Clipboard.ContainsImage())
 			{
-				return null;
+				return results;
 			}
-			string text2 = Path.Combine(text, "paste-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".png");
+			string path = Path.Combine(dir, "paste-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".png");
 			using (Image image = Clipboard.GetImage())
 			{
-				if (image == null)
+				if (image != null)
 				{
-					return null;
+					image.Save(path, ImageFormat.Png);
+					results.Add(path);
 				}
-				image.Save(text2, ImageFormat.Png);
-				return text2;
 			}
+			return results;
+		}
+
+		public static string SaveIfPresent(string root)
+		{
+			List<string> all = SaveAllIfPresent(root);
+			return all.Count > 0 ? all[0] : null;
 		}
 	}
 }

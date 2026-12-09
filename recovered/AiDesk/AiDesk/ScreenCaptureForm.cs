@@ -97,7 +97,7 @@ namespace AiDesk
 				}
 				string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data", "clipboard");
 				Directory.CreateDirectory(dir);
-				string file = Path.Combine(dir, "capture-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".png");
+				string file = Path.Combine(dir, "capture-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N").Substring(0, 4) + ".png");
 				crop.Save(file, ImageFormat.Png);
 				CapturedPath = file;
 			}
