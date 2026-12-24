@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -77,25 +76,25 @@ namespace AiDesk
 
 		private const int BlockGap = 8;
 
-		private static readonly Color TextColor = Color.FromArgb(35, 39, 45);
+		private static readonly Color TextColor = Color.FromArgb(26, 42, 42);
 
-		private static readonly Color HeadingColor = Color.FromArgb(20, 32, 56);
+		private static readonly Color HeadingColor = Color.FromArgb(16, 50, 49);
 
-		private static readonly Color MutedColor = Color.FromArgb(100, 107, 118);
+		private static readonly Color MutedColor = Color.FromArgb(82, 101, 100);
 
-		private static readonly Color BorderColor = Color.FromArgb(222, 226, 232);
+		private static readonly Color BorderColor = Color.FromArgb(206, 218, 215);
 
-		private static readonly Color CodeBackground = Color.FromArgb(35, 39, 45);
+		private static readonly Color CodeBackground = Color.FromArgb(26, 42, 42);
 
 		private static readonly Color CodeText = Color.FromArgb(232, 236, 241);
 
-		private static readonly Color InlineCodeBg = Color.FromArgb(231, 235, 242);
+		private static readonly Color InlineCodeBg = Color.FromArgb(232, 240, 238);
 
 		private static readonly Color InlineCodeFg = Color.FromArgb(172, 42, 74);
 
-		private static readonly Font RoleFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold);
+		private static readonly Font RoleFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
 
-		private static readonly Font SmallUiFont = new Font("Microsoft YaHei UI", 8f);
+		private static readonly Font SmallUiFont = new Font("Microsoft YaHei UI", 8.5f);
 
 		private string lastStreamText = "";
 
@@ -165,7 +164,7 @@ namespace AiDesk
 			rawContent = content ?? "";
 			baseFontSize = Math.Max(8f, Math.Min(16f, fontSize));
 			RebuildFonts();
-			bubbleColor = (assistant ? Color.FromArgb(245, 246, 248) : Color.FromArgb(225, 235, 252));
+			bubbleColor = assistant ? Color.White : Color.FromArgb(235, 245, 241);
 			base.Width = Math.Max(180, width);
 			AutoSize = false;
 			BackColor = bubbleColor;
@@ -188,12 +187,12 @@ namespace AiDesk
 
 			roleLabel = new Label
 			{
-				Text = (assistant ? "助手" : "你"),
+				Text = assistant ? "AiDesk" : "你",
 				AutoSize = true,
 				Dock = DockStyle.Left,
 				TextAlign = ContentAlignment.MiddleLeft,
 				Font = RoleFont,
-				ForeColor = (assistant ? Color.FromArgb(36, 88, 193) : Color.FromArgb(48, 86, 147)),
+				ForeColor = assistant ? Color.FromArgb(0, 103, 93) : TextColor,
 				BackColor = Color.Transparent
 			};
 			copyAllButton = new Button
@@ -202,13 +201,15 @@ namespace AiDesk
 				Dock = DockStyle.Right,
 				Width = copyW,
 				FlatStyle = FlatStyle.Flat,
-				BackColor = Color.FromArgb(244, 246, 249),
-				ForeColor = TextColor,
+				BackColor = bubbleColor,
+				ForeColor = MutedColor,
+				Cursor = Cursors.Hand,
 				Font = SmallUiFont,
 				Visible = assistant,
 				TabStop = true
 			};
-			copyAllButton.FlatAppearance.BorderColor = BorderColor;
+			copyAllButton.FlatAppearance.BorderSize = 0;
+			copyAllButton.FlatAppearance.MouseOverBackColor = InlineCodeBg;
 			copyAllButton.Click += delegate
 			{
 				if (CopyText(rawContent ?? "", "已复制完整回答"))
@@ -243,7 +244,6 @@ namespace AiDesk
 			};
 			base.Controls.Add(stack);
 			base.Controls.Add(headerBar);
-			base.Paint += OnPaintBubble;
 			Render();
 		}
 
@@ -930,14 +930,14 @@ namespace AiDesk
 			{
 				Width = width,
 				Height = headerH + codeH,
-				BackColor = Color.FromArgb(239, 241, 245),
+				BackColor = InlineCodeBg,
 				Padding = new Padding(0)
 			};
 			Panel bar = new Panel
 			{
 				Dock = DockStyle.Top,
 				Height = headerH,
-				BackColor = Color.FromArgb(239, 241, 245),
+				BackColor = InlineCodeBg,
 				Padding = new Padding(10, 4, 8, 4)
 			};
 			string langText = string.IsNullOrWhiteSpace(segment.Language) ? "代码" : segment.Language;
@@ -957,7 +957,8 @@ namespace AiDesk
 				Dock = DockStyle.Right,
 				Width = btnW,
 				FlatStyle = FlatStyle.Flat,
-				BackColor = Color.FromArgb(247, 248, 250),
+				BackColor = Color.White,
+				Cursor = Cursors.Hand,
 				ForeColor = TextColor,
 				Font = SmallUiFont
 			};
@@ -1081,34 +1082,6 @@ namespace AiDesk
 					select s.Text);
 			}
 			return obj;
-		}
-
-		private void OnPaintBubble(object sender, PaintEventArgs e)
-		{
-			if (assistant)
-			{
-				return;
-			}
-			using (GraphicsPath path = RoundedRect(new Rectangle(0, 0, base.Width - 1, base.Height - 1), 10))
-			{
-				using (Pen pen = new Pen(assistant ? BorderColor : Color.FromArgb(205, 219, 244)))
-				{
-					e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-					e.Graphics.DrawPath(pen, path);
-				}
-			}
-		}
-
-		private static GraphicsPath RoundedRect(Rectangle rect, int radius)
-		{
-			GraphicsPath graphicsPath = new GraphicsPath();
-			int num = radius * 2;
-			graphicsPath.AddArc(rect.X, rect.Y, num, num, 180f, 90f);
-			graphicsPath.AddArc(rect.Right - num, rect.Y, num, num, 270f, 90f);
-			graphicsPath.AddArc(rect.Right - num, rect.Bottom - num, num, num, 0f, 90f);
-			graphicsPath.AddArc(rect.X, rect.Bottom - num, num, num, 90f, 90f);
-			graphicsPath.CloseFigure();
-			return graphicsPath;
 		}
 
 		private static void DisposeChildren(Control parent)

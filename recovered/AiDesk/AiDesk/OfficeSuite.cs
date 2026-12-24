@@ -740,32 +740,32 @@ namespace AiDesk
 
 		public static void ApplyXlsxPatch(string srcPath, string dstPath, List<CellEdit> edits)
 		{
-			EnsureParentDir(dstPath);
-			File.Copy(srcPath, dstPath, true);
-			using (Package pkg = Package.Open(dstPath, FileMode.Open, FileAccess.ReadWrite))
+			Dictionary<string, List<CellEdit>> bySheet = new Dictionary<string, List<CellEdit>>();
+			using (Package source = Package.Open(srcPath, FileMode.Open, FileAccess.Read, FileShare.Read))
 			{
-				List<KeyValuePair<string, string>> sheets = LoadWorkbookSheets(pkg);
+				List<KeyValuePair<string, string>> sheets = LoadWorkbookSheets(source);
 				if (sheets.Count == 0) throw new InvalidOperationException("Excel 中没有工作表。");
 
-				Dictionary<string, List<CellEdit>> bySheet = new Dictionary<string, List<CellEdit>>();
 				foreach (CellEdit ed in edits)
 				{
 					string targetPart = sheets[0].Value;
 					if (!string.IsNullOrWhiteSpace(ed.SheetName))
 					{
-						foreach (KeyValuePair<string, string> s in sheets)
+						targetPart = sheets.Find(delegate(KeyValuePair<string, string> sheet)
 						{
-							if (string.Equals(s.Key, ed.SheetName, StringComparison.OrdinalIgnoreCase))
-							{
-								targetPart = s.Value;
-								break;
-							}
-						}
+							return string.Equals(sheet.Key, ed.SheetName, StringComparison.OrdinalIgnoreCase);
+						}).Value;
+						if (targetPart == null) throw new InvalidOperationException("Excel 中未找到工作表：" + ed.SheetName);
 					}
 					if (!bySheet.ContainsKey(targetPart)) bySheet[targetPart] = new List<CellEdit>();
 					bySheet[targetPart].Add(ed);
 				}
+			}
 
+			EnsureParentDir(dstPath);
+			File.Copy(srcPath, dstPath, true);
+			using (Package pkg = Package.Open(dstPath, FileMode.Open, FileAccess.ReadWrite))
+			{
 				foreach (KeyValuePair<string, List<CellEdit>> kv in bySheet)
 				{
 					string partPath = kv.Key.StartsWith("/", StringComparison.Ordinal) ? kv.Key : ("/xl/" + kv.Key.TrimStart('/'));
@@ -853,7 +853,8 @@ namespace AiDesk
 					if (!pkg.PartExists(uri)) continue;
 
 					sb.Append("## 工作表：").Append(sheet.Key).AppendLine();
-					List<List<string>> rows = ReadWorksheetRows(pkg.GetPart(uri), sharedStrings);
+					List<int> rowNumbers;
+					List<List<string>> rows = ReadWorksheetRows(pkg.GetPart(uri), sharedStrings, out rowNumbers);
 					if (rows.Count == 0)
 					{
 						sb.AppendLine("（空工作表）");
@@ -877,7 +878,7 @@ namespace AiDesk
 					int limitRows = Math.Min(rows.Count, 120);
 					for (int r = 0; r < limitRows; r++)
 					{
-						sb.Append("| ").Append(r + 1).Append(" |");
+						sb.Append("| ").Append(rowNumbers[r]).Append(" |");
 						for (int c = 0; c < maxCols; c++)
 						{
 							string val = (c < rows[r].Count) ? rows[r][c] : "";
@@ -1039,16 +1040,21 @@ namespace AiDesk
 			return result;
 		}
 
-		private static List<List<string>> ReadWorksheetRows(PackagePart wsPart, List<string> sharedStrings)
+		private static List<List<string>> ReadWorksheetRows(PackagePart wsPart, List<string> sharedStrings, out List<int> rowNumbers)
 		{
+			rowNumbers = new List<int>();
 			List<List<string>> rows = new List<List<string>>();
 			XmlDocument xml = LoadXmlPart(wsPart);
 			XmlNamespaceManager ns = new XmlNamespaceManager(xml.NameTable);
 			ns.AddNamespace("s", "http://schemas.openxmlformats.org/spreadsheetml/2006/main");
 			XmlNodeList rowNodes = xml.SelectNodes("/s:worksheet/s:sheetData/s:row", ns);
 			if (rowNodes == null) return rows;
+			int rowNumber = 0;
 			foreach (XmlNode rowNode in rowNodes)
 			{
+				int explicitNumber;
+				rowNumber = int.TryParse(((XmlElement)rowNode).GetAttribute("r"), out explicitNumber) && explicitNumber > 0
+					? explicitNumber : rowNumber + 1;
 				List<string> row = new List<string>();
 				XmlNodeList cells = rowNode.SelectNodes("s:c", ns);
 				if (cells != null)
@@ -1076,7 +1082,11 @@ namespace AiDesk
 						row[colIdx] = val;
 					}
 				}
-				if (row.Exists(delegate(string s) { return !string.IsNullOrWhiteSpace(s); })) rows.Add(row);
+				if (row.Exists(delegate(string s) { return !string.IsNullOrWhiteSpace(s); }))
+				{
+					rows.Add(row);
+					rowNumbers.Add(rowNumber);
+				}
 			}
 			return rows;
 		}
@@ -1760,7 +1770,8 @@ namespace AiDesk
 						Uri uri = new Uri(partPath, UriKind.Relative);
 						if (!pkg.PartExists(uri)) continue;
 						body.Append("<h2>工作表：").Append(HtmlEsc(sheet.Key)).Append("</h2>");
-						List<List<string>> rows = ReadWorksheetRows(pkg.GetPart(uri), ss);
+						List<int> rowNumbers;
+						List<List<string>> rows = ReadWorksheetRows(pkg.GetPart(uri), ss, out rowNumbers);
 						if (rows.Count == 0) { body.Append("<p class='muted'>（空工作表）</p>"); continue; }
 						int maxCols = 0;
 						foreach (List<string> r in rows) if (r.Count > maxCols) maxCols = r.Count;
@@ -1770,7 +1781,7 @@ namespace AiDesk
 						int limit = Math.Min(rows.Count, 200);
 						for (int r = 0; r < limit; r++)
 						{
-							body.Append("<tr><td class='row-idx'>").Append(r + 1).Append("</td>");
+							body.Append("<tr><td class='row-idx'>").Append(rowNumbers[r]).Append("</td>");
 							for (int c = 0; c < maxCols; c++)
 							{
 								string val = (c < rows[r].Count) ? rows[r][c] : "";

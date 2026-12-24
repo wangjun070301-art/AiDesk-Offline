@@ -16,6 +16,21 @@ internal static class FocusedTests
     {
         try
         {
+            var kb = new KnowledgeBase(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString()), false);
+            kb.IndexText("sample", "深海蓝鲸专项验收编号为 BX7359。");
+            Assert(kb.BuildRagContextBlock("深海蓝鲸专项验收编号", 1, 10) == null, "Insufficient space must never produce a header without content");
+            Assert(PromptComposer.EffectiveMaxTokens(3072, 4096, true) == 1536, "Low-RAM CPU max tokens must clamp to half ctx");
+            Assert(PromptComposer.EffectiveMaxTokens(6144, 4096, true) == 2560, "Balanced CPU max tokens must respect CPU cap");
+            Assert(PromptComposer.EffectiveMaxTokens(8192, 4096, false) == 4096, "GPU max tokens keeps full configured budget");
+            Assert(PromptComposer.RequestCharacterBudget(3072, 2560) <= 1024, "Low memory prompt must leave enough context");
+            string hit = KnowledgeBase.RecallAttachment("深海蓝鲸专项验收编号为 BX7359。", "深海蓝鲸专项验收编号", 500);
+            Assert(hit != null && hit.Contains("BX7359"), "Must recall attachment body");
+            Assert(KnowledgeBase.RecallAttachment("物流记录", "Python asyncio", 500) == null, "No unrelated manuals");
+            Assert(LlamaService.UseLightModel(SystemGuard.DecideProfile(4, 2, 8192, 2100, false)), "Low memory CPU");
+            Assert(!LlamaService.UseLightModel(SystemGuard.DecideProfile(8, 4, 16384, 8000, false)), "Balanced CPU keeps full model");
+            Assert(!LlamaService.UseLightModel(SystemGuard.DecideProfile(16, 8, 32768, 16000, true)), "GPU keeps full model");
+            Console.WriteLine("  [PASS] Context limits, attachment isolation and adaptive model");
+            DocumentTests.Run();
             TestGpuSelection();
             TestPromptAndMultiTurn();
             TestDocxFastPath();
@@ -634,7 +649,7 @@ internal static class FocusedTests
             File.WriteAllText(bootPath, "# old v1 script", Encoding.UTF8);
             MinerU.EnsureBootstrapUpToDate(tmpRoot);
             string upgraded = File.ReadAllText(bootPath, Encoding.UTF8);
-            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V34", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
+            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V40", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
             Assert(upgraded.IndexOf("det_limit_side_len=736", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("AIDESK_OCR_IDLE_SEC", StringComparison.Ordinal) >= 0, "Upgraded v3.4 bootstrap must include det736 + adaptive OCR threads & idle release");
             Console.WriteLine("  [PASS] v3.4 Embedded offline_bootstrap.py auto-upgrade (det736 + OCR thread cap + idle release)");
         }

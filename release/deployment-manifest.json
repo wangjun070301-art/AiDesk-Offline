@@ -24,11 +24,11 @@
   },
   "patch": {
     "file": "aidesk-update.zip",
-    "sha256": "247baab04471e9954edd2e8368520fb1b8d21f07b4c0ea746b6a836d8b8d19d7",
+    "sha256": "8d4471651e2e748c30b1f50c28eff4de4038fcd410e4737fa75b882932e7157f",
     "files": [
       {
         "path": "AiDesk.exe",
-        "sha256": "1a1a7f20869319be463506982464e0bd16e7b47d5f7d76240f76f8d0a1a9c552"
+        "sha256": "92af7757741cdb79476adc813dc8f1cbf02c07c6db7c5b58bd897b0e3f8cc35f"
       },
       {
         "path": "config.json",
@@ -40,7 +40,7 @@
       },
       {
         "path": "runtime/mineru/offline_bootstrap.py",
-        "sha256": "cf6903aebb7057f0a81de5eb5a68e7dae75d3b0f5023b1ee8451725a6236df9a"
+        "sha256": "b5ae1fa40e6838fe36e4d78950d27436651480830d120494c37da56a91117f60"
       },
       {
         "path": "runtime/llama/ggml-base.dll",

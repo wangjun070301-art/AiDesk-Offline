@@ -54,8 +54,9 @@ namespace AiDesk
 						.Append(bodyText);
 				}
 			}
-			CheckContextLength(stringBuilder.ToString());
-			return stringBuilder.ToString();
+			string prompt = stringBuilder.ToString();
+			CheckContextLength(prompt);
+			return prompt;
 		}
 
 		internal static string CleanOcrText(string raw)
@@ -221,7 +222,7 @@ namespace AiDesk
 			switch (intent)
 			{
 			case UserIntent.StrictFormat:
-				return "【输出要求】严格遵守用户的字数、条数或指定文字约束，不加任何额外解释或标点。";
+				return "【输出要求】先在内部核对题意、运算顺序和数据结构，再只给出指定格式的最终结果。仅要求数字时禁止输出算式、单位和说明。";
 			case UserIntent.OfficeEditOrCreate:
 				return OfficeAgentInstruction();
 			case UserIntent.Quiz:
@@ -423,14 +424,22 @@ namespace AiDesk
 			return result;
 		}
 
+		internal static int EffectiveMaxTokens(int contextSize, int configuredMax, bool isCpu)
+		{
+			int safeCtx = Math.Max(2048, contextSize);
+			int cfg = (configuredMax <= 0) ? 2048 : configuredMax;
+			int cpuCap = isCpu ? Math.Min(cfg, 2560) : cfg;
+			return Math.Max(256, Math.Min(cpuCap, Math.Max(512, safeCtx / 2)));
+		}
+
 		public static int RequestCharacterBudget(int contextSize, int maxTokens)
 		{
 			int safeCtx = Math.Max(2048, contextSize);
 			int safeMaxOut = Math.Min(Math.Max(256, maxTokens), Math.Max(512, safeCtx / 2));
-			int num = (safeCtx - safeMaxOut - 512) * 2;
+			int num = safeCtx - safeMaxOut - 512;
 			if (num < 512)
 			{
-				num = 1024;
+				num = 512;
 			}
 			return Math.Min(MaxContextCharacters, num);
 		}

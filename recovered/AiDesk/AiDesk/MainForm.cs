@@ -137,7 +137,7 @@ namespace AiDesk
 
 		private bool autoFollowScroll = true;
 
-		private float chatFontSize = 9.5f;
+		private float chatFontSize = 10.5f;
 
 		private Label titleLabel;
 
@@ -168,6 +168,8 @@ namespace AiDesk
 		private bool programmaticScrolling;
 
 		private Button scrollBottomButton;
+
+		private Button dropButton;
 
 		private TextBox input;
 
@@ -215,17 +217,17 @@ namespace AiDesk
 
 		private bool canRetry;
 
-		private static readonly Color PageColor = Color.FromArgb(245, 246, 248);
+		private static readonly Color PageColor = Color.White;
 
-		private static readonly Color HeaderColor = Color.White;
+		private static readonly Color HeaderColor = Color.FromArgb(245, 248, 247);
 
-		private static readonly Color BorderColor = Color.FromArgb(222, 226, 232);
+		private static readonly Color BorderColor = Color.FromArgb(206, 218, 215);
 
-		private static readonly Color TextColor = Color.FromArgb(35, 39, 45);
+		private static readonly Color TextColor = Color.FromArgb(26, 42, 42);
 
-		private static readonly Color MutedColor = Color.FromArgb(100, 107, 118);
+		private static readonly Color MutedColor = Color.FromArgb(82, 101, 100);
 
-		private static readonly Color AccentColor = Color.FromArgb(36, 88, 193);
+		private static readonly Color AccentColor = Color.FromArgb(0, 103, 93);
 
 		internal int AttachmentCount
 		{
@@ -299,7 +301,6 @@ namespace AiDesk
 					}
 				}, TaskScheduler.Default);
 				Task unused = Task.Run(delegate { ConversationStore.CleanupTempFiles(root, 7); });
-				Task unusedUpdateCheck = CheckUpdateSilentlyOnStartupAsync();
 				busy = true;
 				SetBusy(true);
 				SetStatus("正在加载 " + config.CodeModelName + "...");
@@ -311,10 +312,11 @@ namespace AiDesk
 					{
 						streamTimer.Interval = Math.Max(50, activeProfile.StreamIntervalMs);
 					}
+					RefreshModelBadge();
 					SetStatus("就绪 · " + llama.ActiveBackend);
-					// v2.6.0: 启动就绪后在后台静默预热固定 System Prompt KV Cache，首次提问秒级响应
+					// v2.6.0: 启动就绪后在后台静默预热固定 System Prompt KV Cache
 					Task unusedWarmup = llama.WarmupPromptCacheAsync(PromptComposer.FixedBaseSystemInstruction(), closing.Token);
-					// v3.4.0: 低内存/极低配纯 CPU 自动跳过常驻 OCR 预热（按需启动并空闲 60s 回收），高/中配照常秒识预热
+					// v3.4.0: 低内存/极低配纯 CPU 自动跳过常驻 OCR 预热（按需启动并空闲 60s 回收），高/中配照常预热
 					if (activeProfile == null || !activeProfile.SkipStartupOcrPrewarm)
 					{
 						Task unusedOcrWarmup = Task.Delay(2000, closing.Token).ContinueWith(delegate(Task t)
@@ -324,11 +326,6 @@ namespace AiDesk
 								MinerU.PrewarmOcrServerInBackground(root);
 							}
 						}, TaskScheduler.Default);
-					}
-					// v3.1.2: 纯 CPU 且内存允许时若尚未安装 0.6B 加速包且用户未关闭过提示，主动友好提示一键开启 2倍速加速
-					if (llama.IsCpuMode && !llama.HasDraftModel && (activeProfile == null || activeProfile.AllowDraftModel))
-					{
-						Task unusedDraftTip = PromptDraftTurboOnCpuStartupAsync();
 					}
 				}
 				catch (Exception ex)
@@ -340,6 +337,7 @@ namespace AiDesk
 					busy = false;
 					SetBusy(false);
 					UpdateSendState();
+					UpdateContextMeter();
 				}
 			};
 			using (Graphics g = CreateGraphics())
@@ -395,9 +393,8 @@ namespace AiDesk
 			Panel header = new Panel
 			{
 				Dock = DockStyle.Top,
-				Height = S(50),
-				BackColor = HeaderColor,
-				Padding = new Padding(S(16), S(8), S(16), S(8))
+				Height = S(60),
+				BackColor = HeaderColor
 			};
 			header.Paint += delegate(object s, PaintEventArgs e)
 			{
@@ -408,60 +405,60 @@ namespace AiDesk
 			};
 			titleLabel = new Label
 			{
-				Text = "离线 AI 助手",
+				Text = "AiDesk",
 				AutoSize = true,
-				Font = new Font(Font.FontFamily, 11.5f, FontStyle.Bold),
-				ForeColor = TextColor,
-				Location = new Point(S(14), S(11))
+				Font = new Font("Segoe UI", 15f, FontStyle.Bold),
+				ForeColor = TextColor
 			};
 			modelLabel = new Label
 			{
-				AutoSize = true,
+				AutoEllipsis = true,
+				TextAlign = ContentAlignment.MiddleLeft,
 				ForeColor = MutedColor,
-				Location = new Point(S(150), S(15)),
-				Text = config.CodeModelName + " · v" + Updater.CurrentVersion + " 极速离线"
+				Text = config.CodeModelName + " · v" + Updater.CurrentVersion
 			};
 			sessionSelector = new ComboBox
 			{
-				Width = S(186),
-				Height = S(28),
+				DropDownWidth = S(320),
 				DropDownStyle = ComboBoxStyle.DropDownList,
-				Anchor = AnchorStyles.Top | AnchorStyles.Right,
 				AccessibleName = "历史会话"
 			};
 			sessionSelector.SelectedIndexChanged += OnSessionSelected;
-			kbButton = MakeFlatButton("知识库", 70, OnKnowledgeBaseMenu);
-			kbButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-			updateButton = MakeFlatButton("更新", 56, OnCheckUpdate);
-			updateButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-			exportButton = MakeFlatButton("导出", 60, OnExportMarkdown);
-			exportButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-			newChatButton = MakeFlatButton("新对话", 74, OnNewChat);
-			newChatButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+			Button searchButton = MakeFlatButton("搜历史", 68, delegate { OpenHistorySearchDialog(); });
+			searchButton.AccessibleName = "搜索历史对话 Ctrl+F";
+			kbButton = MakeFlatButton("知识库", 100, OnKnowledgeBaseMenu);
+			updateButton = MakeFlatButton("更新", 64, OnCheckUpdate);
+			exportButton = MakeFlatButton("导出", 58, OnExportMarkdown);
+			newChatButton = MakeFlatButton("新对话", 80, OnNewChat);
+			newChatButton.ForeColor = AccentColor;
+			newChatButton.FlatAppearance.BorderSize = 1;
+			newChatButton.FlatAppearance.BorderColor = AccentColor;
 			header.Controls.Add(titleLabel);
 			header.Controls.Add(modelLabel);
 			header.Controls.Add(sessionSelector);
+			header.Controls.Add(searchButton);
 			header.Controls.Add(kbButton);
-			header.Controls.Add(updateButton);
 			header.Controls.Add(exportButton);
+			header.Controls.Add(updateButton);
 			header.Controls.Add(newChatButton);
 			Action layoutHeader = delegate
 			{
-				titleLabel.Left = S(14);
-				titleLabel.Top = Math.Max(4, (header.Height - titleLabel.Height) / 2);
-				modelLabel.Left = titleLabel.Right + S(12);
-				modelLabel.Top = Math.Max(4, (header.Height - modelLabel.Height) / 2 + S(1));
-				newChatButton.Left = header.ClientSize.Width - newChatButton.Width - S(14);
-				exportButton.Left = newChatButton.Left - exportButton.Width - S(6);
-				updateButton.Left = exportButton.Left - updateButton.Width - S(6);
-				kbButton.Left = updateButton.Left - kbButton.Width - S(6);
-				sessionSelector.Left = kbButton.Left - sessionSelector.Width - S(8);
-				newChatButton.Top = Math.Max(4, (header.Height - newChatButton.Height) / 2);
-				exportButton.Top = Math.Max(4, (header.Height - exportButton.Height) / 2);
-				updateButton.Top = Math.Max(4, (header.Height - updateButton.Height) / 2);
-				kbButton.Top = Math.Max(4, (header.Height - kbButton.Height) / 2);
-				sessionSelector.Top = Math.Max(4, (header.Height - sessionSelector.Height) / 2);
-				modelLabel.Visible = sessionSelector.Left - modelLabel.Left > S(140);
+				titleLabel.Left = S(20);
+				int right = header.ClientSize.Width - S(20);
+				foreach (Button action in new[] { newChatButton, updateButton, exportButton, kbButton, searchButton })
+				{
+					action.Left = right - action.Width;
+					right = action.Left - S(4);
+				}
+				int start = titleLabel.Right + S(12);
+				sessionSelector.Width = Math.Max(S(120), Math.Min(S(280), right - start - S(152)));
+				sessionSelector.Left = right - sessionSelector.Width - S(4);
+				modelLabel.SetBounds(start, 0, Math.Max(0, sessionSelector.Left - start - S(8)), header.Height);
+				modelLabel.Visible = modelLabel.Width >= S(80);
+				foreach (Control ctrl in header.Controls)
+				{
+					ctrl.Top = (header.Height - ctrl.Height) / 2;
+				}
 			};
 			UpdateKbButtonLabel();
 			header.Resize += delegate { layoutHeader(); };
@@ -472,7 +469,7 @@ namespace AiDesk
 				Dock = DockStyle.Bottom,
 				Height = S(152),
 				BackColor = HeaderColor,
-				Padding = new Padding(S(12), S(8), S(12), S(8))
+				Padding = new Padding(S(20), S(10), S(20), S(6))
 			};
 			footer.Paint += delegate(object s, PaintEventArgs e)
 			{
@@ -503,7 +500,7 @@ namespace AiDesk
 				TextAlign = ContentAlignment.MiddleCenter,
 				Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold),
 				ForeColor = AccentColor,
-				BackColor = Color.FromArgb(234, 242, 255),
+				BackColor = Color.FromArgb(222, 240, 235),
 				Margin = new Padding(0, 0, S(6), 0)
 			};
 			attachmentList = new ComboBox
@@ -519,10 +516,15 @@ namespace AiDesk
 			};
 			previewAttachmentButton = MakeFlatButton("预览附件", 84, OnPreviewAttachment);
 			previewAttachmentButton.Dock = DockStyle.Right;
-			previewAttachmentButton.Height = S(28);
+			removeAttachmentButton = MakeFlatButton("移除", 56, OnRemoveAttachment);
+			removeAttachmentButton.Dock = DockStyle.Right;
+			clearAttachmentsButton = MakeFlatButton("清空", 56, OnClearAttachments);
+			clearAttachmentsButton.Dock = DockStyle.Right;
 			attachTopRow.Controls.Add(attachmentList);
 			attachTopRow.Controls.Add(attachmentCountLabel);
 			attachTopRow.Controls.Add(previewAttachmentButton);
+			attachTopRow.Controls.Add(removeAttachmentButton);
+			attachTopRow.Controls.Add(clearAttachmentsButton);
 			attachmentEditor = new TextBox
 			{
 				Dock = DockStyle.Fill,
@@ -546,52 +548,41 @@ namespace AiDesk
 			attachmentBar.Controls.Add(attachmentEditor);
 			attachmentBar.Controls.Add(attachTopRow);
 
-			TableLayoutPanel toolbar = new TableLayoutPanel
+			captureButton = MakeFlatButton("截图", 56, OnCaptureScreen);
+			captureButton.AccessibleName = "截图 Alt+Q";
+			attachButton = MakeFlatButton("添加文件", 76, OnAttach);
+			attachButton.EnabledChanged += delegate
 			{
-				Dock = DockStyle.Bottom,
-				Height = S(38),
-				ColumnCount = 13,
-				Padding = new Padding(0, S(2), 0, 0),
-				Margin = new Padding(0)
+				if (dropButton != null && !dropButton.IsDisposed)
+				{
+					dropButton.Enabled = attachButton.Enabled;
+				}
 			};
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 截图
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 添加文件
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 添加项目
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 移除
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 清空
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 模板
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f)); // 弹性留白
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 撤销修改
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 预览结果
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 重答
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 停止
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 发送
-			toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // 重试
-
-			captureButton = MakeFlatButton("截图", 50, OnCaptureScreen);
-			attachButton = MakeFlatButton("添加文件", 70, OnAttach);
-			projectButton = MakeFlatButton("添加项目", 70, OnProject);
-			removeAttachmentButton = MakeFlatButton("移除", 46, OnRemoveAttachment);
-			clearAttachmentsButton = MakeFlatButton("清空", 46, OnClearAttachments);
-			undoOfficeButton = MakeFlatButton("撤销修改", 70, OnUndoOffice);
-			undoOfficeButton.Enabled = false;
-			previewResultButton = MakeFlatButton("预览结果", 70, OnPreviewGenerated);
-			previewResultButton.Enabled = false;
-			regenerateButton = MakeFlatButton("重答", 48, OnRegenerate);
-			stopButton = MakeFlatButton("停止", 48, OnStop);
-			stopButton.Enabled = false;
-			sendButton = MakeFlatButton("发送", 62, OnSend);
+			projectButton = MakeFlatButton("添加项目", 76, OnProject);
+			undoOfficeButton = MakeFlatButton("撤销修改", 76, OnUndoOffice);
+			previewResultButton = MakeFlatButton("预览结果", 76, OnPreviewGenerated);
+			regenerateButton = MakeFlatButton("重答", 54, OnRegenerate);
+			stopButton = MakeFlatButton("停止", 80, OnStop);
+			stopButton.ForeColor = Color.FromArgb(160, 53, 41);
+			stopButton.BackColor = Color.FromArgb(255, 237, 232);
+			sendButton = MakeFlatButton("发送", 80, OnSend);
 			sendButton.BackColor = AccentColor;
 			sendButton.ForeColor = Color.White;
-			sendButton.FlatAppearance.BorderSize = 0;
-			retryButton = MakeFlatButton("重试", 48, OnRetry);
+			sendButton.FlatAppearance.MouseOverBackColor = Color.FromArgb(0, 88, 79);
+			sendButton.FlatAppearance.MouseDownBackColor = Color.FromArgb(0, 71, 64);
+			stopButton.EnabledChanged += delegate { sendButton.Visible = !stopButton.Enabled; };
+			foreach (Button action in new[] { undoOfficeButton, previewResultButton, regenerateButton, stopButton })
+			{
+				action.EnabledChanged += delegate { action.Visible = action.Enabled; };
+				action.Enabled = false;
+			}
+			retryButton = MakeFlatButton("重试", 54, OnRetry);
 			retryButton.Visible = false;
 
 			promptTemplate = new ComboBox
 			{
-				Width = S(104),
-				Height = S(30),
-				Margin = new Padding(0, S(3), S(4), 0),
+				Width = S(116),
+				Margin = new Padding(0, S(5), 0, 0),
 				DropDownStyle = ComboBoxStyle.DropDownList,
 				AccessibleName = "提问模板"
 			};
@@ -599,18 +590,21 @@ namespace AiDesk
 			promptTemplate.SelectedIndex = 0;
 			promptTemplate.SelectedIndexChanged += OnTemplate;
 
-			toolbar.Controls.Add(captureButton, 0, 0);
-			toolbar.Controls.Add(attachButton, 1, 0);
-			toolbar.Controls.Add(projectButton, 2, 0);
-			toolbar.Controls.Add(removeAttachmentButton, 3, 0);
-			toolbar.Controls.Add(clearAttachmentsButton, 4, 0);
-			toolbar.Controls.Add(promptTemplate, 5, 0);
-			toolbar.Controls.Add(undoOfficeButton, 7, 0);
-			toolbar.Controls.Add(previewResultButton, 8, 0);
-			toolbar.Controls.Add(regenerateButton, 9, 0);
-			toolbar.Controls.Add(stopButton, 10, 0);
-			toolbar.Controls.Add(sendButton, 11, 0);
-			toolbar.Controls.Add(retryButton, 12, 0);
+			// 空列吸收剩余宽度，发送和停止始终位于同一个位置。
+			Control[] tools = { captureButton, attachButton, projectButton, promptTemplate, null,
+				undoOfficeButton, previewResultButton, regenerateButton, retryButton, stopButton, sendButton };
+			TableLayoutPanel toolbar = new TableLayoutPanel
+			{
+				Dock = DockStyle.Bottom,
+				Height = S(42),
+				ColumnCount = tools.Length,
+				Padding = new Padding(0, S(6), 0, 0)
+			};
+			for (int i = 0; i < tools.Length; i++)
+			{
+				toolbar.ColumnStyles.Add(tools[i] == null ? new ColumnStyle(SizeType.Percent, 100f) : new ColumnStyle(SizeType.AutoSize));
+				if (tools[i] != null) toolbar.Controls.Add(tools[i], i, 0);
+			}
 
 			Panel statusPanel = new Panel
 			{
@@ -644,17 +638,17 @@ namespace AiDesk
 			{
 				Dock = DockStyle.Fill,
 				Padding = new Padding(1),
-				BackColor = Color.FromArgb(249, 250, 252)
+				BackColor = PageColor
 			};
 			inputBorder.Paint += delegate(object s, PaintEventArgs e)
 			{
-				ControlPaint.DrawBorder(e.Graphics, inputBorder.ClientRectangle, BorderColor, ButtonBorderStyle.Solid);
+				ControlPaint.DrawBorder(e.Graphics, inputBorder.ClientRectangle, input.Focused ? AccentColor : BorderColor, ButtonBorderStyle.Solid);
 			};
 			Panel inputInner = new Panel
 			{
 				Dock = DockStyle.Fill,
-				Padding = new Padding(10, 7, 10, 6),
-				BackColor = Color.FromArgb(249, 250, 252)
+				Padding = new Padding(S(12), S(8), S(12), S(8)),
+				BackColor = PageColor
 			};
 			input = new TextBox
 			{
@@ -663,19 +657,19 @@ namespace AiDesk
 				AcceptsReturn = true,
 				ScrollBars = ScrollBars.Vertical,
 				BorderStyle = BorderStyle.None,
-				Font = new Font("Microsoft YaHei UI", 10f),
-				BackColor = Color.FromArgb(249, 250, 252),
+				Font = new Font("Microsoft YaHei UI", 10.5f),
+				BackColor = PageColor,
 				ForeColor = TextColor,
 				AccessibleName = "聊天输入"
 			};
 			inputPlaceholder = new Label
 			{
-				Text = "输入问题（Enter 发送 / Shift+Enter 换行），支持直接拖拽或 Ctrl+V 粘贴截图、Word、PDF、代码…",
+				Text = "输入问题或粘贴截图",
 				AutoSize = false,
 				Dock = DockStyle.Fill,
 				Font = new Font("Microsoft YaHei UI", 9.5f),
-				ForeColor = Color.FromArgb(148, 155, 166),
-				BackColor = Color.FromArgb(249, 250, 252),
+				ForeColor = MutedColor,
+				BackColor = PageColor,
 				Cursor = Cursors.IBeam
 			};
 			inputPlaceholder.Click += delegate
@@ -683,9 +677,11 @@ namespace AiDesk
 				input.Focus();
 			};
 			input.KeyDown += OnInputKeyDown;
+			input.GotFocus += delegate { inputPlaceholder.Hide(); inputBorder.Invalidate(); };
+			input.LostFocus += delegate { inputPlaceholder.Visible = input.TextLength == 0; inputBorder.Invalidate(); };
 			input.TextChanged += delegate
 			{
-				inputPlaceholder.Visible = input.TextLength == 0;
+				inputPlaceholder.Visible = !input.Focused && input.TextLength == 0;
 				UpdateSendState();
 				UpdateContextMeter();
 			};
@@ -700,10 +696,10 @@ namespace AiDesk
 				Padding = new Padding(0, 4, 0, 0)
 			};
 			middlePanel.Controls.Add(inputBorder);
-			middlePanel.Controls.Add(statusPanel);
 
 			footer.Controls.Add(middlePanel);
 			footer.Controls.Add(toolbar);
+			footer.Controls.Add(statusPanel);
 			footer.Controls.Add(attachmentBar);
 			footer.Resize += delegate
 			{
@@ -715,13 +711,13 @@ namespace AiDesk
 				Dock = DockStyle.Fill,
 				AutoScroll = true,
 				BackColor = PageColor,
-				Padding = new Padding(14, 8, 14, 8)
+				Padding = new Padding(S(20), S(12), S(20), S(12))
 			};
 			messageList = new Panel
 			{
 				Dock = DockStyle.None,
 				AutoSize = false,
-				Location = new Point(14, 8),
+				Location = new Point(messageHost.Padding.Left, messageHost.Padding.Top),
 				Width = 600,
 				Height = 1,
 				BackColor = PageColor,
@@ -752,7 +748,7 @@ namespace AiDesk
 
 			scrollBottomButton = new Button
 			{
-				Text = "↓ 回到底部",
+				Text = "回到底部",
 				Width = S(104),
 				Height = S(32),
 				FlatStyle = FlatStyle.Flat,
@@ -879,15 +875,18 @@ namespace AiDesk
 		{
 			Button button = new Button();
 			button.Text = text;
-			int measured = TextRenderer.MeasureText(text, Font).Width + S(20);
+			int measured = TextRenderer.MeasureText(text, Font).Width + S(16);
 			button.Width = Math.Max(S(width), measured);
-			button.Height = S(32);
+			button.Height = S(34);
 			button.Padding = new Padding(0);
 			button.FlatStyle = FlatStyle.Flat;
 			button.BackColor = HeaderColor;
 			button.ForeColor = TextColor;
-			button.Margin = new Padding(0, 0, S(6), 0);
-			button.FlatAppearance.BorderColor = BorderColor;
+			button.Margin = new Padding(0, 0, S(3), 0);
+			button.Cursor = Cursors.Hand;
+			button.FlatAppearance.BorderSize = 0;
+			button.FlatAppearance.MouseOverBackColor = Color.FromArgb(225, 237, 234);
+			button.FlatAppearance.MouseDownBackColor = Color.FromArgb(204, 225, 220);
 			button.Click += onClick;
 			return button;
 		}
@@ -1005,15 +1004,9 @@ namespace AiDesk
 
 		private void RemoveEmptyStateIfPresent()
 		{
-			for (int i = messageList.Controls.Count - 1; i >= 0; i--)
-			{
-				if (messageList.Controls[i] is Label)
-				{
-					Control ctrl = messageList.Controls[i];
-					messageList.Controls.RemoveAt(i);
-					ctrl.Dispose();
-				}
-			}
+			if (dropButton == null) return;
+			dropButton.Dispose();
+			dropButton = null;
 		}
 
 		private void LoadConversation(string mode)
@@ -1026,13 +1019,29 @@ namespace AiDesk
 
 		private void AddEmptyState()
 		{
-			messageList.Controls.Add(new Label
+			dropButton = MakeFlatButton("拖入文件，或点击添加", 224, OnAttach);
+			dropButton.Enabled = attachButton.Enabled;
+			dropButton.Height = S(94);
+			dropButton.TextAlign = ContentAlignment.BottomCenter;
+			dropButton.Padding = new Padding(0, 0, 0, S(10));
+			dropButton.BackColor = PageColor;
+			dropButton.ForeColor = MutedColor;
+			dropButton.Paint += delegate(object sender, PaintEventArgs e)
 			{
-				Text = "直接提问，或拖入 / 粘贴 / 截图题目、Word、PDF、代码文件，即刻离线作答。",
-				AutoSize = true,
-				ForeColor = MutedColor,
-				Margin = new Padding(4, 20, 4, 20)
-			});
+				Graphics g = e.Graphics;
+				g.SmoothingMode = SmoothingMode.AntiAlias;
+				g.TranslateTransform(dropButton.Width / 2f - S(15), S(12));
+				g.ScaleTransform(dpiScale, dpiScale);
+				using (Pen pen = new Pen(dropButton.Enabled ? AccentColor : BorderColor, 1.8f))
+				{
+					pen.LineJoin = LineJoin.Round;
+					g.DrawPolygon(pen, new Point[] { new Point(0, 0), new Point(20, 0), new Point(30, 10), new Point(30, 38), new Point(0, 38) });
+					g.DrawLines(pen, new Point[] { new Point(20, 0), new Point(20, 10), new Point(30, 10) });
+					g.DrawLine(pen, 9, 22, 21, 22);
+					g.DrawLine(pen, 15, 16, 15, 28);
+				}
+			};
+			messageList.Controls.Add(dropButton);
 		}
 
 		private int ComputeBubbleWidth()
@@ -1075,6 +1084,13 @@ namespace AiDesk
 				for (int i = 0; i < messageList.Controls.Count; i++)
 				{
 					Control ctrl = messageList.Controls[i];
+					if (ctrl == dropButton)
+					{
+						y = Math.Max(0, (messageHost.ClientSize.Height - messageHost.Padding.Vertical - ctrl.Height) / 2);
+						ctrl.Location = new Point((w - ctrl.Width) / 2, y);
+						y += ctrl.Height;
+						continue;
+					}
 					if (ctrl.Location.X != 0 || ctrl.Location.Y != y)
 					{
 						ctrl.Location = new Point(0, y);
@@ -1140,7 +1156,7 @@ namespace AiDesk
 				{
 					view.SetWidth(num);
 				}
-				else
+				else if (control != dropButton)
 				{
 					control.Width = num;
 				}
@@ -1463,6 +1479,7 @@ namespace AiDesk
 			{
 				return;
 			}
+			lastUserInput = lastUser.Content ?? "";
 			string prompt = lastUser.Content + (string.IsNullOrWhiteSpace(lastUser.Attachment) ? "" : ("\r\n" + lastUser.Attachment));
 			await RunModelTurnAsync(prompt, !string.IsNullOrWhiteSpace(lastUser.Attachment), null, null);
 		}
@@ -1502,6 +1519,32 @@ namespace AiDesk
 			}
 		}
 
+		private void RefreshModelBadge()
+		{
+			if (modelLabel == null || modelLabel.IsDisposed || llama == null)
+			{
+				return;
+			}
+			string modelText = llama.ActiveModelName;
+			string backend = llama.ActiveBackend;
+			modelLabel.Text = string.IsNullOrWhiteSpace(backend)
+				? (modelText + " · v" + Updater.CurrentVersion)
+				: (modelText + " · " + backend + " · v" + Updater.CurrentVersion);
+		}
+
+		private int GetEffectiveBudget(out int effectiveCtx, out int effectiveMaxOut)
+		{
+			bool isCpu = llama != null && llama.IsCpuMode;
+			int activeCtx = (llama != null && llama.ActiveContextSize > 0) ? llama.ActiveContextSize : config.ContextSize;
+			if (isCpu && llama != null && llama.ActiveProfile != null)
+			{
+				activeCtx = Math.Min(activeCtx, llama.ActiveProfile.MaxContextSize);
+			}
+			effectiveCtx = Math.Max(2048, Math.Min(config.ContextSize, activeCtx));
+			effectiveMaxOut = PromptComposer.EffectiveMaxTokens(effectiveCtx, config.MaxTokens, isCpu);
+			return PromptComposer.RequestCharacterBudget(effectiveCtx, effectiveMaxOut);
+		}
+
 		private void UpdateContextMeter()
 		{
 			if (contextMeterLabel == null)
@@ -1519,7 +1562,9 @@ namespace AiDesk
 			int budget = PromptComposer.MaxContextCharacters;
 			try
 			{
-				budget = PromptComposer.RequestCharacterBudget(config.ContextSize, config.MaxTokens);
+				int ctx;
+				int maxOut;
+				budget = GetEffectiveBudget(out ctx, out maxOut);
 			}
 			catch
 			{
@@ -1937,39 +1982,43 @@ namespace AiDesk
 					if (autoFollowScroll) ScrollToBottom();
 					ConversationStore.SaveBackground(root, conversation);
 					RefreshSessionSelector(conversation.Id);
-					SetStatus("就绪 · 0ms 本地直通（零模型推理耗时）");
+					SetStatus("就绪 · 本地直通计算");
 					return;
 				}
 				SetStatus((llama.ActiveMode == "code") ? "正在回答..." : ("正在加载" + config.CodeModelName + "..."));
 				await llama.EnsureRunningAsync("code", requestCancellation.Token);
+				RefreshModelBadge();
 				UserIntent turnIntent = PromptComposer.ClassifyIntent(hasAttachment, prompt);
-				// v2.6.0: 锁定不可变固定 System Prompt，最大化 llama-server KV Cache 前缀命中率（纯 CPU 多轮追问免重算）
+				// v2.6.0: 锁定不可变固定 System Prompt，最大化 llama-server KV Cache 前缀命中率
 				conversationSystemPrompt = PromptComposer.FixedBaseSystemInstruction();
-				int effectiveCtx = llama.IsCpuMode ? Math.Min(config.ContextSize, 6144) : config.ContextSize;
-				int effectiveMaxOut = llama.IsCpuMode ? Math.Min(config.MaxTokens, 2560) : config.MaxTokens;
+				int effectiveCtx;
+				int effectiveMaxOut;
+				int budget = GetEffectiveBudget(out effectiveCtx, out effectiveMaxOut);
 				chat.MaxTokensOverride = effectiveMaxOut;
-				int budget = PromptComposer.RequestCharacterBudget(effectiveCtx, effectiveMaxOut);
 				string effectivePrompt = prompt;
 				string turnGuidance = PromptComposer.BuildTurnGuidance(hasAttachment, prompt);
 				if (!string.IsNullOrWhiteSpace(turnGuidance))
 				{
 					effectivePrompt = turnGuidance + "\r\n\r\n" + effectivePrompt;
 				}
-				// P2: 超长内容自动降维为本地混合 RAG 召回，永不因超长报错崩溃
+				// v4.0: 超长附件走纯内存召回（零临时磁盘目录、不混入内置手册）
 				if (effectivePrompt.Length + 100 > budget)
 				{
-					KnowledgeBase tempKb = new KnowledgeBase(Path.Combine(Path.GetTempPath(), "AiDeskTempKb_" + Guid.NewGuid().ToString("N").Substring(0, 6)));
-					string questionHead = !string.IsNullOrWhiteSpace(lastUserInput) ? lastUserInput : effectivePrompt.Substring(0, Math.Min(300, effectivePrompt.Length));
-					tempKb.IndexText("超长附件内容", effectivePrompt);
-					string recalled = tempKb.BuildRagContextBlock(questionHead, 8, Math.Max(3000, budget - 1500));
-					tempKb.Clear();
+					string questionHead = !string.IsNullOrWhiteSpace(lastUserInput) ? lastUserInput.Trim() : prompt.Substring(0, Math.Min(300, prompt.Length)).Trim();
+					string prefix = string.IsNullOrWhiteSpace(turnGuidance) ? questionHead : (turnGuidance + "\r\n\r\n" + questionHead);
+					int materialStart = prompt.IndexOf("\r\n\r\n--- ", StringComparison.Ordinal);
+					string materialBody = (materialStart >= 0) ? prompt.Substring(materialStart + 4) : prompt;
+					int recallBudget = Math.Max(256, budget - prefix.Length - 120);
+					string recalled = KnowledgeBase.RecallAttachment(materialBody, questionHead, recallBudget);
 					if (!string.IsNullOrWhiteSpace(recalled))
 					{
-						effectivePrompt = questionHead + "\r\n\r\n" + recalled;
+						effectivePrompt = prefix + "\r\n\r\n" + recalled;
 					}
 					else
 					{
-						effectivePrompt = effectivePrompt.Substring(0, Math.Max(1000, budget - 200));
+						int excerptCap = Math.Max(256, recallBudget - 40);
+						string excerpt = (materialBody.Length > excerptCap) ? materialBody.Substring(0, excerptCap) : materialBody;
+						effectivePrompt = prefix + "\r\n\r\n[附件内容超出上下文预算，以下为节选部分]\r\n" + excerpt;
 					}
 				}
 				// C2: 自动注入报错堆栈精准切片（±25行 + 高频诊断提示）与项目 RepoMap 骨架地图
@@ -2160,7 +2209,7 @@ namespace AiDesk
 				processedAnswer = codeOutcome.CleanedResponse;
 				string prevErrFp = codeOutcome.ErrorFingerprint;
 				int maxCodeHeal = llama.IsCpuMode ? 1 : 3;
-				for (int codeHeal = 1; codeHeal <= maxCodeHeal && codeOutcome.Errors.Count > 0; codeHeal++)
+				for (int codeHeal = 1; codeHeal <= maxCodeHeal && codeOutcome.Errors.Count > 0 && !codeOutcome.VerificationSkipped; codeHeal++)
 				{
 					SetStatus(string.Format("沙箱检测到代码报错，正在自动诊断与自愈修复（第 {0}/{1} 轮）...", codeHeal + 1, maxCodeHeal + 1));
 					string errSummary = string.Join("\r\n", codeOutcome.Errors.ToArray());
@@ -2182,12 +2231,16 @@ namespace AiDesk
 					prevErrFp = codeOutcome.ErrorFingerprint;
 					answer = codeRetryAnswer;
 					codeOutcome = CodeAgent.ProcessModelCodeActions(root, codeRetryAnswer, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
-					if (codeOutcome.Errors.Count == 0)
+					if (codeOutcome.VerificationPassed)
 					{
-						processedAnswer = codeOutcome.CleanedResponse + "\r\n\r\n[修复] *（已通过沙箱第 " + (codeHeal + 1) + " 轮自动诊断与自愈修复，ExitCode=0）*";
+						processedAnswer = codeOutcome.CleanedResponse + "\r\n\r\n[修复] *（已通过沙箱第 " + (codeHeal + 1) + " 轮自动诊断与验证，ExitCode=0）*";
 						break;
 					}
 					processedAnswer = codeOutcome.CleanedResponse;
+					if (codeOutcome.VerificationSkipped || codeOutcome.TouchedFiles.Count == 0)
+					{
+						break;
+					}
 				}
 				processedAnswer = CodeAgent.StripResidualActionTags(processedAnswer).Trim();
 				if (stats != null && stats.TruncatedByLoopGuard)
@@ -2349,7 +2402,7 @@ namespace AiDesk
 			{
 				UpdateSendState();
 			}
-			stopButton.Enabled = value;
+			stopButton.Enabled = value && requestCancellation != null;
 			captureButton.Enabled = !value;
 			attachButton.Enabled = !value;
 			projectButton.Enabled = !value;
@@ -2588,44 +2641,6 @@ namespace AiDesk
 			}
 		}
 
-		private async Task PromptDraftTurboOnCpuStartupAsync()
-		{
-			try
-			{
-				string dismissPath = Path.Combine(root, "data", "draft_prompt.dismissed");
-				if (File.Exists(dismissPath)) return;
-				await Task.Delay(1500, closing.Token);
-				if (IsDisposed || busy || llama == null || !llama.IsCpuMode || llama.HasDraftModel) return;
-
-				DialogResult dr = MessageBox.Show(
-					this,
-					"检测到当前电脑处于【纯 CPU 模式】运行。\r\n\r\n" +
-					"推荐一键下载官方 0.6B 投机解码加速包（约 378 MB，8 线程高速下载）：\r\n" +
-					"• 纯 CPU 写代码与问答速度可无损提升 1.8x–2.5x\r\n" +
-					"• 回答质量与原生 4B 模型 100% 一致，异常时自动回退原生 4B\r\n\r\n" +
-					"是否立即下载并开启？\r\n（点击“否”后续不再自动弹窗，可随时在右上角“知识库”菜单开启）",
-					"推荐开启纯 CPU 2倍速无损加速",
-					MessageBoxButtons.YesNo,
-					MessageBoxIcon.Information);
-				if (dr == DialogResult.Yes && !IsDisposed)
-				{
-					await HandleDraftTurboToggleAsync(false);
-				}
-				else
-				{
-					try
-					{
-						Directory.CreateDirectory(Path.Combine(root, "data"));
-						File.WriteAllText(dismissPath, DateTime.Now.ToString("s"), Encoding.UTF8);
-					}
-					catch { }
-				}
-			}
-			catch
-			{
-			}
-		}
-
 		private async Task HandleDraftTurboToggleAsync(bool askConfirm)
 		{
 			if (busy || (llama != null && llama.IsLoading))
@@ -2764,30 +2779,6 @@ namespace AiDesk
 			busy = false;
 			SetBusy(false);
 			UpdateSendState();
-		}
-
-		private async Task CheckUpdateSilentlyOnStartupAsync()
-		{
-			try
-			{
-				await Task.Delay(3000);
-				if (IsDisposed) return;
-				UpdateCheckResult res = await Task.Run(delegate { return Updater.CheckForUpdate(); });
-				if (IsDisposed || res == null || !string.IsNullOrEmpty(res.Error) || !res.HasUpdate)
-				{
-					return;
-				}
-				// v2.6.0: 启动静默检查绝不弹窗阻塞或打断模型加载，仅高亮右上角“有新版”按钮供用户随时点击
-				if (updateButton != null && !updateButton.IsDisposed)
-				{
-					updateButton.Text = "有新版";
-					updateButton.BackColor = Color.FromArgb(255, 244, 214);
-					updateButton.ForeColor = Color.FromArgb(166, 94, 0);
-				}
-			}
-			catch
-			{
-			}
 		}
 
 		private async void OnCheckUpdate(object sender, EventArgs e)

@@ -208,7 +208,7 @@ namespace AiDesk
 			{
 				ToolExecutionResult r = ExecuteDateTime(new Dictionary<string, object>());
 				sw.Stop();
-				return string.Format("⚡ **极速本地直通 ({0}ms · 100% 精确)**\r\n\r\n{1}", sw.ElapsedMilliseconds, r.Output);
+				return string.Format("**本地处理 · {0} ms**\r\n\r\n{1}", sw.ElapsedMilliseconds, r.Output);
 			}
 
 			// 2. 直接系统体检 / 待办查看
@@ -216,13 +216,13 @@ namespace AiDesk
 			{
 				ToolExecutionResult r = ExecuteSystemInfo();
 				sw.Stop();
-				return string.Format("⚡ **极速本地直通 ({0}ms · 100% 精确)**\r\n\r\n```\r\n{1}\r\n```", sw.ElapsedMilliseconds, r.Output);
+				return string.Format("**本地处理 · {0} ms**\r\n\r\n```\r\n{1}\r\n```", sw.ElapsedMilliseconds, r.Output);
 			}
 			if (Regex.IsMatch(p, @"^(?:查看待办|待办清单|我的待办|列出待办)[？\?！!。]*$"))
 			{
 				ToolExecutionResult r = ExecuteTodoNote(appRoot, new Dictionary<string, object> { { "op", "list" } });
 				sw.Stop();
-				return string.Format("⚡ **极速本地直通 ({0}ms · 100% 精确)**\r\n\r\n{1}", sw.ElapsedMilliseconds, r.Output);
+				return string.Format("**本地处理 · {0} ms**\r\n\r\n{1}", sw.ElapsedMilliseconds, r.Output);
 			}
 
 			// 3. 单位或进制直接换算（例如 "255 转 十六进制" / "100 c 转 f" / "1024 mb 转 gb"）
@@ -239,7 +239,7 @@ namespace AiDesk
 					{
 						ToolExecutionResult r = ExecuteUnitConvert(new Dictionary<string, object> { { "value", val }, { "from", fromU }, { "to", toU } });
 						sw.Stop();
-						return string.Format("⚡ **极速本地直通 ({0}ms · 100% 精确)**\r\n\r\n`{1}`", sw.ElapsedMilliseconds, r.Output);
+						return string.Format("**本地处理 · {0} ms**\r\n\r\n`{1}`", sw.ElapsedMilliseconds, r.Output);
 					}
 					catch { }
 				}
@@ -255,7 +255,7 @@ namespace AiDesk
 					double val = SafeMathEvaluator.Evaluate(mathCandidate);
 					string valStr = Math.Abs(val - Math.Round(val)) < 1e-11 ? Math.Round(val).ToString("0", CultureInfo.InvariantCulture) : val.ToString("G15", CultureInfo.InvariantCulture);
 					sw.Stop();
-					return string.Format("⚡ **极速本地直通 ({0}ms · 100% 精确)**\r\n\r\n`{1}` = **`{2}`**", sw.ElapsedMilliseconds, mathCandidate, valStr);
+					return string.Format("**本地处理 · {0} ms**\r\n\r\n`{1}` = **`{2}`**", sw.ElapsedMilliseconds, mathCandidate, valStr);
 				}
 				catch { }
 			}

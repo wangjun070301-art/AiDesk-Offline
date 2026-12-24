@@ -19,6 +19,7 @@ namespace AiDesk
 	internal sealed class SandboxRunResult
 	{
 		public bool Passed;
+		public string SkippedReason;
 		public int ExitCode;
 		public string Stdout;
 		public string Stderr;
@@ -32,6 +33,11 @@ namespace AiDesk
 		public List<string> TouchedFiles = new List<string>();
 		public List<string> Errors = new List<string>();
 		public List<string> VerificationLogs = new List<string>();
+		public bool VerificationSkipped;
+		public bool VerificationPassed
+		{
+			get { return !VerificationSkipped && Errors.Count == 0 && VerificationLogs.Count > 0; }
+		}
 		public string ErrorFingerprint;
 	}
 
@@ -259,22 +265,7 @@ namespace AiDesk
 						Directory.CreateDirectory(Path.GetDirectoryName(outPath));
 						SaveCodeSnapshot(root, outPath);
 						File.WriteAllText(outPath, content ?? "", new UTF8Encoding(false));
-						outcome.TouchedFiles.Add(outPath);
-
-						bool shouldRun = GetBool(obj, "run", false);
-						SandboxRunResult check = VerifyCodeFile(root, outPath, shouldRun);
-						if (!check.Passed)
-						{
-							string errMsg = FormatSandboxFailure(outPath, check);
-							outcome.Errors.Add(errMsg);
-							cleaned = cleaned.Replace(m.Value, "\r\n\r\n⚠️ **代码沙箱校验未通过**：\r\n```\r\n" + errMsg + "\r\n```");
-						}
-						else
-						{
-							string log = string.IsNullOrWhiteSpace(check.Stdout) ? "语法与沙箱检查通过 (ExitCode=0)" : check.Stdout.Trim();
-							outcome.VerificationLogs.Add(Path.GetFileName(outPath) + ": " + log);
-							cleaned = cleaned.Replace(m.Value, "\r\n\r\n✅ **已生成并通过本地沙箱校验**：`" + outPath + "`\r\n```\r\n" + Truncate(log, 600) + "\r\n```");
-						}
+						cleaned = cleaned.Replace(m.Value, VerifySavedFile(root, outPath, GetBool(obj, "run", false), outcome, "已生成"));
 					}
 					else if (action == "patch_file")
 					{
@@ -322,22 +313,7 @@ namespace AiDesk
 
 						SaveCodeSnapshot(root, resolved);
 						File.WriteAllText(resolved, updated, new UTF8Encoding(false));
-						outcome.TouchedFiles.Add(resolved);
-
-						bool shouldRun = GetBool(obj, "run", false);
-						SandboxRunResult check = VerifyCodeFile(root, resolved, shouldRun);
-						if (!check.Passed)
-						{
-							string errMsg = FormatSandboxFailure(resolved, check);
-							outcome.Errors.Add(errMsg);
-							cleaned = cleaned.Replace(m.Value, "\r\n\r\n⚠️ **局部补丁已写入，但沙箱验证未通过**：\r\n```\r\n" + errMsg + "\r\n```");
-						}
-						else
-						{
-							string log = string.IsNullOrWhiteSpace(check.Stdout) ? "语法与沙箱验证通过 (ExitCode=0)" : check.Stdout.Trim();
-							outcome.VerificationLogs.Add(Path.GetFileName(resolved) + ": " + log);
-							cleaned = cleaned.Replace(m.Value, string.Format("\r\n\r\n✅ **已完成 {0} 处局部 Diff 补丁并通过沙箱校验**：`{1}`\r\n```\r\n{2}\r\n```", appliedCount, resolved, Truncate(log, 600)));
-						}
+						cleaned = cleaned.Replace(m.Value, VerifySavedFile(root, resolved, GetBool(obj, "run", false), outcome, "已完成 " + appliedCount + " 处局部补丁"));
 					}
 					else if (action == "run_code")
 					{
@@ -376,6 +352,26 @@ namespace AiDesk
 				outcome.ErrorFingerprint = string.Join("|", outcome.Errors.ToArray()).Trim();
 			}
 			return outcome;
+		}
+
+		private static string VerifySavedFile(string root, string path, bool run, CodeActionOutcome outcome, string action)
+		{
+			outcome.TouchedFiles.Add(path);
+			SandboxRunResult check = VerifyCodeFile(root, path, run);
+			if (check.SkippedReason != null)
+			{
+				outcome.VerificationSkipped = true;
+				return "\r\n\r\n" + action + " `" + path + "`。跳过校验，" + check.SkippedReason + "。";
+			}
+			if (!check.Passed)
+			{
+				string error = FormatSandboxFailure(path, check);
+				outcome.Errors.Add(error);
+				return "\r\n\r\n⚠️ **" + action + "，但本地校验未通过**\r\n```\r\n" + error + "\r\n```";
+			}
+			string log = string.IsNullOrWhiteSpace(check.Stdout) ? "校验通过 (ExitCode=0)" : check.Stdout.Trim();
+			outcome.VerificationLogs.Add(Path.GetFileName(path) + ": " + log);
+			return "\r\n\r\n✅ **" + action + "并通过本地校验** `" + path + "`\r\n```\r\n" + Truncate(log, 600) + "\r\n```";
 		}
 
 		/// <summary>
@@ -426,14 +422,10 @@ namespace AiDesk
 				string pyExe = FindBundledPython(root);
 				if (string.IsNullOrEmpty(pyExe))
 				{
-					return new SandboxRunResult { Passed = true, ExitCode = 0, Stdout = "已保存（未检测到本地 Python 解释器，跳过运行校验）" };
+					return new SandboxRunResult { SkippedReason = "未检测到本地 Python 解释器", ExitCode = -1 };
 				}
-				SandboxRunResult compileRes = RunProcessSandboxed(pyExe, "-I -B -m py_compile \"" + filePath + "\"", Path.GetDirectoryName(filePath), 10000);
-				if (!compileRes.Passed || !executePython)
-				{
-					return compileRes;
-				}
-				return RunProcessSandboxed(pyExe, "-I -B \"" + filePath + "\"", Path.GetDirectoryName(filePath), 10000);
+				string mode = executePython ? "" : "-c \"import sys; p=sys.argv[1]; compile(open(p,'rb').read(),p,'exec')\" ";
+				return RunProcessSandboxed(pyExe, "-I -B -X utf8 " + mode + "\"" + filePath + "\"", Path.GetDirectoryName(filePath), 10000);
 			}
 			if (ext == ".cs")
 			{
@@ -441,12 +433,12 @@ namespace AiDesk
 				try { csText = File.ReadAllText(filePath, Encoding.UTF8); } catch { }
 				if (IsModernCSharpSyntax(csText))
 				{
-					return new SandboxRunResult { Passed = true, ExitCode = 0, Stdout = "已保存（检测到 C# 6+ 现代语法，跳过旧版 .NET 4.0 编译器检查）" };
+					return new SandboxRunResult { SkippedReason = "旧版编译器不支持 C# 6+ 语法", ExitCode = -1 };
 				}
 				string csc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
 				if (!File.Exists(csc))
 				{
-					return new SandboxRunResult { Passed = true, ExitCode = 0, Stdout = "已保存（未找到 csc.exe）" };
+					return new SandboxRunResult { SkippedReason = "未找到 csc.exe", ExitCode = -1 };
 				}
 				string tmpDll = Path.Combine(Path.GetTempPath(), "aidesk_chk_" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".dll");
 				try
@@ -471,7 +463,7 @@ namespace AiDesk
 					return new SandboxRunResult { Passed = false, ExitCode = 1, Stderr = "JSON 语法错误：" + ex.Message };
 				}
 			}
-			return new SandboxRunResult { Passed = true, ExitCode = 0, Stdout = "文件已保存" };
+			return new SandboxRunResult { SkippedReason = "暂不支持该文件类型", ExitCode = -1 };
 		}
 
 		public static SandboxRunResult RunSnippetInSandbox(string root, string language, string code)

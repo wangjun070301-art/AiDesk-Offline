@@ -20,8 +20,8 @@ namespace AiDesk
 {
 	internal static class MinerU
 	{
-		private const string CacheVersion = "v6";
-		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V34";
+		private const string CacheVersion = "v7";
+		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V40";
 
 		private static readonly HttpClient SharedOcrHttp = new HttpClient(new HttpClientHandler { UseProxy = false })
 		{
@@ -30,6 +30,7 @@ namespace AiDesk
 
 		private static readonly object OcrServerLock = new object();
 		private static Process ocrServerProcess;
+		private static bool ocrServerReady;
 		private static ProcessJob ocrServerJob;
 		private static int ocrServerPort;
 		private static string ocrServerToken;
@@ -80,7 +81,6 @@ namespace AiDesk
 			{
 				try
 				{
-					EnsureBootstrapUpToDate(root);
 					int port;
 					string auth;
 					EnsureOcrServerRunning(root, CancellationToken.None, out port, out auth);
@@ -479,58 +479,24 @@ namespace AiDesk
 
 		private static bool EnsureOcrServerRunning(string root, CancellationToken token, out int port, out string authToken)
 		{
-			EnsureBootstrapUpToDate(root);
+			token.ThrowIfCancellationRequested();
+			Process server;
 			lock (OcrServerLock)
 			{
 				if (ocrServerProcess != null && !ocrServerProcess.HasExited)
 				{
 					port = ocrServerPort;
 					authToken = ocrServerToken;
-					return true;
+					if (ocrServerReady) return true;
 				}
-				ShutdownUnlocked();
-				string runtimeDir = Path.Combine(root, "runtime", "mineru");
-				string pythonExe = Path.Combine(runtimeDir, "python", "python.exe");
-				string bootstrap = Path.Combine(runtimeDir, "offline_bootstrap.py");
-				if (!File.Exists(pythonExe) || !File.Exists(bootstrap))
+				else if (!StartOcrServer(root, out port, out authToken))
 				{
-					port = 0;
-					authToken = null;
 					return false;
 				}
-				string workDir = Path.Combine(root, "data", "ocr-server");
-				Directory.CreateDirectory(workDir);
-				string modelsDir = Path.Combine(runtimeDir, "models");
-				string mineruConfigPath = Path.Combine(workDir, "mineru.json");
-				File.WriteAllText(mineruConfigPath, new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
-				{
-					"models-dir",
-					new Dictionary<string, object> { { "pipeline", modelsDir } }
-				} }), new UTF8Encoding(false));
-				string ftLangDir = ResolveLanguageModelDir(runtimeDir);
-				port = FindFreePort(18280);
-				authToken = GenerateToken();
-
-				ProcessStartInfo startInfo = new ProcessStartInfo();
-				startInfo.FileName = pythonExe;
-				startInfo.Arguments = Quote(bootstrap) + " --ocr-server --port " + port + " --token " + authToken;
-				ConfigurePythonEnv(startInfo, runtimeDir, workDir, ftLangDir, mineruConfigPath);
-				startInfo.RedirectStandardOutput = false;
-				startInfo.RedirectStandardError = false;
-
-				ocrServerJob = new ProcessJob();
-				ocrServerProcess = Process.Start(startInfo);
-				if (ocrServerProcess == null)
-				{
-					port = 0;
-					authToken = null;
-					return false;
-				}
-				SystemGuard.ApplyProcessGuard(ocrServerProcess, ocrServerJob, SystemGuard.DetectCurrentProfile(false), true);
-				ocrServerPort = port;
-				ocrServerToken = authToken;
+				server = ocrServerProcess;
 			}
 
+			// A prewarm and the first attachment may be waiting for the same process.
 			using (HttpClient client = new HttpClient(new HttpClientHandler { UseProxy = false }))
 			{
 				client.Timeout = TimeSpan.FromSeconds(1.5);
@@ -539,25 +505,80 @@ namespace AiDesk
 				while (DateTime.UtcNow < deadline)
 				{
 					token.ThrowIfCancellationRequested();
-					if (ocrServerProcess == null || ocrServerProcess.HasExited)
+					lock (OcrServerLock)
 					{
-						return false;
+						if (server != ocrServerProcess || server.HasExited) return false;
+						if (ocrServerReady) return true;
 					}
 					try
 					{
-						HttpResponseMessage resp = client.GetAsync("http://127.0.0.1:" + port + "/health", token).GetAwaiter().GetResult();
-						if (resp.IsSuccessStatusCode)
+						using (HttpResponseMessage resp = client.GetAsync("http://127.0.0.1:" + port + "/health", token).GetAwaiter().GetResult())
 						{
-							return true;
+							if (resp.IsSuccessStatusCode)
+							{
+								lock (OcrServerLock)
+								{
+									if (server != ocrServerProcess || server.HasExited) return false;
+									ocrServerReady = true;
+									return true;
+								}
+							}
 						}
 					}
-					catch
-					{
-					}
-					Thread.Sleep(80);
+					catch (OperationCanceledException) { token.ThrowIfCancellationRequested(); }
+					catch (HttpRequestException) { }
+					token.WaitHandle.WaitOne(80);
 				}
 			}
 			return false;
+		}
+
+		private static bool StartOcrServer(string root, out int port, out string authToken)
+		{
+			ShutdownUnlocked();
+			ocrServerReady = false;
+			EnsureBootstrapUpToDate(root);
+			string runtimeDir = Path.Combine(root, "runtime", "mineru");
+			string pythonExe = Path.Combine(runtimeDir, "python", "python.exe");
+			string bootstrap = Path.Combine(runtimeDir, "offline_bootstrap.py");
+			if (!File.Exists(pythonExe) || !File.Exists(bootstrap))
+			{
+				port = 0;
+				authToken = null;
+				return false;
+			}
+			string workDir = Path.Combine(root, "data", "ocr-server");
+			Directory.CreateDirectory(workDir);
+			string modelsDir = Path.Combine(runtimeDir, "models");
+			string mineruConfigPath = Path.Combine(workDir, "mineru.json");
+			File.WriteAllText(mineruConfigPath, new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
+			{
+				"models-dir",
+				new Dictionary<string, object> { { "pipeline", modelsDir } }
+			} }), new UTF8Encoding(false));
+			string ftLangDir = ResolveLanguageModelDir(runtimeDir);
+			port = FindFreePort(18280);
+			authToken = GenerateToken();
+
+			ProcessStartInfo startInfo = new ProcessStartInfo();
+			startInfo.FileName = pythonExe;
+			startInfo.Arguments = Quote(bootstrap) + " --ocr-server --port " + port + " --token " + authToken;
+			ConfigurePythonEnv(startInfo, runtimeDir, workDir, ftLangDir, mineruConfigPath);
+			startInfo.RedirectStandardOutput = false;
+			startInfo.RedirectStandardError = false;
+
+			ocrServerJob = new ProcessJob();
+			ocrServerProcess = Process.Start(startInfo);
+			if (ocrServerProcess == null)
+			{
+				port = 0;
+				authToken = null;
+				return false;
+			}
+			SystemGuard.ApplyProcessGuard(ocrServerProcess, ocrServerJob, SystemGuard.DetectCurrentProfile(false), true);
+			ocrServerPort = port;
+			ocrServerToken = authToken;
+			return true;
 		}
 
 		private static void ShutdownUnlocked()

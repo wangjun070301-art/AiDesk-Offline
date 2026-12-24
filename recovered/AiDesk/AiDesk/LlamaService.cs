@@ -37,6 +37,10 @@ namespace AiDesk
 
 		private string activeBackend;
 
+		private string activeModelName;
+
+		private int activeContextSize;
+
 		private bool disposed;
 
 		private volatile bool draftDisabledForSession;
@@ -46,6 +50,35 @@ namespace AiDesk
 		public ComputeProfile ActiveProfile
 		{
 			get { return activeProfile ?? SystemGuard.DetectCurrentProfile(false); }
+		}
+
+		public string ActiveModelName
+		{
+			get
+			{
+				if (!string.IsNullOrWhiteSpace(activeModelName))
+				{
+					return activeModelName;
+				}
+				return config != null ? config.CodeModelName : "代码模型";
+			}
+		}
+
+		public int ActiveContextSize
+		{
+			get
+			{
+				if (activeContextSize > 0)
+				{
+					return activeContextSize;
+				}
+				return config != null ? config.ContextSize : 8192;
+			}
+		}
+
+		internal static bool UseLightModel(ComputeProfile profile)
+		{
+			return profile != null && !profile.IsGpu && profile.Tier == HardwareTier.CpuUltraSafe;
 		}
 
 		public bool IsLoading
@@ -169,7 +202,8 @@ namespace AiDesk
 				{
 					throw new FileNotFoundException("缺少模型运行程序。", serverExe);
 				}
-				string modelPath = (string.Equals(mode, "vision", StringComparison.OrdinalIgnoreCase) ? Path.Combine(root, config.VisionModel) : Path.Combine(root, config.CodeModel));
+				bool isVision = string.Equals(mode, "vision", StringComparison.OrdinalIgnoreCase);
+				string modelPath = (isVision ? Path.Combine(root, config.VisionModel) : Path.Combine(root, config.CodeModel));
 				if (!File.Exists(modelPath))
 				{
 					throw new FileNotFoundException("模型文件不完整。", modelPath);
@@ -178,22 +212,21 @@ namespace AiDesk
 				Directory.CreateDirectory(logDir);
 				string logFile = Path.Combine(logDir, "llama.log");
 
-				StringBuilder baseArgs = new StringBuilder();
-				baseArgs.Append("--model \"").Append(modelPath).Append("\" ");
-				if (string.Equals(mode, "vision", StringComparison.OrdinalIgnoreCase))
+				StringBuilder commonArgs = new StringBuilder();
+				if (isVision)
 				{
 					string mmprojPath = Path.Combine(root, config.Mmproj);
 					if (!File.Exists(mmprojPath))
 					{
 						throw new FileNotFoundException("视觉模型文件不完整。", mmprojPath);
 					}
-					baseArgs.Append("--mmproj \"").Append(mmprojPath).Append("\" ");
-					baseArgs.Append("--no-mmproj-offload ");
-					baseArgs.Append("--image-min-tokens 1024 ");
+					commonArgs.Append("--mmproj \"").Append(mmprojPath).Append("\" ");
+					commonArgs.Append("--no-mmproj-offload ");
+					commonArgs.Append("--image-min-tokens 1024 ");
 				}
-				baseArgs.Append("--host 127.0.0.1 --port ").Append(port).Append(' ');
-				baseArgs.Append("--api-key ").Append(apiKey).Append(' ');
-				baseArgs.Append("--parallel 1 --no-webui --no-warmup --cache-prompt ");
+				commonArgs.Append("--host 127.0.0.1 --port ").Append(port).Append(' ');
+				commonArgs.Append("--api-key ").Append(apiKey).Append(' ');
+				commonArgs.Append("--parallel 1 --no-webui --no-warmup --cache-prompt ");
 
 				bool usedCache = false;
 				List<KeyValuePair<string, string>> devices;
@@ -203,7 +236,17 @@ namespace AiDesk
 				}
 				else
 				{
-					devices = DetectGpuCandidatesWithCache(serverExe, runtimeDir, out usedCache);
+					bool cacheHit = false;
+					devices = await Task.Run(delegate
+					{
+						return DetectGpuCandidatesWithCache(serverExe, runtimeDir, cancellationToken, out cacheHit);
+					}, cancellationToken).ConfigureAwait(false);
+					usedCache = cacheHit;
+				}
+				cancellationToken.ThrowIfCancellationRequested();
+				if (disposed)
+				{
+					throw new ObjectDisposedException("LlamaService");
 				}
 				if (!devices.Exists(delegate(KeyValuePair<string, string> device) { return string.IsNullOrEmpty(device.Key); }))
 				{
@@ -211,27 +254,50 @@ namespace AiDesk
 				}
 
 				string optionalDraftPath = Path.Combine(root, "models", "draft.gguf");
+				string optionalLightPath = Path.Combine(root, "models", "qwen2.5-1.5b-instruct-q4_k_m.gguf");
+				string primaryModelLabel = isVision ? config.VisionModelName : config.CodeModelName;
 				Exception lastError = null;
 
 				for (int i = 0; i < devices.Count; i++)
 				{
+					cancellationToken.ThrowIfCancellationRequested();
+					if (disposed)
+					{
+						throw new ObjectDisposedException("LlamaService");
+					}
 					KeyValuePair<string, string> device = devices[i];
 					bool isGpu = !string.IsNullOrEmpty(device.Key);
 					ComputeProfile profile = SystemGuard.DetectCurrentProfile(isGpu);
-					bool hasDraftModel = !isGpu && !draftDisabledForSession && profile.AllowDraftModel && File.Exists(optionalDraftPath);
+					bool tryLightFirst = !isGpu && !isVision && UseLightModel(profile) && File.Exists(optionalLightPath);
+					bool hasDraftModel = !isGpu && !isVision && !tryLightFirst && !draftDisabledForSession && profile.AllowDraftModel && File.Exists(optionalDraftPath);
 
-					// GPU 优先尝试 FA + KV Q8_0；纯 CPU 按硬件四档自适应防卡死策略启动
-					int maxAttempts = isGpu ? 2 : (hasDraftModel ? 2 : 1);
+					// GPU 先试 FA + KV Q8_0，失败降级兼容模式；纯 CPU 极低配存在候选轻量模型时先试轻量，失败回退 4B；常规 CPU 有草稿则先试投机，失败回退 4B
+					int maxAttempts = isGpu ? 2 : ((tryLightFirst || hasDraftModel) ? 2 : 1);
 					for (int attempt = 0; attempt < maxAttempts; attempt++)
 					{
+						cancellationToken.ThrowIfCancellationRequested();
+						if (disposed)
+						{
+							throw new ObjectDisposedException("LlamaService");
+						}
 						Stop();
 						activeMode = mode;
 						activeProfile = profile;
+						bool useLightThisAttempt = !isGpu && tryLightFirst && attempt == 0;
+						string attemptModelPath = useLightThisAttempt ? optionalLightPath : modelPath;
+						string attemptModelLabel = useLightThisAttempt ? "Qwen2.5 1.5B 轻量" : primaryModelLabel;
+						int effectiveCtx = isGpu ? config.ContextSize : Math.Min(config.ContextSize, profile.MaxContextSize);
+
+						activeModelName = attemptModelLabel;
+						activeContextSize = effectiveCtx;
 						activeBackend = isGpu ? device.Value : profile.TierLabel;
-						StringBuilder arguments = new StringBuilder(baseArgs.ToString());
+
+						StringBuilder arguments = new StringBuilder();
+						arguments.Append("--model \"").Append(attemptModelPath).Append("\" ");
+						arguments.Append(commonArgs.ToString());
 						if (isGpu)
 						{
-							arguments.Append("--ctx-size ").Append(config.ContextSize).Append(' ');
+							arguments.Append("--ctx-size ").Append(effectiveCtx).Append(' ');
 							arguments.Append("--batch-size ").Append(profile.BatchSize).Append(" --ubatch-size ").Append(profile.UbatchSize).Append(' ');
 							arguments.Append("--threads ").Append(profile.DecodeThreads).Append(' ');
 							arguments.Append("--threads-batch ").Append(profile.BatchThreads).Append(' ');
@@ -243,9 +309,8 @@ namespace AiDesk
 						}
 						else
 						{
-							int cpuCtx = Math.Min(config.ContextSize, profile.MaxContextSize);
 							arguments.Append("--device none --gpu-layers 0 ");
-							arguments.Append("--ctx-size ").Append(cpuCtx).Append(' ');
+							arguments.Append("--ctx-size ").Append(effectiveCtx).Append(' ');
 							arguments.Append("--batch-size ").Append(profile.BatchSize).Append(" --ubatch-size ").Append(profile.UbatchSize).Append(' ');
 							arguments.Append("--threads ").Append(profile.DecodeThreads).Append(' ');
 							arguments.Append("--threads-batch ").Append(profile.BatchThreads).Append(' ');
@@ -266,10 +331,12 @@ namespace AiDesk
 						}
 						catch (OperationCanceledException)
 						{
+							Stop();
 							throw;
 						}
 						catch (Exception ex)
 						{
+							Stop();
 							lastError = ex;
 							if (isGpu && usedCache)
 							{
@@ -350,9 +417,10 @@ namespace AiDesk
 			WritePidFile(Path.Combine(runDirectory, "server.pid"), process.Id);
 		}
 
-		private List<KeyValuePair<string, string>> DetectGpuCandidatesWithCache(string server, string workingDirectory, out bool fromCache)
+		private List<KeyValuePair<string, string>> DetectGpuCandidatesWithCache(string server, string workingDirectory, CancellationToken cancellationToken, out bool fromCache)
 		{
 			fromCache = false;
+			cancellationToken.ThrowIfCancellationRequested();
 			string cachePath = Path.Combine(root, "run", "gpu-devices.cache");
 			string signature = BuildBinarySignature(server);
 			try
@@ -380,7 +448,7 @@ namespace AiDesk
 			{
 			}
 
-			List<KeyValuePair<string, string>> detected = DetectGpuCandidates(server, workingDirectory);
+			List<KeyValuePair<string, string>> detected = DetectGpuCandidates(server, workingDirectory, cancellationToken);
 			try
 			{
 				string runDir = Path.Combine(root, "run");
@@ -427,10 +495,11 @@ namespace AiDesk
 			}
 		}
 
-		private static List<KeyValuePair<string, string>> DetectGpuCandidates(string server, string workingDirectory)
+		private List<KeyValuePair<string, string>> DetectGpuCandidates(string server, string workingDirectory, CancellationToken cancellationToken)
 		{
 			try
 			{
+				cancellationToken.ThrowIfCancellationRequested();
 				ProcessStartInfo startInfo = new ProcessStartInfo
 				{
 					FileName = server,
@@ -443,16 +512,41 @@ namespace AiDesk
 				};
 				using (Process probe = Process.Start(startInfo))
 				{
-					Task<string> outTask = probe.StandardOutput.ReadToEndAsync();
-					Task<string> errTask = probe.StandardError.ReadToEndAsync();
-					if (!probe.WaitForExit(30000))
+					if (probe == null)
 					{
-						probe.Kill();
 						return new List<KeyValuePair<string, string>>();
 					}
+					processJob.Assign(probe);
+					Task<string> outTask = probe.StandardOutput.ReadToEndAsync();
+					Task<string> errTask = probe.StandardError.ReadToEndAsync();
+					using (cancellationToken.Register(delegate
+					{
+						try
+						{
+							if (!probe.HasExited)
+							{
+								probe.Kill();
+							}
+						}
+						catch
+						{
+						}
+					}))
+					{
+						if (!probe.WaitForExit(30000))
+						{
+							try { probe.Kill(); } catch { }
+							return new List<KeyValuePair<string, string>>();
+						}
+					}
+					cancellationToken.ThrowIfCancellationRequested();
 					string output = outTask.GetAwaiter().GetResult() + "\n" + errTask.GetAwaiter().GetResult();
 					return probe.HasExited && probe.ExitCode == 0 ? SelectGpuCandidates(output) : new List<KeyValuePair<string, string>>();
 				}
+			}
+			catch (OperationCanceledException)
+			{
+				throw;
 			}
 			catch
 			{

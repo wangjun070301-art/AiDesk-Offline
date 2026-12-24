@@ -44,6 +44,15 @@ namespace AiDesk
 		public int DocumentCount { get { return indexedSources.Count; } }
 		public int ChunkCount { get { return chunks.Count; } }
 
+		private KnowledgeBase() { }
+
+		internal static string RecallAttachment(string text, string query, int maxChars)
+		{
+			var kb = new KnowledgeBase();
+			kb.IndexText("当前附件", text);
+			return kb.BuildRagContextBlock(query, 8, maxChars);
+		}
+
 		public KnowledgeBase(string appRoot)
 			: this(appRoot, true)
 		{
@@ -116,9 +125,10 @@ namespace AiDesk
 					}
 					if (forceOverwrite || !indexedSources.Contains(sourceTitle))
 					{
-						totalAdded += IndexText(sourceTitle, content);
+						totalAdded += AddChunks(sourceTitle, content);
 					}
 				}
+				if (totalAdded > 0) { RebuildMemoryIndex(); Save(); }
 				try { File.WriteAllText(builtinSeedMarkerPath, "v3.0", Encoding.UTF8); } catch { }
 			}
 			catch
@@ -128,6 +138,17 @@ namespace AiDesk
 		}
 
 		public int IndexText(string sourceName, string text)
+		{
+			int added = AddChunks(sourceName, text);
+			if (added > 0)
+			{
+				RebuildMemoryIndex();
+				if (indexPath != null) Save();
+			}
+			return added;
+		}
+
+		private int AddChunks(string sourceName, string text)
 		{
 			if (string.IsNullOrWhiteSpace(sourceName) || string.IsNullOrWhiteSpace(text))
 			{
@@ -214,8 +235,6 @@ namespace AiDesk
 			if (added > 0)
 			{
 				indexedSources.Add(sourceName);
-				RebuildMemoryIndex();
-				Save();
 			}
 			return added;
 		}
@@ -451,6 +470,7 @@ namespace AiDesk
 			}
 			StringBuilder sb = new StringBuilder();
 			sb.AppendLine("[本地知识库精准召回片段（回答时请优先依据以下材料并标注出处）]");
+			int headerLength = sb.Length;
 			foreach (KbHit h in hits)
 			{
 				string entry = string.Format("【来源：{0} #片段{1}】\r\n{2}\r\n\r\n", h.Chunk.Source, h.Chunk.ChunkIndex, h.Chunk.Text);
@@ -460,7 +480,7 @@ namespace AiDesk
 				}
 				sb.Append(entry);
 			}
-			return sb.ToString().Trim();
+			return sb.Length == headerLength ? null : sb.ToString().Trim();
 		}
 
 		private void RebuildMemoryIndex()
