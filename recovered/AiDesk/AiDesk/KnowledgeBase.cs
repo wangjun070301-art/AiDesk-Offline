@@ -43,6 +43,8 @@ namespace AiDesk
 
 		public int DocumentCount { get { return indexedSources.Count; } }
 		public int ChunkCount { get { return chunks.Count; } }
+		internal int RebuildCount { get; private set; }
+		internal int SaveCount { get; private set; }
 
 		private KnowledgeBase() { }
 
@@ -241,62 +243,105 @@ namespace AiDesk
 
 		public int IndexFile(string filePath)
 		{
-			if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+			string content = ReadIndexableFileContent(filePath);
+			if (string.IsNullOrWhiteSpace(content))
 			{
 				return 0;
 			}
+			return IndexText(Path.GetFileName(filePath), content);
+		}
+
+		private static string ReadIndexableFileContent(string filePath)
+		{
+			if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+			{
+				return null;
+			}
 			string ext = (Path.GetExtension(filePath) ?? "").ToLowerInvariant();
-			string name = Path.GetFileName(filePath);
-			string content = null;
 			try
 			{
 				if (ext == ".docx")
 				{
-					content = OfficeSuite.ReadDocxIndexed(filePath);
+					return OfficeSuite.ReadDocxIndexed(filePath);
 				}
-				else if (ext == ".xlsx")
+				if (ext == ".xlsx")
 				{
-					content = OfficeSuite.ReadXlsxAsMarkdown(filePath);
+					return OfficeSuite.ReadXlsxAsMarkdown(filePath);
 				}
-				else if (ext == ".pptx")
+				if (ext == ".pptx")
 				{
-					content = OfficeSuite.ReadPptxAsMarkdown(filePath);
+					return OfficeSuite.ReadPptxAsMarkdown(filePath);
 				}
-				else if (ext == ".txt" || ext == ".md" || ext == ".csv" || ext == ".json" || ext == ".xml" || ext == ".yaml" || ext == ".yml"
-					|| ext == ".cs" || ext == ".py" || ext == ".js" || ext == ".ts" || ext == ".java" || ext == ".cpp" || ext == ".c" || ext == ".h"
+				if (ext == ".txt" || ext == ".md" || ext == ".csv" || ext == ".json" || ext == ".xml" || ext == ".yaml" || ext == ".yml"
+					|| ext == ".cs" || ext == ".py" || ext == ".js" || ext == ".ts" || ext == ".jsx" || ext == ".tsx" || ext == ".vue"
+					|| ext == ".java" || ext == ".cpp" || ext == ".c" || ext == ".h" || ext == ".hpp" || ext == ".go" || ext == ".rs"
 					|| ext == ".html" || ext == ".css" || ext == ".sql" || ext == ".ps1" || ext == ".bat" || ext == ".cmd")
 				{
-					content = File.ReadAllText(filePath, Encoding.UTF8);
+					FileInfo fi = new FileInfo(filePath);
+					if (fi.Length > 2 * 1024 * 1024)
+					{
+						return null;
+					}
+					return File.ReadAllText(filePath, Encoding.UTF8);
 				}
 			}
 			catch
 			{
-				return 0;
 			}
-			return string.IsNullOrWhiteSpace(content) ? 0 : IndexText(name, content);
+			return null;
 		}
 
 		public int IndexDirectory(string dirPath, out int filesIndexed)
 		{
+			List<string> files = RepoMap.EnumerateProjectFiles(dirPath);
+			return IndexFilesBatch(dirPath, files, out filesIndexed);
+		}
+
+		/// <summary>
+		/// 批量索引目录文件：按“项目名/相对路径”区分同名文件，全部切片收集完成后仅执行一次倒排索引重建与一次磁盘原子写盘。
+		/// </summary>
+		public int IndexFilesBatch(string rootDir, IEnumerable<string> filePaths, out int filesIndexed)
+		{
 			filesIndexed = 0;
-			if (string.IsNullOrWhiteSpace(dirPath) || !Directory.Exists(dirPath))
+			if (string.IsNullOrWhiteSpace(rootDir) || filePaths == null)
 			{
 				return 0;
 			}
-			int totalChunks = 0;
-			foreach (string file in Directory.GetFiles(dirPath, "*.*", SearchOption.AllDirectories))
+			string normRoot = Path.GetFullPath(rootDir).TrimEnd('\\') + "\\";
+			string projectName = Path.GetFileName(normRoot.TrimEnd('\\'));
+			if (string.IsNullOrWhiteSpace(projectName))
 			{
-				if (file.IndexOf("\\.git\\", StringComparison.OrdinalIgnoreCase) >= 0
-					|| file.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) >= 0
-					|| file.IndexOf("\\__pycache__\\", StringComparison.OrdinalIgnoreCase) >= 0)
+				projectName = "project";
+			}
+
+			int totalChunks = 0;
+			foreach (string file in filePaths)
+			{
+				string content = ReadIndexableFileContent(file);
+				if (string.IsNullOrWhiteSpace(content))
 				{
 					continue;
 				}
-				int c = IndexFile(file);
+				string fullPath;
+				try { fullPath = Path.GetFullPath(file); }
+				catch { fullPath = file; }
+				string rel = fullPath.StartsWith(normRoot, StringComparison.OrdinalIgnoreCase)
+					? fullPath.Substring(normRoot.Length).Replace('\\', '/')
+					: Path.GetFileName(fullPath);
+				string sourceKey = projectName + "/" + rel;
+				int c = AddChunks(sourceKey, content);
 				if (c > 0)
 				{
 					filesIndexed++;
 					totalChunks += c;
+				}
+			}
+			if (totalChunks > 0)
+			{
+				RebuildMemoryIndex();
+				if (indexPath != null)
+				{
+					Save();
 				}
 			}
 			return totalChunks;
@@ -485,6 +530,7 @@ namespace AiDesk
 
 		private void RebuildMemoryIndex()
 		{
+			RebuildCount++;
 			wordPostings.Clear();
 			bigramPostings.Clear();
 			chunkWordLengths.Clear();
@@ -588,6 +634,10 @@ namespace AiDesk
 
 		private void Save()
 		{
+			if (string.IsNullOrWhiteSpace(indexPath))
+			{
+				return;
+			}
 			try
 			{
 				JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 67108864 };
@@ -600,7 +650,11 @@ namespace AiDesk
 					d["t"] = c.Text;
 					arr.Add(d);
 				}
-				File.WriteAllText(indexPath, ser.Serialize(arr), Encoding.UTF8);
+				string tmp = indexPath + ".tmp";
+				File.WriteAllText(tmp, ser.Serialize(arr), Encoding.UTF8);
+				if (File.Exists(indexPath)) File.Replace(tmp, indexPath, null);
+				else File.Move(tmp, indexPath);
+				SaveCount++;
 			}
 			catch
 			{

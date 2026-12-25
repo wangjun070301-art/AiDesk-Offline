@@ -45,7 +45,22 @@ namespace AiDesk
 
 		private volatile bool draftDisabledForSession;
 
+		private volatile bool forceCpuOnly;
+
 		private ComputeProfile activeProfile;
+
+		private ProcessGuardReport lastGuardReport;
+
+		public bool ForceCpuOnly
+		{
+			get { return forceCpuOnly; }
+			set { forceCpuOnly = value; }
+		}
+
+		public ProcessGuardReport LastGuardReport
+		{
+			get { return lastGuardReport; }
+		}
 
 		public ComputeProfile ActiveProfile
 		{
@@ -113,23 +128,26 @@ namespace AiDesk
 
 		/// <summary>
 		/// 投机加速运行异常时一键熔断：屏蔽本次会话草稿模型并自动重启回退至原生 4B 稳定模式，确保随时可用。
+		/// 保持本次固定纯 CPU 策略不变，绝不意外切回显卡。
 		/// </summary>
 		public async Task FallbackToPureMainModelAsync(CancellationToken cancellationToken)
 		{
 			draftDisabledForSession = true;
+			bool keepCpu = forceCpuOnly || IsCpuMode;
 			Stop();
-			await EnsureRunningAsync("code", cancellationToken).ConfigureAwait(false);
+			if (keepCpu)
+			{
+				await EnsureRunningAsync("code", cancellationToken, new List<KeyValuePair<string, string>>()).ConfigureAwait(false);
+			}
+			else
+			{
+				await EnsureRunningAsync("code", cancellationToken).ConfigureAwait(false);
+			}
 		}
 
 		internal static int DetectPhysicalCoreCount()
 		{
-			int logical = Math.Max(1, Environment.ProcessorCount);
-			// 现代 x86 CPU 普遍启用 2x 超线程；纯 CPU 解码受内存带宽限制，物理核数通常比超线程逻辑核快 30%-50%
-			if (logical >= 4)
-			{
-				return Math.Max(2, logical / 2);
-			}
-			return logical;
+			return SystemGuard.DetectPhysicalCoreCount();
 		}
 
 		public string ActiveBackend
@@ -168,6 +186,11 @@ namespace AiDesk
 			port = FindAvailablePort(config.Port);
 			apiKey = GenerateApiKey();
 			processJob = new ProcessJob();
+			string envCpu = Environment.GetEnvironmentVariable("AIDESK_FORCE_CPU");
+			if (!string.IsNullOrWhiteSpace(envCpu) && (envCpu == "1" || string.Equals(envCpu, "true", StringComparison.OrdinalIgnoreCase)))
+			{
+				forceCpuOnly = true;
+			}
 		}
 
 		public async Task EnsureRunningAsync(string mode, CancellationToken cancellationToken)
@@ -175,14 +198,32 @@ namespace AiDesk
 			await EnsureRunningAsync(mode, cancellationToken, null).ConfigureAwait(false);
 		}
 
+		internal bool IsReusableHealthyServer(string mode, bool cpuOnlyRequest, string requestedDevice)
+		{
+			if (!healthy || process == null || process.HasExited)
+			{
+				return false;
+			}
+			if (!string.Equals(activeMode, mode, StringComparison.OrdinalIgnoreCase))
+			{
+				return false;
+			}
+			if (cpuOnlyRequest)
+			{
+				return IsCpuMode;
+			}
+			if (!string.IsNullOrEmpty(requestedDevice))
+			{
+				return string.Equals(activeBackend, requestedDevice, StringComparison.OrdinalIgnoreCase);
+			}
+			return true;
+		}
+
 		internal async Task EnsureRunningAsync(string mode, CancellationToken cancellationToken, List<KeyValuePair<string, string>> candidates)
 		{
-			string requestedDevice = null;
-			if (candidates != null && candidates.Count > 0)
-			{
-				requestedDevice = candidates[0].Value;
-			}
-			if (healthy && string.Equals(activeMode, mode, StringComparison.OrdinalIgnoreCase) && (candidates == null || activeBackend == requestedDevice) && process != null && !process.HasExited)
+			bool cpuOnlyRequest = forceCpuOnly || (candidates != null && candidates.Count == 0);
+			string requestedDevice = (!cpuOnlyRequest && candidates != null && candidates.Count > 0) ? candidates[0].Value : null;
+			if (IsReusableHealthyServer(mode, cpuOnlyRequest, requestedDevice))
 			{
 				return;
 			}
@@ -190,12 +231,16 @@ namespace AiDesk
 			isLoading = true;
 			try
 			{
-				if (healthy && string.Equals(activeMode, mode, StringComparison.OrdinalIgnoreCase) && (candidates == null || activeBackend == requestedDevice) && process != null && !process.HasExited)
+				if (IsReusableHealthyServer(mode, cpuOnlyRequest, requestedDevice))
 				{
 					return;
 				}
 				Stop();
 				activeMode = mode;
+				if (cpuOnlyRequest)
+				{
+					forceCpuOnly = true;
+				}
 				string runtimeDir = Path.Combine(root, "runtime", "llama");
 				string serverExe = Path.Combine(runtimeDir, "llama-server.exe");
 				if (!File.Exists(serverExe))
@@ -230,7 +275,11 @@ namespace AiDesk
 
 				bool usedCache = false;
 				List<KeyValuePair<string, string>> devices;
-				if (candidates != null)
+				if (cpuOnlyRequest)
+				{
+					devices = new List<KeyValuePair<string, string>>();
+				}
+				else if (candidates != null)
 				{
 					devices = new List<KeyValuePair<string, string>>(candidates);
 				}
@@ -411,7 +460,7 @@ namespace AiDesk
 				throw new InvalidOperationException("无法启动本地模型进程。");
 			}
 			// 通过内核 Job Object 硬性 CPU 封顶与优先级倒挂，彻底杜绝纯 CPU 低配电脑满载假死
-			SystemGuard.ApplyProcessGuard(process, processJob, profile, false);
+			lastGuardReport = SystemGuard.ApplyProcessGuard(process, processJob, profile, false);
 			string runDirectory = Path.Combine(root, "run");
 			Directory.CreateDirectory(runDirectory);
 			WritePidFile(Path.Combine(runDirectory, "server.pid"), process.Id);

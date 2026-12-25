@@ -69,6 +69,11 @@ namespace AiDesk
 
 		private IntPtr handle;
 
+		public bool LastCpuRateLimitApplied { get; private set; }
+		public int LastCpuRateLimitPercent { get; private set; }
+		public bool LastAssignSucceeded { get; private set; }
+		public int LastWin32Error { get; private set; }
+
 		public ProcessJob()
 		{
 			handle = CreateJobObject(IntPtr.Zero, null);
@@ -96,6 +101,8 @@ namespace AiDesk
 		/// </summary>
 		public bool SetCpuRateLimit(int maxPercent)
 		{
+			LastCpuRateLimitApplied = false;
+			LastCpuRateLimitPercent = maxPercent;
 			if (handle == IntPtr.Zero || maxPercent <= 0 || maxPercent >= 100)
 			{
 				return false;
@@ -112,7 +119,10 @@ namespace AiDesk
 				try
 				{
 					Marshal.StructureToPtr(info, ptr, false);
-					return SetInformationJobObject(handle, JobObjectCpuRateControlInformation, ptr, (uint)length);
+					bool ok = SetInformationJobObject(handle, JobObjectCpuRateControlInformation, ptr, (uint)length);
+					LastCpuRateLimitApplied = ok;
+					LastWin32Error = ok ? 0 : Marshal.GetLastWin32Error();
+					return ok;
 				}
 				finally
 				{
@@ -121,22 +131,29 @@ namespace AiDesk
 			}
 			catch
 			{
+				LastCpuRateLimitApplied = false;
 				return false;
 			}
 		}
 
-		public void Assign(Process process)
+		public bool Assign(Process process)
 		{
+			LastAssignSucceeded = false;
 			if (handle == IntPtr.Zero || process == null)
 			{
-				return;
+				return false;
 			}
 			try
 			{
-				AssignProcessToJobObject(handle, process.Handle);
+				bool ok = AssignProcessToJobObject(handle, process.Handle);
+				LastAssignSucceeded = ok;
+				LastWin32Error = ok ? 0 : Marshal.GetLastWin32Error();
+				return ok;
 			}
 			catch
 			{
+				LastAssignSucceeded = false;
+				return false;
 			}
 		}
 

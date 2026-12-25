@@ -1,5 +1,5 @@
 {
-  "version": "4.0.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.0.0/AiDesk.exe",
-  "notes": "AiDesk v4.0.0 成品级离线大升级：1.超长附件改用纯内存召回(热检索提速16.4倍，零临时磁盘垃圾)；2.彻底实现启动0联网0弹窗+后台显卡探测(断网机房秒开不卡窗)；3.统一界面字数条与真实请求上下文预算+顶栏显示真实模型与设备；4.OCR V40引擎(首图等待就绪+疑难行复核)+Excel稀疏行号与表名防误改+代码验证不虚报成功；5.29/29回归门禁通过(GDI零泄漏)"
+  "version": "4.1.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.1.0/AiDesk.exe",
+  "notes": "AiDesk v4.1.0 纯CPU架构大重构：1.接入Win32真实物理核拓扑识别(修复4核4线程误判为2核)+固定纯CPU跨回退一致+OCR独立CPU封顶；2.流式输出改为增量测高+O(1)末尾局部重排(30帧0次全文测高)；3.独立确定性本地直答引擎(修复分步折扣与Python嵌套len/切片错题，30题纯CPU题库25/30→30/30，直答平均4.7ms)；4.突破32K大附件前置内存召回+后台顺序落盘防覆盖；5.OCR移除即时取消+目录单次剪枝扫描批量索引一次写盘；6.34/34回归门禁通过(GDI零泄漏)"
 }

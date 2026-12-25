@@ -34,7 +34,63 @@ namespace AiDesk
 			@"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:class\s+\w+|function\s+\w+\s*\([^\)]*\)|(?:const|let|var)\s+\w+\s*=\s*(?:async\s*)?\([^\)]*\)\s*=>)",
 			RegexOptions.Compiled);
 
+		private static readonly HashSet<string> IgnoredDirNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+		{
+			".git", "bin", "obj", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".vs", ".idea", ".mypy_cache", ".pytest_cache"
+		};
+
+		/// <summary>
+		/// 统一剪枝目录遍历器：在进入子目录前即排除依赖与构建目录，供 RepoMap、KnowledgeBase 与附件加载三方共享单次扫描结果。
+		/// </summary>
+		public static List<string> EnumerateProjectFiles(string rootDir)
+		{
+			List<string> files = new List<string>();
+			if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir))
+			{
+				return files;
+			}
+			Stack<string> pending = new Stack<string>();
+			pending.Push(Path.GetFullPath(rootDir));
+			while (pending.Count > 0)
+			{
+				string current = pending.Pop();
+				try
+				{
+					string[] subDirs = Directory.GetDirectories(current);
+					for (int i = 0; i < subDirs.Length; i++)
+					{
+						string name = Path.GetFileName(subDirs[i]);
+						if (!string.IsNullOrEmpty(name) && !IgnoredDirNames.Contains(name))
+						{
+							pending.Push(subDirs[i]);
+						}
+					}
+				}
+				catch
+				{
+				}
+				try
+				{
+					string[] curFiles = Directory.GetFiles(current);
+					for (int i = 0; i < curFiles.Length; i++)
+					{
+						files.Add(curFiles[i]);
+					}
+				}
+				catch
+				{
+				}
+			}
+			files.Sort(StringComparer.OrdinalIgnoreCase);
+			return files;
+		}
+
 		public static string BuildProjectSkeleton(string rootDir, int maxChars, out int scannedFiles)
+		{
+			return BuildProjectSkeleton(rootDir, EnumerateProjectFiles(rootDir), maxChars, out scannedFiles);
+		}
+
+		public static string BuildProjectSkeleton(string rootDir, IEnumerable<string> preScannedFiles, int maxChars, out int scannedFiles)
 		{
 			scannedFiles = 0;
 			if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir))
@@ -43,22 +99,16 @@ namespace AiDesk
 			}
 			string normRoot = Path.GetFullPath(rootDir).TrimEnd('\\') + "\\";
 			List<string> files = new List<string>();
-			try
+			if (preScannedFiles != null)
 			{
-				foreach (string f in Directory.GetFiles(normRoot, "*.*", SearchOption.AllDirectories))
+				foreach (string f in preScannedFiles)
 				{
 					string ext = Path.GetExtension(f) ?? "";
-					if (!CodeExtensions.Contains(ext)) continue;
-					bool skip = false;
-					foreach (string seg in IgnoredDirSegments)
+					if (CodeExtensions.Contains(ext))
 					{
-						if (f.IndexOf(seg, StringComparison.OrdinalIgnoreCase) >= 0) { skip = true; break; }
+						files.Add(f);
 					}
-					if (!skip) files.Add(f);
 				}
-			}
-			catch
-			{
 			}
 			files.Sort(StringComparer.OrdinalIgnoreCase);
 

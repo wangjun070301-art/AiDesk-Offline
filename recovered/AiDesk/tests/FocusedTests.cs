@@ -58,6 +58,11 @@ internal static class FocusedTests
             TestV34HardwareGuardAndFourTierProfiles();
             TestV34UiZeroClipZeroOverlapAndZeroGdiLeak();
             TestV34ScrollZeroBlankAndNewChatReset();
+            TestV41PhysicalCoreTopologyAndOcrCpuCap();
+            TestV41DeterministicLocalFastPath();
+            TestV41Over32KAttachmentRecallAndOrderedSave();
+            TestV41BatchDirectoryIndexAndSingleSave();
+            TestV41StreamingIncrementalHeightNoFullRemeasure();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -871,6 +876,211 @@ internal static class FocusedTests
             Assert(list.Location.X == 14 && list.Location.Y == 8, "New chat must anchor at (14,8) with zero off-screen blanking");
             f.Close();
             Console.WriteLine("  [PASS] v3.4 Scroll gate: zero bottom blank after shrink (gap=" + gapAfterShrink + "px) & new-chat origin anchored");
+        }
+    }
+
+    private static void TestV41PhysicalCoreTopologyAndOcrCpuCap()
+    {
+        // 4核4线程（每核1位）必须识别为 4 物理核，而非旧算法 4/2=2
+        int p4c4t = SystemGuard.ComputePhysicalCoresFromCoreMasks(new ulong[] { 1UL, 2UL, 4UL, 8UL }, 0xFUL, 4);
+        Assert(p4c4t == 4, "4C4T must report 4 physical cores, got " + p4c4t);
+
+        // 4核8线程（每核2位）必须识别为 4 物理核
+        int p4c8t = SystemGuard.ComputePhysicalCoresFromCoreMasks(new ulong[] { 0x3UL, 0xCUL, 0x30UL, 0xC0UL }, 0xFFUL, 8);
+        Assert(p4c8t == 4, "4C8T must report 4 physical cores, got " + p4c8t);
+
+        // 进程亲和性仅开放前 2 个物理核时，只能报告 2
+        int pAff = SystemGuard.ComputePhysicalCoresFromCoreMasks(new ulong[] { 0x3UL, 0xCUL, 0x30UL, 0xC0UL }, 0xFUL, 8);
+        Assert(pAff == 2, "Affinity-restricted process must report 2 physical cores, got " + pAff);
+
+        // 空掩码安全回退
+        int pFallback = SystemGuard.ComputePhysicalCoresFromCoreMasks(null, 0, 8);
+        Assert(pFallback == 4, "Fallback estimate for 8 logical cores must be 4");
+
+        // 本机真实物理核必须落在 1..ProcessorCount 之间
+        int localPhys = SystemGuard.DetectPhysicalCoreCount();
+        Assert(localPhys >= 1 && localPhys <= Environment.ProcessorCount, "Local physical cores out of range: " + localPhys);
+
+        // OCR CPU 独立限额应严格低于主模型限额，防止双进程叠加打满 100%
+        ComputeProfile ultra = SystemGuard.DecideProfile(4, 4, 8192, 2200, false);
+        Assert(ultra.OcrCpuHardCapPercent > 0 && ultra.OcrCpuHardCapPercent < ultra.CpuHardCapPercent, "UltraSafe OCR cap must be stricter than model cap");
+        ComputeProfile bal = SystemGuard.DecideProfile(8, 4, 8192, 3500, false);
+        Assert(bal.OcrCpuHardCapPercent > 0 && bal.OcrCpuHardCapPercent < bal.CpuHardCapPercent, "Balanced OCR cap must be stricter than model cap");
+        Console.WriteLine("  [PASS] v4.1 Physical core topology (4C4T=4, 4C8T=4, local=" + localPhys + ") & OCR CPU cap");
+    }
+
+    private static void TestV41DeterministicLocalFastPath()
+    {
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "aidesk-fp-" + Guid.NewGuid().ToString("N"));
+        // 1. 历史错题修复：分步百分比 + 严格数字输出
+        string r1 = AgentToolbox.TryInstantFastPath(tmpRoot, "先打八折再涨价25%，原价80元。只输出最后价格的数字。", false);
+        Assert(r1 == "80", "Discount+markup 80*0.8*1.25 must be exact '80', got: " + r1);
+
+        string r2 = AgentToolbox.TryInstantFastPath(tmpRoot, "原价80元，先打八折再涨10%，只输出数字", false);
+        Assert(r2 == "70.4", "80*0.8*1.1 must be exact '70.4', got: " + r2);
+
+        // 2. 历史错题修复：Python 嵌套容器 len
+        string r3 = AgentToolbox.TryInstantFastPath(tmpRoot, "Python 的 len([1, [2,3], 4]) 等于多少？只输出数字。", false);
+        Assert(r3 == "3", "len([1,[2,3],4]) must be '3', got: " + r3);
+
+        string r3b = AgentToolbox.TryInstantFastPath(tmpRoot, "len([]) 只输出数字", false);
+        Assert(r3b == "0", "len([]) must be '0', got: " + r3b);
+
+        string r3c = AgentToolbox.TryInstantFastPath(tmpRoot, "len(['a,b', (1, 2), {'k': 1},]) 只输出数字", false);
+        Assert(r3c == "3", "len with comma-in-string and trailing comma must be '3', got: " + r3c);
+
+        // 3. Python 切片（正负步长、空结果）
+        string r4 = AgentToolbox.TryInstantFastPath(tmpRoot, "[0,1,2,3,4][1:4:2] 只输出最终结果", false);
+        Assert(r4 == "[1, 3]", "Slice [1:4:2] must be '[1, 3]', got: " + r4);
+
+        string r4b = AgentToolbox.TryInstantFastPath(tmpRoot, "[1,2,3][::-1] 只输出最终结果", false);
+        Assert(r4b == "[3, 2, 1]", "Reverse slice must be '[3, 2, 1]', got: " + r4b);
+
+        // 4. 取余运算符保留（不可把 % 当百分比）与全角乘号
+        string r5 = AgentToolbox.TryInstantFastPath(tmpRoot, "7 % 3 只输出数字", false);
+        Assert(r5 == "1", "7 % 3 must be '1', got: " + r5);
+
+        string r6 = AgentToolbox.TryInstantFastPath(tmpRoot, "125 × 38 只输出数字", false);
+        Assert(r6 == "4750", "125 * 38 must be '4750', got: " + r6);
+
+        // 5. Excel 公式与进制严格输出
+        string r7 = AgentToolbox.TryInstantFastPath(tmpRoot, "只输出 Excel 对 B2 到 B9 求和的公式。", false);
+        Assert(r7 == "=SUM(B2:B9)", "Excel SUM formula mismatch: " + r7);
+
+        string r8 = AgentToolbox.TryInstantFastPath(tmpRoot, "255 转十六进制，只输出结果", false);
+        Assert(r8 == "FF", "255 to hex strict must be 'FF', got: " + r8);
+
+        // 6. 反例保护：缺条件、带附件、步长为 0、未闭合括号、模糊词一律返回 null 交模型
+        Assert(AgentToolbox.TryInstantFastPath(tmpRoot, "打折后又涨了一些，现在多少钱", false) == null, "Ambiguous prompt must return null");
+        Assert(AgentToolbox.TryInstantFastPath(tmpRoot, "125 × 38", true) == null, "Prompt with attachments must return null");
+        Assert(AgentToolbox.TryInstantFastPath(tmpRoot, "[0,1,2][::0]", false) == null, "Zero slice step must return null");
+        Assert(AgentToolbox.TryInstantFastPath(tmpRoot, "len([1, 2", false) == null, "Unclosed literal must return null");
+        Assert(AgentToolbox.TryInstantFastPath(tmpRoot, "只输出 B2 到 B9 的实际数值", false) == null, "Asking actual spreadsheet values without file must return null");
+        Console.WriteLine("  [PASS] v4.1 Deterministic LocalFastPath (percent, Python literal/slice, Excel, strict format & anti-false-positive)");
+    }
+
+    private static void TestV41Over32KAttachmentRecallAndOrderedSave()
+    {
+        // 1. 超过 32,000 字的大附件走 ComposeForTurn 必须前置内存召回，不抛超限异常且命中末页唯一编号
+        StringBuilder bigDoc = new StringBuilder();
+        for (int i = 0; i < 1800; i++)
+        {
+            bigDoc.Append("常规巡检日志记录，设备运行正常，温度湿度符合标准。\r\n");
+        }
+        bigDoc.Append("最终验收关键编号为 BX7359，状态已复核通过。\r\n");
+        PendingAttachment bigAtt = new PendingAttachment { Name = "big.txt", Path = "big.txt" };
+        bigAtt.SetText(bigDoc.ToString());
+        Assert(bigAtt.Text.Length > PromptComposer.MaxContextCharacters, "Test doc must exceed 32000 chars");
+
+        string display;
+        bool recalled;
+        string composed = PromptComposer.ComposeForTurn("找出最终验收关键编号", new PendingAttachment[] { bigAtt }, false, false, 3072, out display, out recalled);
+        Assert(recalled, "Over-32K attachment must trigger pre-recall");
+        Assert(composed.Length <= PromptComposer.MaxContextCharacters, "Composed prompt must fit under 32K");
+        Assert(composed.IndexOf("BX7359", StringComparison.Ordinal) >= 0, "Recalled prompt must preserve BX7359");
+
+        // 2. 纯文本问题本身超 32K 仍必须抛异常保护
+        bool threw = false;
+        try
+        {
+            string d2;
+            bool r2;
+            PromptComposer.ComposeForTurn(new string('A', PromptComposer.MaxContextCharacters + 10), new PendingAttachment[0], false, false, 3072, out d2, out r2);
+        }
+        catch (InvalidOperationException)
+        {
+            threw = true;
+        }
+        Assert(threw, "Raw question exceeding 32K must still throw");
+
+        // 3. 后台顺序异步落盘 + FlushPendingSaves 绝不丢失最后一条且旧快照不覆盖新快照
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "aidesk-save-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            StoredConversation conv = new StoredConversation { Id = "seq-test", Mode = "code" };
+            for (int k = 1; k <= 8; k++)
+            {
+                conv.Messages.Add(new StoredMessage { Role = "user", Content = "第 " + k + " 条消息" });
+                ConversationStore.SaveBackground(tmpRoot, conv);
+            }
+            Assert(ConversationStore.FlushPendingSaves(5000), "FlushPendingSaves must complete within timeout");
+            StoredConversation loaded = ConversationStore.Load(tmpRoot, "code");
+            Assert(loaded != null && loaded.Messages.Count == 8, "Expected 8 persisted messages, got " + (loaded != null ? loaded.Messages.Count : -1));
+            Assert(loaded.Messages[7].Content == "第 8 条消息", "Latest message must not be overwritten by older snapshot");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpRoot, true); } catch { }
+        }
+        Console.WriteLine("  [PASS] v4.1 Over-32K pre-recall & ordered background save flush");
+    }
+
+    private static void TestV41BatchDirectoryIndexAndSingleSave()
+    {
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "aidesk-batchkb-" + Guid.NewGuid().ToString("N"));
+        string projDir = Path.Combine(tmpRoot, "demoProj");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(projDir, "svcA"));
+            Directory.CreateDirectory(Path.Combine(projDir, "svcB"));
+            Directory.CreateDirectory(Path.Combine(projDir, "node_modules", "ignoredPkg"));
+            File.WriteAllText(Path.Combine(projDir, "svcA", "config.json"), "{\"service\":\"alpha\",\"code\":\"ALPHA_901\"}", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(projDir, "svcB", "config.json"), "{\"service\":\"beta\",\"code\":\"BETA_902\"}", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(projDir, "node_modules", "ignoredPkg", "index.js"), "const SECRET_NOISE = 1;", Encoding.UTF8);
+            for (int i = 0; i < 30; i++)
+            {
+                File.WriteAllText(Path.Combine(projDir, "mod_" + i + ".py"), "def fn_" + i + "():\n    return " + i + "\n", Encoding.UTF8);
+            }
+
+            KnowledgeBase kb = new KnowledgeBase(tmpRoot, false);
+            int beforeSaves = kb.SaveCount;
+            int beforeRebuilds = kb.RebuildCount;
+            int filesIndexed;
+            int chunksAdded = kb.IndexDirectory(projDir, out filesIndexed);
+            Assert(filesIndexed == 32, "Expected 32 indexed files (node_modules pruned), got " + filesIndexed);
+            Assert(chunksAdded >= 32, "Expected >=32 chunks");
+            Assert(kb.RebuildCount - beforeRebuilds == 1, "Batch index must rebuild memory index exactly ONCE, got " + (kb.RebuildCount - beforeRebuilds));
+            Assert(kb.SaveCount - beforeSaves == 1, "Batch index must save disk index exactly ONCE, got " + (kb.SaveCount - beforeSaves));
+
+            // 两个不同目录下的同名 config.json 均独立保留，互不覆盖
+            string hitA = kb.BuildRagContextBlock("ALPHA_901", 3, 1200);
+            string hitB = kb.BuildRagContextBlock("BETA_902", 3, 1200);
+            string hitNoise = kb.BuildRagContextBlock("SECRET_NOISE", 3, 1200);
+            Assert(hitA != null && hitA.Contains("ALPHA_901"), "svcA/config.json must be preserved");
+            Assert(hitB != null && hitB.Contains("BETA_902"), "svcB/config.json must be preserved");
+            Assert(hitNoise == null, "node_modules must be pruned before indexing");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpRoot, true); } catch { }
+        }
+        Console.WriteLine("  [PASS] v4.1 Single-scan pruned batch index (32 files -> 1 rebuild, 1 save, same-name files isolated)");
+    }
+
+    private static void TestV41StreamingIncrementalHeightNoFullRemeasure()
+    {
+        using (Form f = new Form { Size = new Size(920, 620), StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000) })
+        {
+            ChatMessageView bubble = new ChatMessageView(true, "思考中...", 820, 9.5f);
+            f.Controls.Add(bubble);
+            f.Show();
+            Application.DoEvents();
+
+            StringBuilder sb = new StringBuilder();
+            for (int step = 0; step < 30; step++)
+            {
+                sb.Append("第 ").Append(step + 1).Append(" 段流式测试内容：用于验证纯 CPU 环境下长回答逐帧追加时不再反复全文测高。\n");
+                bubble.SetStreamingText(sb.ToString());
+                Application.DoEvents();
+            }
+            int fullMeasures = bubble.StreamingFullMeasureCount;
+            Assert(fullMeasures <= 8, "Streaming incremental append must avoid per-frame full TextRenderer measure (count=" + fullMeasures + ")");
+
+            bubble.SetContent(sb.ToString());
+            Application.DoEvents();
+            Assert(bubble.Height > 120, "Final rendered bubble must have positive height");
+            f.Close();
+            Console.WriteLine("  [PASS] v4.1 Streaming incremental height (30 frames -> fullMeasures=" + fullMeasures + ")");
         }
     }
 

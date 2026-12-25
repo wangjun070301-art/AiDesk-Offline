@@ -98,6 +98,17 @@ namespace AiDesk
 
 		private string lastStreamText = "";
 
+		private int streamCachedWidth = -1;
+
+		private float streamCachedFontSize = -1f;
+
+		private int streamingFullMeasureCount;
+
+		internal int StreamingFullMeasureCount
+		{
+			get { return streamingFullMeasureCount; }
+		}
+
 		public bool Assistant
 		{
 			get
@@ -472,13 +483,16 @@ namespace AiDesk
 				stack.Controls.Add(streamingBox);
 				stack.ResumeLayout(false);
 				lastStreamText = text;
+				streamCachedWidth = contentWidth;
+				streamCachedFontSize = baseFontSize;
 				RelayoutBlocks();
 			}
 			else if (!string.Equals(lastStreamText, text, StringComparison.Ordinal))
 			{
-				if (text.Length > lastStreamText.Length && text.StartsWith(lastStreamText, StringComparison.Ordinal))
+				bool isAppend = text.Length > lastStreamText.Length && text.StartsWith(lastStreamText, StringComparison.Ordinal);
+				string delta = isAppend ? text.Substring(lastStreamText.Length) : null;
+				if (isAppend)
 				{
-					string delta = text.Substring(lastStreamText.Length);
 					streamingBox.SelectionStart = streamingBox.TextLength;
 					streamingBox.SelectionLength = 0;
 					streamingBox.AppendText(delta);
@@ -493,19 +507,71 @@ namespace AiDesk
 					meta.DisplayText = text;
 				}
 				lastStreamText = text;
-				UpdateStreamingBoxHeight();
+				UpdateStreamingBoxHeight(isAppend, delta);
 			}
 		}
 
 		private void UpdateStreamingBoxHeight()
 		{
+			UpdateStreamingBoxHeight(false, null);
+		}
+
+		private void UpdateStreamingBoxHeight(bool isAppend, string delta)
+		{
 			if (streamingBox == null || streamingBox.IsDisposed)
 			{
 				return;
 			}
-			// 流式输出期采用极轻量测高（不频繁调 Win32 GetHdc/EM_FORMATRANGE），显著降低纯 CPU 界面开销
-			int h = MeasureStreamingFastHeight(lastStreamText, contentWidth);
-			if (streamingBox.Height != h)
+			int h = 0;
+			bool geometryStable = (streamCachedWidth == contentWidth && Math.Abs(streamCachedFontSize - baseFontSize) < 0.01f);
+			TextBlockMeta meta = streamingBox.Tag as TextBlockMeta;
+
+			// 增量快速路径：当流式为纯末尾追加且窗口宽度/字号未变时，优先使用 RichEdit 实时行高或已报告的 ContentsResized 高度，
+			// 避免每帧对数千/万字全文反复调用 TextRenderer.MeasureText（显著降低纯 CPU 界面开销）。
+			if (isAppend && geometryStable)
+			{
+				if (meta != null && meta.ReportedRectHeight > 0 && streamingBox.IsHandleCreated)
+				{
+					h = Math.Max(bodyFont.Height + 14, meta.ReportedRectHeight + Math.Max(14, (int)(bodyFont.Height * 0.6)));
+				}
+				else if (lastStreamText.Length > 800 && delta != null)
+				{
+					int safeWidth = Math.Max(60, contentWidth - 14);
+					int approxCharsPerLine = Math.Max(12, safeWidth / Math.Max(6, (int)(bodyFont.Size * 1.15f)));
+					int extraLines = 0;
+					int runLen = 0;
+					for (int i = 0; i < delta.Length; i++)
+					{
+						if (delta[i] == '\n')
+						{
+							extraLines++;
+							runLen = 0;
+						}
+						else
+						{
+							runLen += (delta[i] > 127) ? 2 : 1;
+							if (runLen >= approxCharsPerLine)
+							{
+								extraLines++;
+								runLen = 0;
+							}
+						}
+					}
+					int lineStep = bodyFont.Height + 4;
+					h = Math.Max(streamingBox.Height, streamingBox.Height + extraLines * lineStep);
+				}
+			}
+
+			if (h <= 0)
+			{
+				streamingFullMeasureCount++;
+				h = MeasureStreamingFastHeight(lastStreamText, contentWidth);
+				streamCachedWidth = contentWidth;
+				streamCachedFontSize = baseFontSize;
+			}
+
+			// 流式追加期只增不轻易缩，防止高度抖动；整段替换或宽度改变允许重新收缩
+			if (h > streamingBox.Height || (!isAppend && streamingBox.Height != h) || !geometryStable)
 			{
 				streamingBox.Height = h;
 				RelayoutBlocks();

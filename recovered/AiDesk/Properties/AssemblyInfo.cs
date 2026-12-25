@@ -5,4 +5,4 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("FocusedTests")]
 [assembly: InternalsVisibleTo("VerifyDocuments")]
 [assembly: InternalsVisibleTo("FocusedRuntimeTests")]
-[assembly: AssemblyVersion("4.0.0.0")]
+[assembly: AssemblyVersion("4.1.0.0")]

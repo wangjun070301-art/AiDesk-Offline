@@ -362,9 +362,10 @@ namespace AiDesk
 					if (!string.Equals(snapshot, lastRenderedStream, StringComparison.Ordinal))
 					{
 						lastRenderedStream = snapshot;
+						int prevHeight = streamBubble.Height;
 						streamBubble.SetStreamingText(snapshot);
-						RelayoutMessageList();
-						if (autoFollowScroll)
+						// 高度变化时已由 OnBubbleHeightChanged -> RelayoutMessageList(streamBubble) 统一完成 O(1) 局部重排与跟随，避免每帧重复两次全量布局
+						if (streamBubble.Height == prevHeight && autoFollowScroll)
 						{
 							ScrollToBottom();
 						}
@@ -1063,7 +1064,7 @@ namespace AiDesk
 
 		private void OnBubbleHeightChanged(object sender, EventArgs e)
 		{
-			RelayoutMessageList();
+			RelayoutMessageList(sender as Control);
 			if (autoFollowScroll && !IsDisposed)
 			{
 				ScrollToBottom();
@@ -1071,6 +1072,11 @@ namespace AiDesk
 		}
 
 		private void RelayoutMessageList()
+		{
+			RelayoutMessageList(null);
+		}
+
+		private void RelayoutMessageList(Control changedControl)
 		{
 			if (messageHost == null || messageList == null || relayoutingMessageList)
 			{
@@ -1080,8 +1086,23 @@ namespace AiDesk
 			try
 			{
 				int w = ComputeBubbleWidth();
+				int count = messageList.Controls.Count;
+				int startIndex = 0;
 				int y = 0;
-				for (int i = 0; i < messageList.Controls.Count; i++)
+
+				// 局部增量重排：仅某个气泡高度变化且容器宽度不变时，从该气泡开始向下排布（末尾流式气泡为 O(1)），跳过前面数百条历史消息
+				if (changedControl != null && messageList.Width == w && count > 1)
+				{
+					int idx = messageList.Controls.IndexOf(changedControl);
+					if (idx > 0 && messageList.Controls[idx - 1] != dropButton)
+					{
+						startIndex = idx;
+						Control prev = messageList.Controls[idx - 1];
+						y = prev.Location.Y + prev.Height + 8;
+					}
+				}
+
+				for (int i = startIndex; i < count; i++)
 				{
 					Control ctrl = messageList.Controls[i];
 					if (ctrl == dropButton)
@@ -1778,6 +1799,11 @@ namespace AiDesk
 			PendingAttachment pendingAttachment = SelectedAttachment();
 			if (pendingAttachment != null)
 			{
+				CancellationTokenSource taskCts;
+				if (ocrTasks.TryGetValue(pendingAttachment, out taskCts) && taskCts != null)
+				{
+					try { taskCts.Cancel(); } catch { }
+				}
 				attachments.Remove(pendingAttachment);
 				edited.Remove(pendingAttachment);
 				RefreshAttachments((attachments.Count > 0) ? attachments[attachments.Count - 1] : null);
@@ -1823,41 +1849,59 @@ namespace AiDesk
 		{
 			using (FolderBrowserDialog dialog = new FolderBrowserDialog
 			{
-				Description = "选择代码项目文件夹（自动生成 RepoMap 骨架地图并入库混合 RAG 知识库）"
+				Description = "选择代码项目文件夹（单次扫描生成 RepoMap 骨架地图并批量入库混合 RAG 知识库）"
 			})
 			{
 				if (dialog.ShowDialog(this) != DialogResult.OK)
 				{
 					return;
 				}
-				int scannedFiles;
-				activeRepoMap = RepoMap.BuildProjectSkeleton(dialog.SelectedPath, 3600, out scannedFiles);
+				string selectedDir = dialog.SelectedPath;
+				SetStatus("正在后台扫描项目并批量建立索引...");
+				int scannedFiles = 0;
 				int kbFiles = 0;
-				int kbChunks = (knowledgeBase != null) ? knowledgeBase.IndexDirectory(dialog.SelectedPath, out kbFiles) : 0;
+				int kbChunks = 0;
+				List<string> allFiles = null;
+				string repoMapText = null;
+				await Task.Run(delegate
+				{
+					allFiles = RepoMap.EnumerateProjectFiles(selectedDir);
+					repoMapText = RepoMap.BuildProjectSkeleton(selectedDir, allFiles, 3600, out scannedFiles);
+					if (knowledgeBase != null)
+					{
+						kbChunks = knowledgeBase.IndexFilesBatch(selectedDir, allFiles, out kbFiles);
+					}
+				});
+				activeRepoMap = repoMapText;
 				UpdateKbButtonLabel();
 
-				string[] extensions = new string[21]
+				HashSet<string> extensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 				{
 					".cs", ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".c", ".h", ".cpp",
 					".hpp", ".go", ".rs", ".json", ".xml", ".yaml", ".yml", ".sql", ".html", ".css",
 					".vue"
 				};
 				int count = 0;
-				foreach (string path in Directory.EnumerateFiles(dialog.SelectedPath, "*", SearchOption.AllDirectories))
+				if (allFiles != null)
 				{
-					if (path.IndexOf("\\.git\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\bin\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\obj\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\node_modules\\", StringComparison.OrdinalIgnoreCase) < 0 && path.IndexOf("\\__pycache__\\", StringComparison.OrdinalIgnoreCase) < 0 && Array.IndexOf(extensions, Path.GetExtension(path).ToLowerInvariant()) >= 0 && !attachments.Exists((PendingAttachment a) => string.Equals(a.Path, path, StringComparison.OrdinalIgnoreCase)))
+					for (int i = 0; i < allFiles.Count; i++)
 					{
-						await AddAttachment(path);
-						count++;
-						if (count >= 8)
+						string path = allFiles[i];
+						string ext = Path.GetExtension(path) ?? "";
+						if (extensions.Contains(ext) && !attachments.Exists((PendingAttachment a) => string.Equals(a.Path, path, StringComparison.OrdinalIgnoreCase)))
 						{
-							break;
+							await AddAttachment(path);
+							count++;
+							if (count >= 8)
+							{
+								break;
+							}
 						}
 					}
 				}
 				if (scannedFiles > 0 || kbFiles > 0 || count > 0)
 				{
-					SetStatus(string.Format("项目已加载：RepoMap 扫描 {0} 个源码文件，知识库索引 {1} 篇（{2} 切片），已附加前 {3} 个核心文件", scannedFiles, kbFiles, kbChunks, count));
+					SetStatus(string.Format("项目已加载：单次扫描 {0} 个源码文件，知识库批量索引 {1} 篇（{2} 切片），已附加前 {3} 个核心文件", scannedFiles, kbFiles, kbChunks, count));
 				}
 				else
 				{
@@ -1910,9 +1954,13 @@ namespace AiDesk
 			}
 			string prompt;
 			string display;
+			bool preRecalled;
 			try
 			{
-				prompt = PromptComposer.Compose(input.Text, attachments, false, false, out display);
+				int curCtx;
+				int curMaxOut;
+				int curBudget = GetEffectiveBudget(out curCtx, out curMaxOut);
+				prompt = PromptComposer.ComposeForTurn(input.Text, attachments, false, false, curBudget, out display, out preRecalled);
 			}
 			catch (Exception ex)
 			{
@@ -2879,6 +2927,7 @@ namespace AiDesk
 			}
 			try { streamTimer.Stop(); } catch { }
 			try { SaveWindowState(); } catch { }
+			try { ConversationStore.FlushPendingSaves(3000); } catch { }
 			try { closing.Cancel(); } catch { }
 			try { CancelOcrTasks(); } catch { }
 			try { MinerU.Shutdown(); } catch { }

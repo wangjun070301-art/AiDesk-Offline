@@ -101,9 +101,15 @@ namespace AiDesk
 		}
 
 		private static readonly object AsyncSaveLock = new object();
+		private static long globalSaveSeq;
+		private static readonly Dictionary<string, long> LatestSessionSaveSeq = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+		private static int pendingSaveCount;
+		private static readonly System.Threading.ManualResetEventSlim AllSavesIdle = new System.Threading.ManualResetEventSlim(true);
 
 		/// <summary>
-		/// 后台异步原子保存会话，避免在 U 盘或慢速机械盘上阻塞 UI 主线程。
+		/// 后台顺序异步原子保存会话：
+		/// 1. 为每次保存分配单调递增序号，保证旧快照绝不会覆盖新快照；
+		/// 2. 追踪挂起保存计数，配合 FlushPendingSaves 在关窗退出前确保最后一轮完整落盘。
 		/// </summary>
 		public static void SaveBackground(string root, StoredConversation conversation)
 		{
@@ -120,32 +126,77 @@ namespace AiDesk
 			Trim(conversation);
 			string snapshotJson = new JavaScriptSerializer { MaxJsonLength = 67108864 }.Serialize(conversation);
 			string sessionId = SanitizeId(conversation.Id);
+			long seq = System.Threading.Interlocked.Increment(ref globalSaveSeq);
+			lock (LatestSessionSaveSeq)
+			{
+				LatestSessionSaveSeq[sessionId] = seq;
+				pendingSaveCount++;
+				AllSavesIdle.Reset();
+			}
 			System.Threading.Tasks.Task.Run(delegate
 			{
-				lock (AsyncSaveLock)
+				try
 				{
-					try
+					lock (AsyncSaveLock)
 					{
-						string dir = SessionsDir(root);
-						Directory.CreateDirectory(dir);
-						string target = Path.Combine(dir, sessionId + ".json");
-						string temp = target + ".tmp";
-						File.WriteAllText(temp, snapshotJson, Encoding.UTF8);
-						if (File.Exists(target))
+						long latest;
+						lock (LatestSessionSaveSeq)
 						{
-							File.Replace(temp, target, null);
+							latest = LatestSessionSaveSeq.TryGetValue(sessionId, out latest) ? latest : seq;
 						}
-						else
+						if (seq < latest)
 						{
-							File.Move(temp, target);
+							return;
 						}
-						PruneOldSessions(root);
+						try
+						{
+							string dir = SessionsDir(root);
+							Directory.CreateDirectory(dir);
+							string target = Path.Combine(dir, sessionId + ".json");
+							string temp = target + "." + seq + ".tmp";
+							File.WriteAllText(temp, snapshotJson, Encoding.UTF8);
+							if (File.Exists(target))
+							{
+								File.Replace(temp, target, null);
+							}
+							else
+							{
+								File.Move(temp, target);
+							}
+							PruneOldSessions(root);
+						}
+						catch
+						{
+						}
 					}
-					catch
+				}
+				finally
+				{
+					lock (LatestSessionSaveSeq)
 					{
+						pendingSaveCount = Math.Max(0, pendingSaveCount - 1);
+						if (pendingSaveCount == 0)
+						{
+							AllSavesIdle.Set();
+						}
 					}
 				}
 			});
+		}
+
+		/// <summary>
+		/// 等待所有后台异步保存完成，避免用户刚发完/直答后立刻关闭窗口导致最后一条记录丢失。
+		/// </summary>
+		public static bool FlushPendingSaves(int timeoutMs)
+		{
+			try
+			{
+				return AllSavesIdle.Wait(Math.Max(100, timeoutMs));
+			}
+			catch
+			{
+				return false;
+			}
 		}
 
 		public static void Save(string root, StoredConversation conversation)

@@ -59,6 +59,63 @@ namespace AiDesk
 			return prompt;
 		}
 
+		/// <summary>
+		/// 面向单轮推理的上下文感知拼装：
+		/// 1. 若纯文本问题本身超过 MaxContextCharacters，仍严格报错保护；
+		/// 2. 若附件正文合计超过 MaxContextCharacters 或 targetBudgetChars，则在拼接大字符串前先走纯内存分块召回，
+		///    保留完整用户提问并按相关性截取附件证据，彻底消除超 32,000 字附件直接报错拦截的问题。
+		/// </summary>
+		internal static string ComposeForTurn(string question, IEnumerable<PendingAttachment> attachments, bool allowFailed, bool allowImages, int targetBudgetChars, out string display, out bool attachmentRecalled)
+		{
+			attachmentRecalled = false;
+			List<PendingAttachment> list = new List<PendingAttachment>(attachments);
+			string text = (question ?? "").Trim();
+			if (list.Exists((PendingAttachment a) => a.OcrFailed) || (!allowFailed && list.Exists((PendingAttachment a) => !a.Ready && (!allowImages || !a.IsImage))))
+			{
+				throw new InvalidOperationException("请先完成图片识别，或移除失败的附件。");
+			}
+			if (text.Length > MaxContextCharacters)
+			{
+				CheckContextLength(text);
+			}
+			display = (string.IsNullOrWhiteSpace(text) ? "请解答附件中的题目。" : text);
+			foreach (PendingAttachment item in list)
+			{
+				display = display + "\r\n" + ((item != null) ? item.ToString() : null);
+			}
+
+			StringBuilder materialBuilder = new StringBuilder();
+			foreach (PendingAttachment item2 in list)
+			{
+				if (!(item2.IsImage && allowImages))
+				{
+					string bodyText = item2.IsDocument ? CleanOcrText(item2.Text) : (item2.Text ?? "");
+					materialBuilder.Append("\r\n\r\n--- ").Append(item2.IsDocument ? "文档识别内容：" : "代码文件：").Append(item2.Name)
+						.Append(" ---\r\n")
+						.Append(bodyText);
+				}
+			}
+
+			int cap = Math.Min(MaxContextCharacters, Math.Max(1024, targetBudgetChars > 0 ? targetBudgetChars : MaxContextCharacters));
+			if (display.Length + materialBuilder.Length <= MaxContextCharacters)
+			{
+				return display + materialBuilder.ToString();
+			}
+
+			// 超出 32,000 字符上限的附件：前置内存分块召回，保留用户问题完整无损
+			string query = string.IsNullOrWhiteSpace(text) ? display : text;
+			int recallLimit = Math.Max(512, Math.Min(MaxContextCharacters - display.Length - 200, Math.Max(cap - display.Length - 160, 2400)));
+			string materialRaw = materialBuilder.ToString().Trim();
+			string recalled = KnowledgeBase.RecallAttachment(materialRaw, query, recallLimit);
+			attachmentRecalled = true;
+			if (!string.IsNullOrWhiteSpace(recalled))
+			{
+				return display + "\r\n\r\n" + recalled;
+			}
+			int safeLen = Math.Min(materialRaw.Length, Math.Max(512, recallLimit));
+			return display + "\r\n\r\n[附件超过单次上下文上限，以下为前部节选]\r\n" + materialRaw.Substring(0, safeLen);
+		}
+
 		internal static string CleanOcrText(string raw)
 		{
 			if (string.IsNullOrWhiteSpace(raw))
