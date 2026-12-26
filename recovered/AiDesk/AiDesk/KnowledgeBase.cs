@@ -65,7 +65,7 @@ namespace AiDesk
 			kbRootDir = Path.Combine(appRoot, "data", "kb");
 			Directory.CreateDirectory(kbRootDir);
 			indexPath = Path.Combine(kbRootDir, "index.json");
-			builtinSeedMarkerPath = Path.Combine(kbRootDir, "builtin_v300.seeded");
+			builtinSeedMarkerPath = Path.Combine(kbRootDir, "builtin_v450.seeded");
 			Load();
 			if (autoSeedBuiltin && !File.Exists(builtinSeedMarkerPath))
 			{
@@ -131,7 +131,7 @@ namespace AiDesk
 					}
 				}
 				if (totalAdded > 0) { RebuildMemoryIndex(); Save(); }
-				try { File.WriteAllText(builtinSeedMarkerPath, "v3.0", Encoding.UTF8); } catch { }
+				try { File.WriteAllText(builtinSeedMarkerPath, "v4.5", Encoding.UTF8); } catch { }
 			}
 			catch
 			{

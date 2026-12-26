@@ -2632,6 +2632,17 @@ namespace AiDesk
 		{
 			if (req == null) return "";
 			StringBuilder sb = new StringBuilder();
+			if (req.IsAdjustment)
+			{
+				sb.AppendLine("以下代码在本地预览运行成功，但用户希望按下方要求调整画面或逻辑。请输出**完整可运行的单文件代码**（C# 请务必包含完整 using、class 与 Main 入口；不执行任何文件修改或工具调用）：");
+				sb.AppendLine();
+				sb.AppendLine("用户调整要求：" + (req.AdjustmentInstruction ?? "").Trim());
+				sb.AppendLine();
+				sb.Append("```").AppendLine(string.IsNullOrWhiteSpace(req.Language) ? "" : req.Language);
+				sb.AppendLine((req.FailedCode ?? "").TrimEnd());
+				sb.AppendLine("```");
+				return sb.ToString();
+			}
 			sb.AppendLine("以下代码在本地预览运行报错，请仅基于下方失败代码快照与错误摘要分析出错原因，并输出**完整可运行的单文件代码**（C# 请务必包含完整 using、class 与 Main 入口，不要只输出单个方法片段；不执行任何文件修改或工具调用）：");
 			sb.AppendLine();
 			sb.Append("```").AppendLine(string.IsNullOrWhiteSpace(req.Language) ? "" : req.Language);
@@ -2744,11 +2755,16 @@ namespace AiDesk
 				RefreshSessionSelector(conversation.Id, allSessions);
 			}
 
-			string confirmMsg = "即将向当前来源会话提交只读诊断请求（不会覆盖输入框草稿，也不会附带无关文件/项目上下文）：\r\n\r\n" +
+			string detailLine = req.IsAdjustment
+				? ("调整要求：" + (req.AdjustmentInstruction ?? ""))
+				: ("错误摘要预览：\r\n" + (req.ErrorExcerpt.Length > 360 ? req.ErrorExcerpt.Substring(0, 360) + "..." : req.ErrorExcerpt));
+			string confirmMsg = (req.IsAdjustment
+				? "即将向当前来源会话提交代码调整请求（不会覆盖输入框草稿，也不会附带无关文件/项目上下文）：\r\n\r\n"
+				: "即将向当前来源会话提交只读诊断请求（不会覆盖输入框草稿，也不会附带无关文件/项目上下文）：\r\n\r\n") +
 				(req.CodeModifiedAfterFail ? "[提示] 编辑器代码已在报错后被修改，本次将发送报错当时的失败代码快照。\r\n\r\n" : "") +
 				(hasDraftOrAttachments ? "[提示] 检测到当前输入框有草稿或待发送附件，本次提交将原样保留它们。\r\n\r\n" : "") +
-				"错误摘要预览：\r\n" + (req.ErrorExcerpt.Length > 360 ? req.ErrorExcerpt.Substring(0, 360) + "..." : req.ErrorExcerpt);
-			DialogResult confirm = MessageBox.Show(this, confirmMsg, "确认请本地 AI 分析报错", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+				detailLine;
+			DialogResult confirm = MessageBox.Show(this, confirmMsg, req.IsAdjustment ? "确认让本地 AI 调整代码" : "确认请本地 AI 分析报错", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
 			if (confirm != DialogResult.Yes)
 			{
 				return false;

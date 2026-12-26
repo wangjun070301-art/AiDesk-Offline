@@ -103,6 +103,7 @@ namespace AiDesk
 		private long activeRunId;
 		private long heldSlotRunId;
 		private CodePreviewResult lastResult;
+		private string lastRunCodeSnapshot;
 		private string failedCodeSnapshot;
 		private long failedRunId;
 		private bool codeModifiedAfterFail;
@@ -1199,15 +1200,24 @@ namespace AiDesk
 					: string.Format("{0} ms", res.ElapsedMs);
 				SetStatusText(string.Format("{0} · {1}", res.Summary, timing));
 
-				// D: 仅编译失败或运行失败允许请 AI 分析，并绑定失败代码快照
-				bool canAskAi = (res.EndReason == PreviewEndReason.CompileError || res.EndReason == PreviewEndReason.RuntimeError) && onRequestAiFix != null;
-				if (canAskAi)
+				// D + v4.5: 报错时提供“请 AI 分析”，运行成功时提供“让 AI 调整”（可填一句话修改画面/逻辑）
+				lastRunCodeSnapshot = currentCode;
+				bool isFixableError = (res.EndReason == PreviewEndReason.CompileError || res.EndReason == PreviewEndReason.RuntimeError);
+				bool canAskAi = (isFixableError || res.Success) && onRequestAiFix != null;
+				if (isFixableError)
 				{
 					failedCodeSnapshot = currentCode;
 					failedRunId = runId;
 					codeModifiedAfterFail = false;
+					fixWithAiButton.Text = "请 AI 分析";
+				}
+				else if (res.Success)
+				{
+					failedRunId = runId;
+					fixWithAiButton.Text = "让 AI 调整";
 				}
 				fixWithAiButton.Enabled = canAskAi;
+				LayoutTopBar();
 			}
 			catch (OperationCanceledException)
 			{
@@ -1415,17 +1425,79 @@ namespace AiDesk
 			}
 		}
 
+		private string PromptAdjustmentInstruction()
+		{
+			using (Form dlg = new Form())
+			{
+				dlg.Text = "让 AI 调整预览效果";
+				dlg.Size = new Size(S(440), S(180));
+				dlg.StartPosition = FormStartPosition.CenterParent;
+				dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+				dlg.MaximizeBox = false;
+				dlg.MinimizeBox = false;
+				dlg.Font = new Font("Microsoft YaHei UI", 9f);
+
+				Label tip = new Label
+				{
+					Text = "请描述希望如何调整当前代码或画面（例如：把笑脸涂成黄色、嘴巴改成微笑弧线）：",
+					Location = new Point(S(14), S(14)),
+					Width = S(396),
+					Height = S(36)
+				};
+				TextBox tb = new TextBox
+				{
+					Location = new Point(S(14), S(54)),
+					Width = S(396),
+					Font = new Font("Microsoft YaHei UI", 9.5f)
+				};
+				Button ok = new Button
+				{
+					Text = "提交调整",
+					DialogResult = DialogResult.OK,
+					Location = new Point(S(240), S(96)),
+					Width = S(82),
+					Height = S(30)
+				};
+				Button cancel = new Button
+				{
+					Text = "取消",
+					DialogResult = DialogResult.Cancel,
+					Location = new Point(S(328), S(96)),
+					Width = S(82),
+					Height = S(30)
+				};
+				dlg.Controls.Add(tip);
+				dlg.Controls.Add(tb);
+				dlg.Controls.Add(ok);
+				dlg.Controls.Add(cancel);
+				dlg.AcceptButton = ok;
+				dlg.CancelButton = cancel;
+				return (dlg.ShowDialog(this) == DialogResult.OK) ? (tb.Text ?? "").Trim() : null;
+			}
+		}
+
 		private async Task OnFixWithAiClickedAsync()
 		{
 			if (onRequestAiFix == null || lastResult == null || failedRunId <= 0) return;
-			if (lastResult.EndReason != PreviewEndReason.CompileError && lastResult.EndReason != PreviewEndReason.RuntimeError)
+			bool isAdjust = lastResult.Success;
+			if (!isAdjust && lastResult.EndReason != PreviewEndReason.CompileError && lastResult.EndReason != PreviewEndReason.RuntimeError)
 			{
-				SetStatusText("仅编译或运行报错可提交 AI 分析");
+				SetStatusText("仅运行成功或编译/运行报错可提交 AI 处理");
 				return;
 			}
 
-			string codeForFix = failedCodeSnapshot ?? (codeEditor.Text ?? "");
-			string excerpt = CodePreviewRunner.BuildErrorExcerpt(lastResult.Stderr, lastResult.Summary, 2000);
+			string adjustNote = null;
+			if (isAdjust)
+			{
+				adjustNote = PromptAdjustmentInstruction();
+				if (string.IsNullOrWhiteSpace(adjustNote))
+				{
+					return;
+				}
+			}
+
+			string codeForFix = isAdjust ? (lastRunCodeSnapshot ?? (codeEditor.Text ?? "")) : (failedCodeSnapshot ?? (codeEditor.Text ?? ""));
+			string excerpt = isAdjust ? "" : CodePreviewRunner.BuildErrorExcerpt(lastResult.Stderr, lastResult.Summary, 2000);
 			PreviewFixRequest req = new PreviewFixRequest
 			{
 				SourceConversationId = sourceConversationId,
@@ -1434,7 +1506,9 @@ namespace AiDesk
 				FailedCode = codeForFix,
 				ErrorExcerpt = excerpt,
 				Summary = lastResult.Summary,
-				CodeModifiedAfterFail = codeModifiedAfterFail
+				CodeModifiedAfterFail = !isAdjust && codeModifiedAfterFail,
+				IsAdjustment = isAdjust,
+				AdjustmentInstruction = adjustNote
 			};
 
 			fixWithAiButton.Enabled = false;

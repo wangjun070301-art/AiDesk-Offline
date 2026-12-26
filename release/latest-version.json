@@ -1,5 +1,5 @@
 {
-  "version": "4.4.7",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.7/AiDesk.exe",
-  "notes": "AiDesk v4.4.7 控制台直接交互输入（彻底移除底部多余输入框）：逐行交互模式下彻底隐藏底部输入栏，运行后自动聚焦黑色控制台，像真实终端一样直接敲字按回车发送给程序（自动保护历史输出不可误删、支持中文 IME 选词防误发与 Ctrl+D 结束输入）；55/55 全量回归通过"
+  "version": "4.5.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.5.0/AiDesk.exe",
+  "notes": "AiDesk v4.5.0 全语言高频实战程序知识库升级 + 预览窗“让 AI 调整”闭环：1.为 Python(matplotlib笑脸/图表/tkinter/交互)、C#(DataTable计算器/WinForms/机试多态LINQ)、Java(Scanner计算器/Swing/集合排序)、HTML/SVG/Canvas(笑脸/计数器)、C/C++ 全部补充精选可运行实战模板，升级自动刷新本地知识库(builtin_v450.seeded)；2.预览窗代码跑通后按钮自动变为“让 AI 调整”，看完画面不满意输入一句话即可连同代码快照发回主窗精准微调；3.56/56 全量回归通过"
 }

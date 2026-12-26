@@ -84,6 +84,7 @@ internal static class FocusedTests
             TestV443UsbRealChatSnippets();
             TestV444DotnetBuildErrorPreservedOverStaleCscError();
             TestV445MultiLanguageRealExamSuite();
+            TestV450KbCommonProgramTemplatesRecallAndAdjustFlow();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -1922,6 +1923,71 @@ internal static class FocusedTests
             Assert(cCap != null && cppCap != null && !string.IsNullOrEmpty(cCap.StatusSummary) && !string.IsNullOrEmpty(cppCap.StatusSummary), "C/C++ capability probe must return clean status");
         }
         Console.WriteLine("  [PASS] v4.4.5 Multi-language real exam suite (Python matplotlib/tkinter, Java package/UTF-8/multi-class, HTML5, C/C++)");
+    }
+
+    private static void TestV450KbCommonProgramTemplatesRecallAndAdjustFlow()
+    {
+        string kbTmp = Path.Combine(Path.GetTempPath(), "AiDeskKbV450_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        Directory.CreateDirectory(kbTmp);
+        try
+        {
+            KnowledgeBase kb = new KnowledgeBase(kbTmp, true);
+            Assert(kb.DocumentCount == 6, "Must preserve 6 builtin KB books, got " + kb.DocumentCount);
+
+            string pySmileRag = kb.BuildRagContextBlock("用 Python 画一个笑脸", 3, 1800);
+            Assert(pySmileRag.Contains("Arc(") && pySmileRag.Contains("theta1=205"), "Python smiley query must recall matplotlib Arc template");
+
+            string csCalcRag = kb.BuildRagContextBlock("用 C# 写一个控制台计算器", 3, 1800);
+            Assert(csCalcRag.Contains("DataTable") && csCalcRag.Contains("Compute"), "C# calculator query must recall DataTable.Compute template");
+
+            string javaSwingRag = kb.BuildRagContextBlock("用 Java Swing 写一个计数器窗口", 3, 1800);
+            Assert(javaSwingRag.Contains("JFrame") && javaSwingRag.Contains("SwingUtilities"), "Java Swing query must recall JFrame counter template");
+
+            string htmlSmileRag = kb.BuildRagContextBlock("用 HTML SVG 画一个笑脸", 3, 1800);
+            Assert(htmlSmileRag.Contains("Q 100 156") || htmlSmileRag.Contains("SVG 标准笑脸"), "HTML SVG smiley query must recall SVG path template");
+
+            string cppSortRag = kb.BuildRagContextBlock("用 C++ 写学生成绩排序", 3, 1800);
+            Assert(cppSortRag.Contains("std::sort") && cppSortRag.Contains("Student"), "C++ student sort query must recall std::sort template");
+
+            // 验证运行后“让 AI 调整”提示词构造
+            string adjustPrompt = MainForm.BuildIsolatedPreviewDiagnosticPrompt(new PreviewFixRequest
+            {
+                IsAdjustment = true,
+                AdjustmentInstruction = "把笑脸涂成黄色、嘴巴改成微笑弧线",
+                Language = "python",
+                FailedCode = "plt.plot([1,2])"
+            });
+            Assert(adjustPrompt.Contains("把笑脸涂成黄色") && adjustPrompt.Contains("plt.plot([1,2])") && adjustPrompt.Contains("完整可运行"), "Adjustment prompt must include user instruction and code snapshot");
+
+            // 实跑知识库里的标准 Python 笑脸模板，验证零报错且输出有效 PNG
+            using (CodePreviewRunner runner = new CodePreviewRunner(ResolveTestAppRoot()))
+            {
+                string smileyCode =
+                    "import matplotlib.pyplot as plt\n" +
+                    "from matplotlib.patches import Circle, Arc\n" +
+                    "fig, ax = plt.subplots(figsize=(4, 4))\n" +
+                    "ax.set_xlim(-1.5, 1.5); ax.set_ylim(-1.5, 1.5); ax.set_aspect('equal'); ax.axis('off')\n" +
+                    "ax.add_patch(Circle((0, 0), 1.0, facecolor='#FFD93D', edgecolor='#333', linewidth=3))\n" +
+                    "ax.add_patch(Circle((-0.35, 0.28), 0.11, facecolor='#222'))\n" +
+                    "ax.add_patch(Circle((0.35, 0.28), 0.11, facecolor='#222'))\n" +
+                    "ax.add_patch(Arc((0, -0.05), 1.0, 0.85, angle=0, theta1=205, theta2=335, color='#222', linewidth=4))\n" +
+                    "plt.title('笑脸'); plt.show()\n";
+                CodePreviewResult res = runner.RunAsync(new CodePreviewRequest
+                {
+                    RawLanguage = "python",
+                    Code = smileyCode,
+                    InputMode = PreviewInputMode.None,
+                    InputModeExplicit = true,
+                    ConsoleTimeoutMs = 20000
+                }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                Assert(res.Success && res.ImagePaths.Count == 1 && new FileInfo(res.ImagePaths[0]).Length > 1000, "KB Python smiley template must render a valid PNG");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(kbTmp, true); } catch { }
+        }
+        Console.WriteLine("  [PASS] v4.5.0 Multi-language KB common program templates recall, smiley PNG render & AI adjust prompt");
     }
 
     private static void Assert(bool condition, string message)

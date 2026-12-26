@@ -78,6 +78,8 @@ namespace AiDesk
 		public string ErrorExcerpt;
 		public string Summary;
 		public bool CodeModifiedAfterFail;
+		public bool IsAdjustment;
+		public string AdjustmentInstruction;
 	}
 
 	internal sealed class CodePreviewRequest
