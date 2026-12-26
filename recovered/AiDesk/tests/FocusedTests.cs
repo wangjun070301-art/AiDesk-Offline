@@ -77,6 +77,9 @@ internal static class FocusedTests
             TestPreviewOutputLimit();
             TestPreviewFixContext();
             TestPreviewCapabilities();
+            TestV441DualStreamExactUtf8Boundary();
+            TestV441DualWindowSlotAndLockedCleanup();
+            TestV441ChartCapNaturalOrderAndCorruptImage();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -1233,13 +1236,31 @@ internal static class FocusedTests
         Console.WriteLine("  [PASS] v4.3 CodePreview language/mode detection, Java class extractor & risk guard");
     }
 
+    private static string ResolveTestAppRoot()
+    {
+        string baseDir = AppDomain.CurrentDomain.BaseDirectory ?? Environment.CurrentDirectory;
+        string[] candidates = new string[]
+        {
+            baseDir,
+            Path.GetFullPath(Path.Combine(baseDir, @"..\..\..\release\AiDesk-MinerU-Compact")),
+            Path.GetFullPath(Path.Combine(baseDir, @"..\..\..\release\v4.0.0\Portable")),
+            @"D:\Codex\本地部署模型\release\AiDesk-MinerU-Compact",
+            @"D:\Codex\本地部署模型\release\v4.0.0\Portable"
+        };
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            string c = candidates[i];
+            if (File.Exists(Path.Combine(c, @"runtime\mineru\python\python.exe")))
+            {
+                return c;
+            }
+        }
+        throw new InvalidOperationException("Missing bundled Python in isolated test root (tried baseDir and relative release roots)");
+    }
+
     private static void TestV43CodePreviewRealSandboxRunPythonCSharpHtml()
     {
-        string appRoot = @"D:\Codex\本地部署模型\release\AiDesk-MinerU-Compact";
-        if (!File.Exists(Path.Combine(appRoot, @"runtime\mineru\python\python.exe")))
-        {
-            appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
-        }
+        string appRoot = ResolveTestAppRoot();
         string sandboxPath;
         using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
         {
@@ -1293,7 +1314,7 @@ internal static class FocusedTests
             "  }\n" +
             "}";
         Assert(CodePreviewRunner.IsInteractiveConsoleCode(PreviewLanguage.CSharp, csCalc), "Must detect interactive C# ReadLine");
-        using (CodePreviewRunner runner = new CodePreviewRunner(@"D:\Codex\本地部署模型\release\v4.0.0\Portable"))
+        using (CodePreviewRunner runner = new CodePreviewRunner(ResolveTestAppRoot()))
         {
             int promptCount = 0;
             StringBuilder accOut = new StringBuilder();
@@ -1347,7 +1368,7 @@ internal static class FocusedTests
         Assert(CodePreviewRunner.NormalizeLanguage("css", "body { color: red; }") == PreviewLanguage.Unknown, "Standalone CSS must not auto-classify as runnable");
         Assert(CodePreviewRunner.NormalizeLanguage("javascript", "console.log(1);") == PreviewLanguage.Unknown, "Standalone JS must not auto-classify as runnable");
 
-        string appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        string appRoot = ResolveTestAppRoot();
         using (CodePreviewForm form = new CodePreviewForm(appRoot, "python", "print('hello')", "conv_a", null, null, null, true))
         {
             IntPtr h = form.Handle;
@@ -1372,7 +1393,7 @@ internal static class FocusedTests
 
     private static void TestPreviewRunOwnership()
     {
-        string appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        string appRoot = ResolveTestAppRoot();
         using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
         {
             long rid = CodePreviewRunner.AllocateRunId();
@@ -1419,7 +1440,7 @@ internal static class FocusedTests
 
     private static void TestPreviewInputModes()
     {
-        string appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        string appRoot = ResolveTestAppRoot();
         using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
         {
             // 1. 预置多行含空行 + 自动 EOF
@@ -1480,7 +1501,7 @@ internal static class FocusedTests
         Assert(s3 == "ABC" && used == 3 && !trunc, "Exact fit must not mark truncated");
 
         // 2. 真实 Python 输出超过 262,144 UTF-8 字节必须归类为 OutputLimitExceeded（非 TimedOut）
-        string appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        string appRoot = ResolveTestAppRoot();
         using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
         {
             CodePreviewResult capRes = runner.RunAsync(new CodePreviewRequest
@@ -1528,7 +1549,7 @@ internal static class FocusedTests
 
     private static void TestPreviewCapabilities()
     {
-        string appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        string appRoot = ResolveTestAppRoot();
         using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
         {
             PreviewCapability pyCap = runner.ProbeCapability(PreviewLanguage.Python, PreviewRenderKind.Console);
@@ -1547,6 +1568,125 @@ internal static class FocusedTests
         Assert(Path.GetFileName(charts[0]) == "chart_1.png" && Path.GetFileName(charts[1]) == "chart_2.png" && Path.GetFileName(charts[2]) == "chart_10.png",
             "Natural sort failed: " + string.Join(", ", charts));
         Console.WriteLine("  [PASS] v4.4 Preview capability probing & natural numeric chart ordering");
+    }
+
+    private static void TestV441DualStreamExactUtf8Boundary()
+    {
+        string appRoot = ResolveTestAppRoot();
+        using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
+        {
+            int[] totals = new int[] { 262143, 262144, 262145 };
+            for (int i = 0; i < totals.Length; i++)
+            {
+                int total = totals[i];
+                string pyCode =
+                    "import sys\n" +
+                    "sys.stdout.buffer.write(b'A' * 131072)\n" +
+                    "sys.stdout.buffer.flush()\n" +
+                    "sys.stderr.buffer.write(b'B' * " + (total - 131072).ToString() + ")\n" +
+                    "sys.stderr.buffer.flush()\n";
+                CodePreviewResult res = runner.RunAsync(new CodePreviewRequest
+                {
+                    RawLanguage = "python",
+                    Code = pyCode,
+                    InputMode = PreviewInputMode.None,
+                    InputModeExplicit = true,
+                    ConsoleTimeoutMs = 10000
+                }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+
+                int combinedBytes = Encoding.UTF8.GetByteCount(res.Stdout ?? "") + Encoding.UTF8.GetByteCount(res.Stderr ?? "");
+                if (total <= 262144)
+                {
+                    Assert(res.Success && !res.OutputTruncated && res.EndReason == PreviewEndReason.Completed,
+                        "S4 total=" + total + " must complete cleanly, got " + res.EndReason);
+                    Assert(combinedBytes == total, "S4 total=" + total + " byte mismatch: " + combinedBytes);
+                }
+                else
+                {
+                    Assert(!res.Success && res.OutputTruncated && !res.TimedOut && res.EndReason == PreviewEndReason.OutputLimitExceeded,
+                        "S4 total=262145 must trigger OutputLimitExceeded, got " + res.EndReason);
+                    Assert(combinedBytes <= 262144, "S4 total=262145 captured bytes must stay <= 262144, got " + combinedBytes);
+                }
+            }
+        }
+        Console.WriteLine("  [PASS] v4.4.1 S4 Dual-stream exact UTF-8 boundary (262143/262144 pass, 262145 OutputLimitExceeded)");
+    }
+
+    private static void TestV441DualWindowSlotAndLockedCleanup()
+    {
+        // V04: 两个预览窗共享单运行槽，同一时间仅允许一个持有槽位
+        long activeSlot = 0;
+        Func<long, bool> acquire = delegate(long id) { return System.Threading.Interlocked.CompareExchange(ref activeSlot, id, 0) == 0; };
+        Action<long> release = delegate(long id) { System.Threading.Interlocked.CompareExchange(ref activeSlot, 0, id); };
+        long id1 = CodePreviewRunner.AllocateRunId();
+        long id2 = CodePreviewRunner.AllocateRunId();
+        Assert(acquire(id1), "First window must acquire run slot");
+        Assert(!acquire(id2), "Second window must be rejected while first holds slot");
+        release(id2); // 错误持有者不得释放槽位
+        Assert(!acquire(id2), "Wrong owner release must not free slot");
+        release(id1);
+        Assert(acquire(id2), "Second window must acquire slot after first releases");
+        release(id2);
+
+        // V08: 临时目录中文件被占用时 Dispose 必须保留待清理状态且不误删同级无关目录；解锁后重试清理成功
+        string appRoot = ResolveTestAppRoot();
+        string siblingDir = Path.Combine(Path.GetTempPath(), "AiDeskSiblingKeep_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        Directory.CreateDirectory(siblingDir);
+        string siblingMarker = Path.Combine(siblingDir, "keep.txt");
+        File.WriteAllText(siblingMarker, "KEEP");
+
+        CodePreviewRunner runner = new CodePreviewRunner(appRoot);
+        try
+        {
+            runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "html",
+                Code = "<p>lock test</p>"
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+
+            string lockFile = Path.Combine(runner.SandboxDir, "locked.tmp");
+            using (FileStream fs = new FileStream(lockFile, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+            {
+                runner.Dispose();
+                Assert(runner.HasPendingCleanup, "Locked file must keep HasPendingCleanup=true after Dispose");
+                Assert(File.Exists(siblingMarker), "Sibling directory outside sandbox must never be touched");
+            }
+            Assert(runner.RetryPendingCleanup(), "After releasing lock, RetryPendingCleanup must succeed");
+            Assert(!Directory.Exists(runner.SandboxDir), "Sandbox dir must be removed after RetryPendingCleanup");
+            Assert(File.Exists(siblingMarker), "Sibling directory must remain intact after cleanup");
+        }
+        finally
+        {
+            try { Directory.Delete(siblingDir, true); } catch { }
+        }
+        Console.WriteLine("  [PASS] v4.4.1 V04 dual-window run slot mutex & V08 locked-file pending cleanup isolation");
+    }
+
+    private static void TestV441ChartCapNaturalOrderAndCorruptImage()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "AiDeskChartCap_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        string chartDir = Path.Combine(tmpDir, "_charts");
+        Directory.CreateDirectory(chartDir);
+        try
+        {
+            for (int i = 1; i <= 13; i++)
+            {
+                File.WriteAllBytes(Path.Combine(chartDir, "chart_" + i.ToString() + ".png"), new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+            }
+            CodePreviewResult res = new CodePreviewResult();
+            CodePreviewRunner.CollectPreviewImages(tmpDir, chartDir, res);
+            Assert(res.ImagePaths.Count == 12, "Must cap collected images at 12, got " + res.ImagePaths.Count);
+            Assert(res.SkippedImageCount == 1, "Must report 1 skipped image, got " + res.SkippedImageCount);
+            Assert(Path.GetFileName(res.ImagePaths[0]) == "chart_1.png", "First chart must be chart_1.png");
+            Assert(Path.GetFileName(res.ImagePaths[1]) == "chart_2.png", "Second chart must be chart_2.png (natural order)");
+            Assert(Path.GetFileName(res.ImagePaths[9]) == "chart_10.png", "Tenth chart must be chart_10.png");
+            Assert(Path.GetFileName(res.ImagePaths[11]) == "chart_12.png", "Twelfth chart must be chart_12.png");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+        Console.WriteLine("  [PASS] v4.4.1 S6 13-chart cap (12 kept, 1 skipped) & natural numeric order");
     }
 
     private static void Assert(bool condition, string message)

@@ -2,11 +2,18 @@
 param(
     [Parameter(Mandatory)][string]$ExePath,
     [Parameter(Mandatory)][string]$OutputDir,
-    [string]$LightModel
+    [string]$LightModel,
+    [string]$SourceRoot
 )
 
 $ErrorActionPreference = 'Stop'
-$source = Join-Path $PSScriptRoot 'AiDesk-MinerU-Compact'
+if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
+    $compactCandidate = Join-Path $PSScriptRoot 'AiDesk-MinerU-Compact'
+    $portableCandidate = Join-Path $PSScriptRoot 'v4.0.0\Portable'
+    $source = if (Test-Path -LiteralPath $compactCandidate -PathType Container) { $compactCandidate } else { $portableCandidate }
+} else {
+    $source = $SourceRoot
+}
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir).TrimEnd('\')
 if (($output + '\').StartsWith($source + '\', [StringComparison]::OrdinalIgnoreCase) -or
     ((Test-Path -LiteralPath $output) -and

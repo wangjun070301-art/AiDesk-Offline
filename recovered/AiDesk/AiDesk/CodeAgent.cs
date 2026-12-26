@@ -97,20 +97,40 @@ namespace AiDesk
 			{
 				return list;
 			}
+			// 防止超长无换行 stderr（如 128KB 刷屏）触发正则二次方回溯卡死：仅保留头尾 8KB 并跳过单行超 2048 字符的噪声行
+			string bounded = errorText;
+			if (bounded.Length > 16384)
+			{
+				bounded = bounded.Substring(0, 8192) + "\n" + bounded.Substring(bounded.Length - 8192);
+			}
+			StringBuilder safeLines = new StringBuilder();
+			string[] rawLines = bounded.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+			for (int i = 0; i < rawLines.Length; i++)
+			{
+				if (rawLines[i].Length <= 2048)
+				{
+					safeLines.AppendLine(rawLines[i]);
+				}
+			}
+			string scanText = safeLines.ToString();
+			if (string.IsNullOrWhiteSpace(scanText))
+			{
+				return list;
+			}
 			HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
 			// Python: File "C:\path\foo.py", line 42
-			foreach (Match m in Regex.Matches(errorText, @"File\s+""([^""]+)"",\s*line\s+(\d+)", RegexOptions.IgnoreCase))
+			foreach (Match m in Regex.Matches(scanText, @"File\s+""([^""]+)"",\s*line\s+(\d+)", RegexOptions.IgnoreCase))
 			{
 				AddUniqueLocation(list, seen, m.Groups[1].Value, SafeInt(m.Groups[2].Value), "PY", m.Value);
 			}
 			// C# csc.exe: Foo.cs(42,15): error CS0246: ...
-			foreach (Match m in Regex.Matches(errorText, @"([^\r\n:""<>|]+\.cs)\((\d+),\d+\):\s*error\s+(CS\d+):([^\r\n]+)", RegexOptions.IgnoreCase))
+			foreach (Match m in Regex.Matches(scanText, @"([^\r\n:""<>|]+\.cs)\((\d+),\d+\):\s*error\s+(CS\d+):([^\r\n]+)", RegexOptions.IgnoreCase))
 			{
 				AddUniqueLocation(list, seen, m.Groups[1].Value.Trim(), SafeInt(m.Groups[2].Value), m.Groups[3].Value, m.Groups[4].Value.Trim());
 			}
 			// JS / TS / Node / GCC: foo.js:42:10 or foo.c:42:5: error:
-			foreach (Match m in Regex.Matches(errorText, @"([^\s\(\)""'<>|]+\.(?:js|ts|jsx|tsx|py|c|cpp|h|java|go)):(\d+)(?::\d+)?", RegexOptions.IgnoreCase))
+			foreach (Match m in Regex.Matches(scanText, @"([^\s\(\)""'<>|]+\.(?:js|ts|jsx|tsx|py|c|cpp|h|java|go)):(\d+)(?::\d+)?", RegexOptions.IgnoreCase))
 			{
 				AddUniqueLocation(list, seen, m.Groups[1].Value.Trim(), SafeInt(m.Groups[2].Value), "LINE", m.Value);
 			}

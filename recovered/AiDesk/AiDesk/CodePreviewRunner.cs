@@ -945,7 +945,10 @@ namespace AiDesk
 					{
 						res.Stderr = RemapInjectedPythonLineNumbers(res.Stderr, res.InjectedHeaderLines);
 					}
-					res.ErrorLocations = CodeAgent.ParseErrorLocations(res.Stderr);
+					if (!res.Success)
+					{
+						res.ErrorLocations = CodeAgent.ParseErrorLocations(BuildErrorExcerpt(res.Stderr, "", 8192));
+					}
 				}
 			}
 			return res;
@@ -1076,7 +1079,7 @@ namespace AiDesk
 			}
 		}
 
-		private static void CollectPreviewImages(string runDir, string chartDir, CodePreviewResult res)
+		internal static void CollectPreviewImages(string runDir, string chartDir, CodePreviewResult res)
 		{
 			List<string> candidates = new List<string>();
 			if (Directory.Exists(chartDir))
@@ -1769,6 +1772,22 @@ namespace AiDesk
 			if (!report.JobAssigned) return false;
 			if (report.RequestedCpuCapPercent > 0 && !report.CpuRateLimitApplied) return false;
 			return true;
+		}
+
+		internal bool RetryPendingCleanup()
+		{
+			TryCleanupOldRunDirs(null);
+			try
+			{
+				if (Directory.Exists(sandboxDir))
+				{
+					Directory.Delete(sandboxDir, true);
+				}
+			}
+			catch
+			{
+			}
+			return !HasPendingCleanup;
 		}
 
 		public void Dispose()

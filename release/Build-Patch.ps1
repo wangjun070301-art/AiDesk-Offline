@@ -93,8 +93,15 @@ $stageDir = Join-Path $env:TEMP ('aidesk-patch-stage-' + [Guid]::NewGuid().ToStr
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 try {
     $fileEntries = @()
+    $sourceBootstrap = Join-Path $repoRoot 'recovered\AiDesk\offline_bootstrap.py'
     foreach ($rel in $patchRelPaths) {
-        $src = if ($rel -eq 'AiDesk.exe' -and -not [string]::IsNullOrWhiteSpace($BuiltExePath)) { $BuiltExePath } else { Join-Path $packageRoot ($rel.Replace('/', '\')) }
+        if ($rel -eq 'AiDesk.exe' -and -not [string]::IsNullOrWhiteSpace($BuiltExePath)) {
+            $src = $BuiltExePath
+        } elseif ($rel -eq 'runtime/mineru/offline_bootstrap.py' -and (Test-Path -LiteralPath $sourceBootstrap -PathType Leaf)) {
+            $src = $sourceBootstrap
+        } else {
+            $src = Join-Path $packageRoot ($rel.Replace('/', '\'))
+        }
         $dst = Join-Path $stageDir ($rel.Replace('/', '\'))
         New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
         Copy-Item -LiteralPath $src -Destination $dst -Force

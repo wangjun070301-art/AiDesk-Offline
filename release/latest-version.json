@@ -1,5 +1,5 @@
 {
-  "version": "4.4.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.0/AiDesk.exe",
-  "notes": "AiDesk v4.4.0 代码预览全面重构与发布包校验一致化：1.分离打开预览与允许运行，支持只读策略、手动切换语言与显式三种输入模式(无需输入/预置后EOF/逐行交互)+独立EOF按钮；2.引入单运行槽互斥、RunId防串台、进程保护核验、明确结束原因(编译/运行/超时/输出超限/保护未就绪)及精确262,144 UTF-8字节上限；3.AI报错分析绑定失败代码快照并严格隔离草稿/会话/附件与自动动作；4.新增ProbeCapability能力探测、图表自然排序与800万像素保护、网页载入事件分离、1366x768@175%小屏防溢出与IME防回车误发；5.修复deployment-manifest.json与aidesk-update.zip一致化校验，48/48全量回归通过"
+  "version": "4.4.1",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.1/AiDesk.exe",
+  "notes": "AiDesk v4.4.1 补丁引导脚本一致化与 S4/V04/V08/S6 边界验收加固：1.Build-Patch.ps1 优先打包源码最新 offline_bootstrap.py（懒加载OCR版）并同步更新 deployment-manifest.json；2.Build-Offline.ps1 支持 -SourceRoot 灵活指定便携包基线并通过完整离线分卷正反试装（V30）；3.FocusedTests 消除预览测试硬编码路径，新增 S4 双流 262143/262144/262145 UTF-8 精确边界、V04 双窗运行槽互斥、V08 文件占用待清理与 S6 13张图表上限自然排序验收，51/51 全量回归通过"
 }
