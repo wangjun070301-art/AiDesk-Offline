@@ -1,5 +1,5 @@
 {
-  "version": "4.4.5",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.5/AiDesk.exe",
-  "notes": "AiDesk v4.4.5 全语言代码预览实测修复：1.Python tkinter/turtle GUI 自动识别内置精简 Python 缺失 tkinter 并切换本机系统 Python 运行；matplotlib 增加 atexit 自动捕获（忘记写 plt.show() 也能出图）；2.Java 支持 package 包声明（javac -d + 完整包类名运行）、修复 JDK 21 Windows 中文输出乱码（-J-Dfile.encoding=UTF-8 / -Dsun.stdout.encoding=UTF-8）并支持无 public class 的多类文件自动定位 main 类；3.C/C++ 补充 UTF-8 编译参数、-std=c++17 与常见 MinGW/MSYS2 目录探测；4.55/55 全量回归通过"
+  "version": "4.4.6",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.6/AiDesk.exe",
+  "notes": "AiDesk v4.4.6 预览窗底部输入栏极简瘦身：移除逐行交互模式下冗长的提示文字行与多余的独立 EOF 按钮，改为单行极简输入框（内嵌浅灰提示文案 + Ctrl+D 快捷键发 EOF）+ 简洁“发送”按钮，释放更多代码与输出可视空间；55/55 全量回归通过"
 }

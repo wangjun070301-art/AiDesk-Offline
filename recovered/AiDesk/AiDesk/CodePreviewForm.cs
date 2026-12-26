@@ -53,7 +53,10 @@ namespace AiDesk
 		private static extern int GetScrollPos(IntPtr hWnd, int nBar);
 		[DllImport("user32.dll")]
 		private static extern bool GetScrollRange(IntPtr hWnd, int nBar, out int lpMinPos, out int lpMaxPos);
+		[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+		private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wp, string lp);
 		private const int SB_VERT = 1;
+		private const int EM_SETCUEBANNER = 0x1501;
 
 		private sealed class ConsoleChunk
 		{
@@ -342,36 +345,37 @@ namespace AiDesk
 			topBar.Controls.Add(fixWithAiButton);
 			topBar.Controls.Add(statusLabel);
 
-			// 底部输入区：根据 InputMode 动态切换隐藏 / 预置多行 / 逐行交互
-			int labelH = Math.Max(S(20), TextRenderer.MeasureText("输入", uiPlainFont).Height + S(4));
-			int inputRowH = Math.Max(S(32), TextRenderer.MeasureText("发送", uiBtnFont).Height + S(10));
+			// 底部精简输入区：逐行交互仅保留单行输入框+发送按钮（Ctrl+D 可发 EOF），无冗余提示栏
+			int labelH = Math.Max(S(18), TextRenderer.MeasureText("预置输入", uiPlainFont).Height + S(2));
+			int inputRowH = Math.Max(S(30), TextRenderer.MeasureText("发送", uiBtnFont).Height + S(8));
 			stdinPanel = new Panel
 			{
 				Dock = DockStyle.Bottom,
-				Height = labelH + inputRowH + S(16),
+				Height = inputRowH + S(12),
 				BackColor = Color.White,
-				Padding = new Padding(S(12), S(6), S(12), S(8))
+				Padding = new Padding(S(10), S(6), S(10), S(6))
 			};
 			stdinTitle = new Label
 			{
-				Text = "逐行交互输入（程序运行时按回车发送一行，支持发送空行；点“结束输入”发送 EOF）：",
+				Text = "预置输入（每行一条）：",
 				Dock = DockStyle.Top,
 				Height = labelH,
+				Visible = false,
 				AutoEllipsis = true,
-				ForeColor = Color.FromArgb(75, 88, 96),
+				ForeColor = Color.FromArgb(90, 102, 110),
 				Font = new Font("Microsoft YaHei UI", 8.5f)
 			};
 			inputRow = new Panel
 			{
 				Dock = DockStyle.Fill,
-				Padding = new Padding(0, S(4), 0, 0)
+				Padding = new Padding(0)
 			};
-			eofStdinButton = MakeAutoBtn("结束输入 (EOF)", inputRowH - S(4), uiPlainFont, Color.White, Color.FromArgb(55, 65, 81), delegate { OnSendEofClicked(); });
+			eofStdinButton = MakeAutoBtn("EOF", inputRowH - S(2), uiPlainFont, Color.White, Color.FromArgb(55, 65, 81), delegate { OnSendEofClicked(); });
 			eofStdinButton.Dock = DockStyle.Right;
+			eofStdinButton.Visible = false;
 			eofStdinButton.Enabled = false;
-			Panel eofGap = new Panel { Dock = DockStyle.Right, Width = S(6), BackColor = Color.Transparent };
 
-			sendStdinButton = MakeAutoBtn("发送 ↵", inputRowH - S(4), uiBtnFont, Color.FromArgb(37, 99, 235), Color.White, delegate { SubmitInteractiveStdin(); });
+			sendStdinButton = MakeAutoBtn("发送", inputRowH - S(2), uiBtnFont, Color.FromArgb(37, 99, 235), Color.White, delegate { SubmitInteractiveStdin(); });
 			sendStdinButton.Dock = DockStyle.Right;
 			sendStdinButton.Enabled = false;
 			Panel sendGap = new Panel { Dock = DockStyle.Right, Width = S(6), BackColor = Color.Transparent };
@@ -382,20 +386,31 @@ namespace AiDesk
 				Font = new Font("Consolas", 10f),
 				BorderStyle = BorderStyle.FixedSingle
 			};
+			stdinBox.HandleCreated += delegate
+			{
+				try { SendMessage(stdinBox.Handle, EM_SETCUEBANNER, (IntPtr)1, "输入内容按回车发送给程序（Ctrl+D 结束输入）"); } catch { }
+			};
 			stdinBox.KeyDown += delegate(object sender, KeyEventArgs e)
 			{
-				if (e.KeyCode == Keys.Enter && GetSelectedInputMode() == PreviewInputMode.InteractiveLine)
+				if (GetSelectedInputMode() == PreviewInputMode.InteractiveLine)
 				{
-					if (stdinBox.IsImeComposing) return;
-					e.SuppressKeyPress = true;
-					SubmitInteractiveStdin();
+					if (e.Control && e.KeyCode == Keys.D)
+					{
+						e.SuppressKeyPress = true;
+						OnSendEofClicked();
+						return;
+					}
+					if (e.KeyCode == Keys.Enter)
+					{
+						if (stdinBox.IsImeComposing) return;
+						e.SuppressKeyPress = true;
+						SubmitInteractiveStdin();
+					}
 				}
 			};
 			inputRow.Controls.Add(stdinBox);
 			inputRow.Controls.Add(sendGap);
 			inputRow.Controls.Add(sendStdinButton);
-			inputRow.Controls.Add(eofGap);
-			inputRow.Controls.Add(eofStdinButton);
 
 			stdinPanel.Controls.Add(inputRow);
 			stdinPanel.Controls.Add(stdinTitle);
@@ -687,27 +702,26 @@ namespace AiDesk
 			stdinPanel.Visible = true;
 			if (mode == PreviewInputMode.PresetThenEof)
 			{
-				stdinTitle.Text = "预置输入（运行前填写，支持多行和空行；程序启动后一次性写入并自动发送 EOF）：";
+				stdinTitle.Visible = true;
+				stdinTitle.Text = "预置输入（每行一条）：";
 				stdinBox.Multiline = true;
 				stdinBox.ScrollBars = ScrollBars.Vertical;
 				stdinBox.AcceptsReturn = true;
 				sendStdinButton.Visible = false;
 				eofStdinButton.Visible = false;
-				stdinPanel.Height = S(96);
+				stdinPanel.Height = S(84);
 			}
 			else
 			{
-				stdinTitle.Text = "逐行交互输入（程序运行中输入内容按回车发送一行，空行有效；点“结束输入”发送 EOF）：";
+				stdinTitle.Visible = false;
 				stdinBox.Multiline = false;
 				stdinBox.ScrollBars = ScrollBars.None;
 				stdinBox.AcceptsReturn = false;
 				sendStdinButton.Visible = true;
-				eofStdinButton.Visible = true;
+				eofStdinButton.Visible = false;
 				sendStdinButton.Enabled = isRunning && runner.IsInputStreamOpen;
-				eofStdinButton.Enabled = isRunning && runner.IsInputStreamOpen;
-				int labelH = Math.Max(S(20), stdinTitle.Height);
-				int rowH = Math.Max(S(32), sendStdinButton.Height + S(6));
-				stdinPanel.Height = labelH + rowH + S(16);
+				int rowH = Math.Max(S(30), sendStdinButton.Height + S(2));
+				stdinPanel.Height = rowH + S(12);
 			}
 		}
 
