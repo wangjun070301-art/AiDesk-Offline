@@ -63,6 +63,11 @@ internal static class FocusedTests
             TestV41Over32KAttachmentRecallAndOrderedSave();
             TestV41BatchDirectoryIndexAndSingleSave();
             TestV41StreamingIncrementalHeightNoFullRemeasure();
+            TestV42ActionTruncationGateAndFinishFrames();
+            TestV42LocalFastPathAntiFalsePositive();
+            TestV42ShortBudgetAndPrewarmAdmission();
+            TestV42RepeatedMediaDedupAndOrderPreservation();
+            TestV42LiveReleaseRedirectParserAndSessionPreload();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -654,7 +659,7 @@ internal static class FocusedTests
             File.WriteAllText(bootPath, "# old v1 script", Encoding.UTF8);
             MinerU.EnsureBootstrapUpToDate(tmpRoot);
             string upgraded = File.ReadAllText(bootPath, Encoding.UTF8);
-            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V40", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
+            Assert(upgraded.IndexOf("AIDESK_OCR_ENGINE_V42", StringComparison.Ordinal) >= 0, "EnsureBootstrapUpToDate must auto-upgrade offline_bootstrap.py from embedded resource");
             Assert(upgraded.IndexOf("det_limit_side_len=736", StringComparison.Ordinal) >= 0 && upgraded.IndexOf("AIDESK_OCR_IDLE_SEC", StringComparison.Ordinal) >= 0, "Upgraded v3.4 bootstrap must include det736 + adaptive OCR threads & idle release");
             Console.WriteLine("  [PASS] v3.4 Embedded offline_bootstrap.py auto-upgrade (det736 + OCR thread cap + idle release)");
         }
@@ -1082,6 +1087,119 @@ internal static class FocusedTests
             f.Close();
             Console.WriteLine("  [PASS] v4.1 Streaming incremental height (30 frames -> fullMeasures=" + fullMeasures + ")");
         }
+    }
+
+    private static void TestV42ActionTruncationGateAndFinishFrames()
+    {
+        var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+        string text;
+        bool reasoning;
+        int tokens;
+        string fr;
+        bool parseErr;
+
+        // 1. 仅含 finish_reason 而无 content 的帧必须返回 true 且不丢失 finish_reason
+        bool ok1 = ChatClient.TryParseSseDataFrame(ser, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}", out text, out reasoning, out tokens, out fr, out parseErr);
+        Assert(ok1 && !parseErr && fr == "stop", "Empty-delta stop frame must preserve finish_reason='stop'");
+
+        bool ok2 = ChatClient.TryParseSseDataFrame(ser, "{\"choices\":[{\"finish_reason\":\"length\"}]}", out text, out reasoning, out tokens, out fr, out parseErr);
+        Assert(ok2 && !parseErr && fr == "length", "No-delta length frame must preserve finish_reason='length'");
+
+        // 2. 损坏 JSON 必须标记 parseErr=true
+        bool ok3 = ChatClient.TryParseSseDataFrame(ser, "{broken_json", out text, out reasoning, out tokens, out fr, out parseErr);
+        Assert(!ok3 && parseErr, "Corrupt SSE JSON must set parseError=true");
+
+        // 3. CanApplyActions 唯一门禁
+        Assert(ChatClient.CanApplyActions(new StreamStats { FinishReason = "stop", SawDone = true }, false), "stop + SawDone must allow actions");
+        Assert(!ChatClient.CanApplyActions(new StreamStats { FinishReason = "length", SawDone = true }, false), "length must block actions");
+        Assert(!ChatClient.CanApplyActions(new StreamStats { FinishReason = "stop", SawDone = false }, false), "Missing [DONE] must block actions");
+        Assert(!ChatClient.CanApplyActions(new StreamStats { FinishReason = "stop", SawDone = true, TruncatedByLoopGuard = true }, false), "LoopGuard must block actions");
+        Assert(!ChatClient.CanApplyActions(new StreamStats { FinishReason = "stop", SawDone = true, InvalidStream = true }, false), "InvalidStream must block actions");
+        Assert(!ChatClient.CanApplyActions(new StreamStats { FinishReason = "stop", SawDone = true }, true), "Cancelled turn must block actions");
+
+        // 4. 动作块成对闭合检查
+        Assert(MainForm.HasCompleteActionBlocks("正常文本 <office_action>{\"action\":\"create_docx\"}</office_action>"), "Balanced action block must pass");
+        Assert(!MainForm.HasCompleteActionBlocks("半截 <office_action>{\"action\":\"create_docx\"}"), "Unclosed action block must fail");
+        Assert(!MainForm.HasCompleteActionBlocks("<tool_call>a<tool_call>b</tool_call>"), "Nested unclosed tag must fail");
+        Console.WriteLine("  [PASS] v4.2 Stream finish frames, CanApplyActions gate & action block balance");
+    }
+
+    private static void TestV42LocalFastPathAntiFalsePositive()
+    {
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "aidesk-fp42-" + Guid.NewGuid().ToString("N"));
+        Assert(AgentToolbox.TryInstantFastPath(tmpRoot, "原价2万元，打八折，以元为单位，只输出数字", false) == "16000", "2万元 * 0.8 in 元 must be 16000");
+        Assert(AgentToolbox.TryInstantFastPath(tmpRoot, "原价2万元，打八折，只输出万元数值", false) == "1.6", "2万元 * 0.8 in 万元 must be 1.6");
+        Assert(AgentToolbox.TryInstantFastPath(tmpRoot, "原价100元，打八折后再减10元", false) == null, "Mixed fixed discount must fall back to model");
+        Assert(AgentToolbox.TryInstantFastPath(tmpRoot, "不要求和，求 B2 到 B9 的平均值公式", false) == null, "Negated Excel prompt must fall back to model");
+        Assert(AgentToolbox.TryInstantFastPath(tmpRoot, "B2:B9 与 C2:C9 分别求和并求平均，输出 Excel 公式", false) == null, "Multi-range multi-op Excel prompt must fall back to model");
+        Console.WriteLine("  [PASS] v4.2 LocalFastPath money unit scale (万元->元) & Excel negation/multi-range guard");
+    }
+
+    private static void TestV42ShortBudgetAndPrewarmAdmission()
+    {
+        Assert(PromptComposer.SelectOutputLimit(2048, true, false, UserIntent.StrictFormat, "TCP 建立连接需要几次握手？只输出阿拉伯数字。") == 128, "CPU single-number prompt should clamp to 128");
+        Assert(PromptComposer.SelectOutputLimit(2048, true, false, UserIntent.StrictFormat, "只输出一篇 2000 字的说明文") == 2048, "Long essay prompt must keep full budget");
+        Assert(PromptComposer.SelectOutputLimit(2048, true, true, UserIntent.StrictFormat, "只输出数字") == 2048, "Prompt with attachment must keep full budget");
+        Assert(PromptComposer.SelectOutputLimit(2048, false, false, UserIntent.StrictFormat, "只输出数字") == 2048, "GPU mode must keep full budget");
+        Assert(PromptComposer.SelectOutputLimit(96, true, false, UserIntent.StrictFormat, "只输出数字") == 96, "Never raise baseLimit above original");
+
+        Assert(MainForm.CanStartPrewarm(false, false, false, false), "Idle clean state allows prewarm");
+        Assert(!MainForm.CanStartPrewarm(true, false, false, false), "Closing blocks prewarm");
+        Assert(!MainForm.CanStartPrewarm(false, true, false, false), "Foreground busy blocks prewarm");
+        Assert(!MainForm.CanStartPrewarm(false, false, true, false), "Pending attachments block prewarm");
+        Assert(!MainForm.CanStartPrewarm(false, false, false, true), "Low-RAM profile skip blocks prewarm");
+        Console.WriteLine("  [PASS] v4.2 CPU short output limit & prewarm admission gate");
+    }
+
+    private static void TestV42RepeatedMediaDedupAndOrderPreservation()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "aidesk-media42-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            byte[][] payloads = new byte[][]
+            {
+                Encoding.UTF8.GetBytes("IMG_CONTENT_ALPHA_" + new string('A', 64)),
+                Encoding.UTF8.GetBytes("IMG_CONTENT_BETA__" + new string('B', 64)),
+                Encoding.UTF8.GetBytes("IMG_CONTENT_GAMMA_" + new string('C', 64))
+            };
+            List<string> paths = new List<string>();
+            for (int i = 0; i < 12; i++)
+            {
+                string f = Path.Combine(tmpDir, "img_" + (i + 1) + ".png");
+                File.WriteAllBytes(f, payloads[i % 3]);
+                paths.Add(f);
+            }
+            List<string> uniquePaths = new List<string>();
+            int[] map = MinerU.BuildMediaMap(paths, uniquePaths, System.Threading.CancellationToken.None);
+            Assert(uniquePaths.Count == 3, "12 repeated parts with 3 contents must dedup to 3, got " + uniquePaths.Count);
+            Assert(map.Length == 12 && map[0] == 0 && map[1] == 1 && map[2] == 2 && map[9] == 0 && map[11] == 2, "Media index map mismatch");
+
+            // B 为空时编号保留，C 仍出现在 3/6/9/12
+            string expanded = MinerU.ExpandMediaTexts(map, new string[] { "TEXT_A", "", "TEXT_C" });
+            Assert(expanded != null && expanded.Contains("文档插图 1 OCR") && !expanded.Contains("文档插图 2 OCR") && expanded.Contains("文档插图 3 OCR") && expanded.Contains("文档插图 12 OCR"), "Expanded order/numbering mismatch");
+            // 短回包必须拒绝返回 null 防止错位
+            Assert(MinerU.ExpandMediaTexts(map, new string[] { "TEXT_A", "TEXT_B" }) == null, "Short response array must return null");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+        Console.WriteLine("  [PASS] v4.2 Repeated media hash dedup (12 -> 3) & exact order backfill");
+    }
+
+    private static void TestV42LiveReleaseRedirectParserAndSessionPreload()
+    {
+        UpdateCheckResult r = Updater.ParseReleaseRedirectLocation("https://github.com/wangjun070301-art/AiDesk-Offline/releases/tag/v9.9.9");
+        Assert(r != null && r.LatestVersion == "9.9.9" && r.HasUpdate && r.DownloadUrl.EndsWith("/v9.9.9/AiDesk.exe", StringComparison.Ordinal), "Redirect parser failed");
+
+        List<StoredConversation> preloaded = new List<StoredConversation>
+        {
+            new StoredConversation { Id = "s1", Title = "First", Mode = "code" }
+        };
+        StoredConversation picked = ConversationStore.Load(Path.Combine(Path.GetTempPath(), "nonexistent-aidesk"), "code", preloaded);
+        Assert(picked != null && picked.Id == "s1", "Preloaded session list must be reused without rescanning");
+        Console.WriteLine("  [PASS] v4.2 Live release redirect parser & single-scan session preload");
     }
 
     private static void Assert(bool condition, string message)

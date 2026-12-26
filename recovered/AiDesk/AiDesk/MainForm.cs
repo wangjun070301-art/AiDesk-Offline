@@ -113,6 +113,16 @@ namespace AiDesk
 
 		private string lastRenderedStream = "";
 
+		private int streamAttemptId;
+
+		private bool firstStreamFlushQueued;
+
+		private bool suppressBubbleRelayout;
+
+		private Task startupTask;
+
+		private CancellationTokenSource warmupCancellation;
+
 		private readonly SemaphoreSlim ocrSemaphore = new SemaphoreSlim(1, 1);
 
 		private string conversationSystemPrompt;
@@ -268,7 +278,7 @@ namespace AiDesk
 			DragEnter += OnDragEnter;
 			DragDrop += OnDragDrop;
 
-			base.Shown += async delegate
+			base.Shown += delegate
 			{
 				// 首帧渲染后强制定位到最新对话底部，并保持跟随最新消息
 				BeginInvoke(new Action(delegate
@@ -301,44 +311,8 @@ namespace AiDesk
 					}
 				}, TaskScheduler.Default);
 				Task unused = Task.Run(delegate { ConversationStore.CleanupTempFiles(root, 7); });
-				busy = true;
-				SetBusy(true);
-				SetStatus("正在加载 " + config.CodeModelName + "...");
-				try
-				{
-					await llama.EnsureRunningAsync("code", closing.Token);
-					ComputeProfile activeProfile = llama.ActiveProfile;
-					if (activeProfile != null)
-					{
-						streamTimer.Interval = Math.Max(50, activeProfile.StreamIntervalMs);
-					}
-					RefreshModelBadge();
-					SetStatus("就绪 · " + llama.ActiveBackend);
-					// v2.6.0: 启动就绪后在后台静默预热固定 System Prompt KV Cache
-					Task unusedWarmup = llama.WarmupPromptCacheAsync(PromptComposer.FixedBaseSystemInstruction(), closing.Token);
-					// v3.4.0: 低内存/极低配纯 CPU 自动跳过常驻 OCR 预热（按需启动并空闲 60s 回收），高/中配照常预热
-					if (activeProfile == null || !activeProfile.SkipStartupOcrPrewarm)
-					{
-						Task unusedOcrWarmup = Task.Delay(2000, closing.Token).ContinueWith(delegate(Task t)
-						{
-							if (!t.IsCanceled && !closing.IsCancellationRequested && !busy)
-							{
-								MinerU.PrewarmOcrServerInBackground(root);
-							}
-						}, TaskScheduler.Default);
-					}
-				}
-				catch (Exception ex)
-				{
-					SetStatus("模型加载失败：" + ex.Message);
-				}
-				finally
-				{
-					busy = false;
-					SetBusy(false);
-					UpdateSendState();
-					UpdateContextMeter();
-				}
+				// 01 启动即用：后台静默预载模型，不锁定输入框，用户打开软件即可立即输入并秒答本地确定性问题
+				startupTask = StartModelInBackgroundAsync(closing.Token);
 			};
 			using (Graphics g = CreateGraphics())
 			{
@@ -352,34 +326,186 @@ namespace AiDesk
 			Font = new Font("Microsoft YaHei UI", 9f);
 			streamTimer.Tick += delegate
 			{
-				if (streamBubble != null)
-				{
-					string snapshot;
-					lock (streamLock)
-					{
-						snapshot = streamBuffer.ToString();
-					}
-					if (!string.Equals(snapshot, lastRenderedStream, StringComparison.Ordinal))
-					{
-						lastRenderedStream = snapshot;
-						int prevHeight = streamBubble.Height;
-						streamBubble.SetStreamingText(snapshot);
-						// 高度变化时已由 OnBubbleHeightChanged -> RelayoutMessageList(streamBubble) 统一完成 O(1) 局部重排与跟随，避免每帧重复两次全量布局
-						if (streamBubble.Height == prevHeight && autoFollowScroll)
-						{
-							ScrollToBottom();
-						}
-					}
-				}
+				FlushStreamToBubble(streamAttemptId, streamBubble);
 			};
 			BuildLayout();
 			UpdateKbButtonLabel();
 			RestoreWindowState();
 			base.FormClosing += OnFormClosing;
-			RefreshSessionSelector(null);
+			// 06 历史记录加速：启动仅扫描并读取一次会话列表，供 Load 与下拉框共享
 			LoadConversation("code");
 			UpdateSendState();
 			UpdateContextMeter();
+		}
+
+		internal static bool CanStartPrewarm(bool isClosing, bool foregroundBusy, bool hasPendingAttachments, bool skipByProfile)
+		{
+			return !isClosing && !foregroundBusy && !hasPendingAttachments && !skipByProfile;
+		}
+
+		private void CancelWarmup()
+		{
+			CancellationTokenSource cts = warmupCancellation;
+			if (cts != null)
+			{
+				try { cts.Cancel(); } catch { }
+			}
+		}
+
+		private async Task StartModelInBackgroundAsync(CancellationToken closingToken)
+		{
+			if (!busy)
+			{
+				SetStatus("正在后台加载 " + config.CodeModelName + "（已可直接输入或本地计算）...");
+			}
+			try
+			{
+				await llama.EnsureRunningAsync("code", closingToken);
+				if (IsDisposed || closingToken.IsCancellationRequested)
+				{
+					return;
+				}
+				ComputeProfile activeProfile = llama.ActiveProfile;
+				if (activeProfile != null)
+				{
+					streamTimer.Interval = Math.Max(50, activeProfile.StreamIntervalMs);
+				}
+				RefreshModelBadge();
+				UpdateContextMeter();
+				if (!busy)
+				{
+					SetStatus("就绪 · " + llama.ActiveBackend);
+					Task unusedWarmup = ScheduleIdleWarmupAsync(activeProfile);
+				}
+			}
+			catch (OperationCanceledException)
+			{
+			}
+			catch (Exception ex)
+			{
+				if (!IsDisposed && !closingToken.IsCancellationRequested && !busy)
+				{
+					SetStatus("模型加载失败：" + ex.Message + "（本地计算仍可用）");
+				}
+			}
+		}
+
+		private async Task ScheduleIdleWarmupAsync(ComputeProfile activeProfile)
+		{
+			CancelWarmup();
+			CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+			warmupCancellation = cts;
+			try
+			{
+				await Task.Delay(2000, cts.Token);
+				if (IsDisposed || !CanStartPrewarm(cts.Token.IsCancellationRequested, busy, attachments.Count > 0 || ocrTasks.Count > 0, false))
+				{
+					return;
+				}
+				await llama.WarmupPromptCacheAsync(PromptComposer.FixedBaseSystemInstruction(), cts.Token);
+				bool skipOcr = activeProfile != null && activeProfile.SkipStartupOcrPrewarm;
+				if (IsDisposed || !CanStartPrewarm(cts.Token.IsCancellationRequested, busy, attachments.Count > 0 || ocrTasks.Count > 0, skipOcr))
+				{
+					return;
+				}
+				await MinerU.PrewarmOcrServerAsync(root, cts.Token);
+			}
+			catch (OperationCanceledException)
+			{
+			}
+			catch
+			{
+			}
+			finally
+			{
+				if (warmupCancellation == cts)
+				{
+					warmupCancellation = null;
+				}
+				cts.Dispose();
+			}
+		}
+
+		private void BeginStreamAttempt()
+		{
+			lock (streamLock)
+			{
+				streamAttemptId++;
+				streamBuffer.Clear();
+				firstStreamFlushQueued = false;
+			}
+			lastRenderedStream = "";
+		}
+
+		private void AppendStreamText(int attempt, ChatMessageView target, string delta)
+		{
+			if (string.IsNullOrEmpty(delta))
+			{
+				return;
+			}
+			bool shouldQueueFirstFlush = false;
+			lock (streamLock)
+			{
+				if (attempt != streamAttemptId)
+				{
+					return;
+				}
+				streamBuffer.Append(delta);
+				if (!firstStreamFlushQueued)
+				{
+					string current = streamBuffer.ToString();
+					// 仅当包含可显示正文且不是未闭合动作标签开头时，触发一次零等待首字立即上屏
+					if (!string.IsNullOrWhiteSpace(current) && !current.TrimStart().StartsWith("<", StringComparison.Ordinal))
+					{
+						string clean = ChatMessageView.SanitizeDisplayText(current, true);
+						if (!string.IsNullOrWhiteSpace(clean))
+						{
+							firstStreamFlushQueued = true;
+							shouldQueueFirstFlush = true;
+						}
+					}
+				}
+			}
+			if (shouldQueueFirstFlush && !IsDisposed && IsHandleCreated)
+			{
+				try
+				{
+					BeginInvoke(new Action(delegate
+					{
+						FlushStreamToBubble(attempt, target);
+					}));
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		private void FlushStreamToBubble(int attempt, ChatMessageView target)
+		{
+			if (IsDisposed || target == null || target.IsDisposed || target != streamBubble)
+			{
+				return;
+			}
+			string snapshot;
+			lock (streamLock)
+			{
+				if (attempt != streamAttemptId)
+				{
+					return;
+				}
+				snapshot = streamBuffer.ToString();
+			}
+			if (!string.Equals(snapshot, lastRenderedStream, StringComparison.Ordinal))
+			{
+				lastRenderedStream = snapshot;
+				int prevHeight = target.Height;
+				target.SetStreamingText(snapshot);
+				if (target.Height == prevHeight && autoFollowScroll)
+				{
+					ScrollToBottom();
+				}
+			}
 		}
 
 		private float dpiScale = 1f;
@@ -899,6 +1025,11 @@ namespace AiDesk
 
 		private void RefreshSessionSelector(string selectId)
 		{
+			RefreshSessionSelector(selectId, null);
+		}
+
+		private void RefreshSessionSelector(string selectId, List<StoredConversation> preloadedSessions)
+		{
 			if (sessionSelector == null)
 			{
 				return;
@@ -906,10 +1037,18 @@ namespace AiDesk
 			loadingSessions = true;
 			try
 			{
-				List<StoredConversation> sessions = ConversationStore.ListSessions(root);
-				if (conversation != null && !sessions.Exists(delegate(StoredConversation s) { return string.Equals(s.Id, conversation.Id, StringComparison.Ordinal); }))
+				List<StoredConversation> sessions = preloadedSessions ?? ConversationStore.ListSessions(root);
+				if (conversation != null)
 				{
-					sessions.Insert(0, conversation);
+					int existingIdx = sessions.FindIndex(delegate(StoredConversation s) { return string.Equals(s.Id, conversation.Id, StringComparison.Ordinal); });
+					if (existingIdx >= 0)
+					{
+						sessions[existingIdx] = conversation;
+					}
+					else
+					{
+						sessions.Insert(0, conversation);
+					}
 				}
 				sessionSelector.BeginUpdate();
 				sessionSelector.DataSource = null;
@@ -949,14 +1088,25 @@ namespace AiDesk
 
 		private void RenderCurrentConversation()
 		{
-			ClearMessageControls();
-			foreach (StoredMessage message in conversation.Messages)
+			// 06 批量恢复历史气泡：屏蔽中途逐条全量排版，所有气泡建完后统一排版一次
+			suppressBubbleRelayout = true;
+			messageList.SuspendLayout();
+			try
 			{
-				AddBubble(message);
+				ClearMessageControls();
+				foreach (StoredMessage message in conversation.Messages)
+				{
+					AddBubble(message, false);
+				}
+				if (conversation.Messages.Count == 0)
+				{
+					AddEmptyState();
+				}
 			}
-			if (conversation.Messages.Count == 0)
+			finally
 			{
-				AddEmptyState();
+				messageList.ResumeLayout(false);
+				suppressBubbleRelayout = false;
 			}
 			LayoutTranscript();
 			autoFollowScroll = true;
@@ -1012,9 +1162,10 @@ namespace AiDesk
 
 		private void LoadConversation(string mode)
 		{
-			conversation = ConversationStore.Load(root, "code");
+			List<StoredConversation> sessions = ConversationStore.ListSessions(root);
+			conversation = ConversationStore.Load(root, "code", sessions);
 			conversationSystemPrompt = null;
-			RefreshSessionSelector(conversation.Id);
+			RefreshSessionSelector(conversation.Id, sessions);
 			RenderCurrentConversation();
 		}
 
@@ -1054,16 +1205,28 @@ namespace AiDesk
 
 		private void AddBubble(StoredMessage message)
 		{
+			AddBubble(message, true);
+		}
+
+		private void AddBubble(StoredMessage message, bool layoutNow)
+		{
 			int num = ComputeBubbleWidth();
 			ChatMessageView chatMessageView = new ChatMessageView(message.Role == "assistant", message.Content ?? "", num, chatFontSize);
 			chatMessageView.CopySucceeded += SetStatus;
 			chatMessageView.HeightChanged += OnBubbleHeightChanged;
 			messageList.Controls.Add(chatMessageView);
-			LayoutTranscript();
+			if (layoutNow)
+			{
+				LayoutTranscript();
+			}
 		}
 
 		private void OnBubbleHeightChanged(object sender, EventArgs e)
 		{
+			if (suppressBubbleRelayout)
+			{
+				return;
+			}
 			RelayoutMessageList(sender as Control);
 			if (autoFollowScroll && !IsDisposed)
 			{
@@ -1656,6 +1819,7 @@ namespace AiDesk
 
 		private async Task AddAttachment(string path)
 		{
+			CancelWarmup();
 			bool isImage = IsImageFile(path);
 			PendingAttachment item = new PendingAttachment
 			{
@@ -1998,6 +2162,7 @@ namespace AiDesk
 
 		private async Task RunModelTurnAsync(string prompt, bool hasAttachment, StoredMessage rollbackUserMessage, List<PendingAttachment> rollbackAttachments)
 		{
+			CancelWarmup();
 			busy = true;
 			requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
 			SetBusy(true);
@@ -2008,11 +2173,8 @@ namespace AiDesk
 			};
 			conversation.Messages.Add(assistantMessage);
 			ChatMessageView bubble = (streamBubble = AddStreamingBubble());
-			lock (streamLock)
-			{
-				streamBuffer.Clear();
-			}
-			lastRenderedStream = "";
+			BeginStreamAttempt();
+			int attemptId = streamAttemptId;
 			streamTimer.Start();
 			bubble.SetStatus("生成中");
 			try
@@ -2104,18 +2266,17 @@ namespace AiDesk
 					budget,
 					conversationSystemPrompt);
 				double temperature = (turnIntent == UserIntent.StrictFormat) ? 0.1 : ((hasAttachment || turnIntent == UserIntent.Quiz || turnIntent == UserIntent.CodeFix) ? 0.15 : 0.22);
+				int turnOutputLimit = PromptComposer.SelectOutputLimit(effectiveMaxOut, llama.IsCpuMode, hasAttachment, turnIntent, prompt);
 				StreamStats stats = null;
 				bool fellBackFromDraft = false;
 				Exception draftError = null;
 				try
 				{
+					int curAttempt = attemptId;
 					stats = await chat.StreamAsync(messagesPayload, null, temperature, delegate(string t)
 					{
-						lock (streamLock)
-						{
-							streamBuffer.Append(t);
-						}
-					}, null, requestCancellation.Token);
+						AppendStreamText(curAttempt, bubble, t);
+					}, null, requestCancellation.Token, turnOutputLimit);
 				}
 				catch (Exception draftEx)
 				{
@@ -2131,18 +2292,16 @@ namespace AiDesk
 				if (draftError != null)
 				{
 					fellBackFromDraft = true;
-					lock (streamLock) { streamBuffer.Clear(); }
-					lastRenderedStream = "";
+					BeginStreamAttempt();
+					attemptId = streamAttemptId;
+					int fallbackAttempt = attemptId;
 					SetStatus("检测到投机加速异常，正在自动回退至原生 4B 稳定模式继续思考...");
 					await llama.FallbackToPureMainModelAsync(requestCancellation.Token);
 					SetStatus("已回退至原生 4B（" + llama.ActiveBackend + "），正在重新作答...");
 					stats = await chat.StreamAsync(messagesPayload, null, temperature, delegate(string t)
 					{
-						lock (streamLock)
-						{
-							streamBuffer.Append(t);
-						}
-					}, null, requestCancellation.Token);
+						AppendStreamText(fallbackAttempt, bubble, t);
+					}, null, requestCancellation.Token, turnOutputLimit);
 				}
 				string answer;
 				lock (streamLock)
@@ -2152,17 +2311,15 @@ namespace AiDesk
 				if (string.IsNullOrWhiteSpace(answer) && llama.IsDraftActive && !fellBackFromDraft)
 				{
 					fellBackFromDraft = true;
-					lock (streamLock) { streamBuffer.Clear(); }
-					lastRenderedStream = "";
+					BeginStreamAttempt();
+					attemptId = streamAttemptId;
+					int emptyFallbackAttempt = attemptId;
 					SetStatus("投机加速返回空内容，正在自动回退至原生 4B 稳定模式重新思考...");
 					await llama.FallbackToPureMainModelAsync(requestCancellation.Token);
 					stats = await chat.StreamAsync(messagesPayload, null, temperature, delegate(string t)
 					{
-						lock (streamLock)
-						{
-							streamBuffer.Append(t);
-						}
-					}, null, requestCancellation.Token);
+						AppendStreamText(emptyFallbackAttempt, bubble, t);
+					}, null, requestCancellation.Token, turnOutputLimit);
 					lock (streamLock) { answer = streamBuffer.ToString(); }
 				}
 				if (string.IsNullOrWhiteSpace(answer))
@@ -2174,7 +2331,9 @@ namespace AiDesk
 					answer = answer + "\r\n\r\n[提示] *（检测到 0.6B 投机加速异常，已自动无感回退至原生 Qwen3-4B 稳定模式完成作答）*";
 				}
 				streamTimer.Stop();
-				// T1: 多步本地工具箱闭环（<tool_call> 最多 4 轮链式调用，非只读命令弹窗审批）
+				StreamStats activeStats = stats;
+				bool blockedIncompleteActions = false;
+				// T1: 多步本地工具箱闭环（<tool_call> 最多 4 轮链式调用，每轮先验证完整结束与标签闭合再执行）
 				StringBuilder toolReceipts = new StringBuilder();
 				Func<string, bool> confirmShell = delegate(string cmdText)
 				{
@@ -2193,6 +2352,16 @@ namespace AiDesk
 				};
 				for (int toolRound = 1; toolRound <= 4; toolRound++)
 				{
+					bool hasToolTag = answer.IndexOf("<tool_call>", StringComparison.OrdinalIgnoreCase) >= 0;
+					if (!hasToolTag)
+					{
+						break;
+					}
+					if (!ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) || !HasCompleteActionBlocks(answer))
+					{
+						blockedIncompleteActions = true;
+						break;
+					}
 					ToolBatchOutcome tb = AgentToolbox.ProcessToolCalls(root, answer, confirmShell);
 					if (!tb.HasToolCalls)
 					{
@@ -2206,7 +2375,7 @@ namespace AiDesk
 					messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
 					messagesPayload.Add(new Dictionary<string, object> { { "role", "user" }, { "content", tb.ObservationPrompt } });
 					StringBuilder toolFollowBuf = new StringBuilder();
-					await chat.StreamAsync(messagesPayload, null, 0.15, delegate(string t) { toolFollowBuf.Append(t); }, null, requestCancellation.Token);
+					activeStats = await chat.StreamAsync(messagesPayload, null, 0.15, delegate(string t) { toolFollowBuf.Append(t); }, null, requestCancellation.Token, effectiveMaxOut);
 					string nextAns = toolFollowBuf.ToString();
 					if (string.IsNullOrWhiteSpace(nextAns))
 					{
@@ -2215,29 +2384,34 @@ namespace AiDesk
 					}
 					answer = nextAns;
 				}
-				if (toolReceipts.Length > 0)
+				// P1: ReAct 多步自愈闭环（纯 CPU 限 1 轮，GPU 最多 2 轮；仅在输出完整且动作块闭合时允许执行）
+				List<string> generatedOfficeFiles = new List<string>();
+				List<string> actionErrors = new List<string>();
+				string processedAnswer = answer;
+				bool canRunDownstreamActions = !blockedIncompleteActions && ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) && HasCompleteActionBlocks(answer);
+				if (canRunDownstreamActions)
 				{
-					answer = toolReceipts.ToString().Trim() + "\r\n\r\n" + answer;
-				}
-				// P1: ReAct 多步自愈闭环（纯 CPU 限 1 轮，GPU 最多 2 轮，避免纯 CPU 长时间重复输出）
-				List<string> generatedOfficeFiles;
-				List<string> actionErrors;
-				string processedAnswer = OfficeSuite.ProcessModelResponseActionsDetailed(root, answer, lastTurnAttachmentPaths, out generatedOfficeFiles, out actionErrors);
-				int maxOfficeHeal = llama.IsCpuMode ? 1 : 2;
-				for (int healAttempt = 1; healAttempt <= maxOfficeHeal && actionErrors.Count > 0 && generatedOfficeFiles.Count == 0; healAttempt++)
-				{
-					SetStatus(string.Format("检测到 Office 动作异常，正在 ReAct 自动自检修正（第 {0}/{1} 轮）...", healAttempt + 1, maxOfficeHeal + 1));
-					messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
-					messagesPayload.Add(new Dictionary<string, object>
+					processedAnswer = OfficeSuite.ProcessModelResponseActionsDetailed(root, answer, lastTurnAttachmentPaths, out generatedOfficeFiles, out actionErrors);
+					int maxOfficeHeal = llama.IsCpuMode ? 1 : 2;
+					for (int healAttempt = 1; healAttempt <= maxOfficeHeal && actionErrors.Count > 0 && generatedOfficeFiles.Count == 0; healAttempt++)
 					{
-						{ "role", "user" },
-						{ "content", "你刚才输出的 <office_action> 执行或结构校验失败，错误原因：" + string.Join("；", actionErrors.ToArray()) + "。请修正 JSON 字段和语法，仅重新输出一个合法完整的 <office_action>{...}</office_action>。" }
-					});
-					StringBuilder retryBuf = new StringBuilder();
-					await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { retryBuf.Append(t); }, null, requestCancellation.Token);
-					string retryAnswer = retryBuf.ToString();
-					if (!string.IsNullOrWhiteSpace(retryAnswer))
-					{
+						SetStatus(string.Format("检测到 Office 动作异常，正在 ReAct 自动自检修正（第 {0}/{1} 轮）...", healAttempt + 1, maxOfficeHeal + 1));
+						messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
+						messagesPayload.Add(new Dictionary<string, object>
+						{
+							{ "role", "user" },
+							{ "content", "你刚才输出的 <office_action> 执行或结构校验失败，错误原因：" + string.Join("；", actionErrors.ToArray()) + "。请修正 JSON 字段和语法，仅重新输出一个合法完整的 <office_action>{...}</office_action>。" }
+						});
+						StringBuilder retryBuf = new StringBuilder();
+						activeStats = await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { retryBuf.Append(t); }, null, requestCancellation.Token, effectiveMaxOut);
+						string retryAnswer = retryBuf.ToString();
+						if (string.IsNullOrWhiteSpace(retryAnswer)) break;
+						if (!ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) || !HasCompleteActionBlocks(retryAnswer))
+						{
+							blockedIncompleteActions = true;
+							processedAnswer = retryAnswer;
+							break;
+						}
 						List<string> retryFiles;
 						List<string> retryErrors;
 						string retryProcessed = OfficeSuite.ProcessModelResponseActionsDetailed(root, retryAnswer, lastTurnAttachmentPaths, out retryFiles, out retryErrors);
@@ -2252,50 +2426,71 @@ namespace AiDesk
 						processedAnswer = retryProcessed;
 					}
 				}
-				// C1: 代码生成 / 局部 Diff 补丁 + 本地沙箱自愈验证闭环（纯 CPU 限 1 轮防慢，GPU 最多 3 轮）
-				CodeActionOutcome codeOutcome = CodeAgent.ProcessModelCodeActions(root, processedAnswer, lastTurnAttachmentPaths);
-				processedAnswer = codeOutcome.CleanedResponse;
-				string prevErrFp = codeOutcome.ErrorFingerprint;
-				int maxCodeHeal = llama.IsCpuMode ? 1 : 3;
-				for (int codeHeal = 1; codeHeal <= maxCodeHeal && codeOutcome.Errors.Count > 0 && !codeOutcome.VerificationSkipped; codeHeal++)
+				else if (answer.IndexOf("<office_action>", StringComparison.OrdinalIgnoreCase) >= 0 || answer.IndexOf("<code_action>", StringComparison.OrdinalIgnoreCase) >= 0)
 				{
-					SetStatus(string.Format("沙箱检测到代码报错，正在自动诊断与自愈修复（第 {0}/{1} 轮）...", codeHeal + 1, maxCodeHeal + 1));
-					string errSummary = string.Join("\r\n", codeOutcome.Errors.ToArray());
-					string slicedErr = CodeAgent.BuildErrorAnchoredContext(errSummary, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
-					bool repeatedSameErr = (codeHeal > 1 && !string.IsNullOrEmpty(prevErrFp) && string.Equals(prevErrFp, codeOutcome.ErrorFingerprint, StringComparison.Ordinal));
-					string loopGuardTip = repeatedSameErr
-						? "注意：你上一轮触发了完全相同的错误，禁止重复刚才的改法，请彻底换一种实现策略！"
-						: "请先定位精确出错行根因，仅用最小 patch_file 修正出错行（禁止整篇重写）。";
-					messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
-					messagesPayload.Add(new Dictionary<string, object>
-					{
-						{ "role", "user" },
-						{ "content", "本地沙箱校验/运行失败：\r\n" + errSummary + (string.IsNullOrEmpty(slicedErr) ? "" : ("\r\n\r\n" + slicedErr)) + "\r\n\r\n" + loopGuardTip + "请仅输出一个最小修复 <code_action>{...}</code_action>。" }
-					});
-					StringBuilder codeRetryBuf = new StringBuilder();
-					await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { codeRetryBuf.Append(t); }, null, requestCancellation.Token);
-					string codeRetryAnswer = codeRetryBuf.ToString();
-					if (string.IsNullOrWhiteSpace(codeRetryAnswer)) break;
-					prevErrFp = codeOutcome.ErrorFingerprint;
-					answer = codeRetryAnswer;
-					codeOutcome = CodeAgent.ProcessModelCodeActions(root, codeRetryAnswer, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
-					if (codeOutcome.VerificationPassed)
-					{
-						processedAnswer = codeOutcome.CleanedResponse + "\r\n\r\n[修复] *（已通过沙箱第 " + (codeHeal + 1) + " 轮自动诊断与验证，ExitCode=0）*";
-						break;
-					}
+					blockedIncompleteActions = true;
+				}
+				// C1: 代码生成 / 局部 Diff 补丁 + 本地沙箱自愈验证闭环（纯 CPU 限 1 轮防慢，GPU 最多 3 轮）
+				if (!blockedIncompleteActions && ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) && HasCompleteActionBlocks(processedAnswer))
+				{
+					CodeActionOutcome codeOutcome = CodeAgent.ProcessModelCodeActions(root, processedAnswer, lastTurnAttachmentPaths);
 					processedAnswer = codeOutcome.CleanedResponse;
-					if (codeOutcome.VerificationSkipped || codeOutcome.TouchedFiles.Count == 0)
+					string prevErrFp = codeOutcome.ErrorFingerprint;
+					int maxCodeHeal = llama.IsCpuMode ? 1 : 3;
+					for (int codeHeal = 1; codeHeal <= maxCodeHeal && codeOutcome.Errors.Count > 0 && !codeOutcome.VerificationSkipped; codeHeal++)
 					{
-						break;
+						SetStatus(string.Format("沙箱检测到代码报错，正在自动诊断与自愈修复（第 {0}/{1} 轮）...", codeHeal + 1, maxCodeHeal + 1));
+						string errSummary = string.Join("\r\n", codeOutcome.Errors.ToArray());
+						string slicedErr = CodeAgent.BuildErrorAnchoredContext(errSummary, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
+						bool repeatedSameErr = (codeHeal > 1 && !string.IsNullOrEmpty(prevErrFp) && string.Equals(prevErrFp, codeOutcome.ErrorFingerprint, StringComparison.Ordinal));
+						string loopGuardTip = repeatedSameErr
+							? "注意：你上一轮触发了完全相同的错误，禁止重复刚才的改法，请彻底换一种实现策略！"
+							: "请先定位精确出错行根因，仅用最小 patch_file 修正出错行（禁止整篇重写）。";
+						messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
+						messagesPayload.Add(new Dictionary<string, object>
+						{
+							{ "role", "user" },
+							{ "content", "本地沙箱校验/运行失败：\r\n" + errSummary + (string.IsNullOrEmpty(slicedErr) ? "" : ("\r\n\r\n" + slicedErr)) + "\r\n\r\n" + loopGuardTip + "请仅输出一个最小修复 <code_action>{...}</code_action>。" }
+						});
+						StringBuilder codeRetryBuf = new StringBuilder();
+						activeStats = await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { codeRetryBuf.Append(t); }, null, requestCancellation.Token, effectiveMaxOut);
+						string codeRetryAnswer = codeRetryBuf.ToString();
+						if (string.IsNullOrWhiteSpace(codeRetryAnswer)) break;
+						if (!ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) || !HasCompleteActionBlocks(codeRetryAnswer))
+						{
+							blockedIncompleteActions = true;
+							processedAnswer = codeRetryAnswer;
+							break;
+						}
+						prevErrFp = codeOutcome.ErrorFingerprint;
+						answer = codeRetryAnswer;
+						codeOutcome = CodeAgent.ProcessModelCodeActions(root, codeRetryAnswer, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
+						if (codeOutcome.VerificationPassed)
+						{
+							processedAnswer = codeOutcome.CleanedResponse + "\r\n\r\n[修复] *（已通过沙箱第 " + (codeHeal + 1) + " 轮自动诊断与验证，ExitCode=0）*";
+							break;
+						}
+						processedAnswer = codeOutcome.CleanedResponse;
+						if (codeOutcome.VerificationSkipped || codeOutcome.TouchedFiles.Count == 0)
+						{
+							break;
+						}
 					}
 				}
 				processedAnswer = CodeAgent.StripResidualActionTags(processedAnswer).Trim();
-				if (stats != null && stats.TruncatedByLoopGuard)
+				if (toolReceipts.Length > 0)
+				{
+					processedAnswer = toolReceipts.ToString().Trim() + "\r\n\r\n" + processedAnswer;
+				}
+				if (blockedIncompleteActions)
+				{
+					processedAnswer = processedAnswer + "\r\n\r\n[安全拦截] *（本轮输出未正常结束或动作块不完整，已拦截后续工具/文件操作以防误改）*";
+				}
+				else if (activeStats != null && activeStats.TruncatedByLoopGuard)
 				{
 					processedAnswer = processedAnswer + "\r\n\r\n[注意] *（已自动触发防复读熔断截断，避免无意义重复输出）*";
 				}
-				else if (stats != null && string.Equals(stats.FinishReason, "length", StringComparison.OrdinalIgnoreCase))
+				else if (activeStats != null && string.Equals(activeStats.FinishReason, "length", StringComparison.OrdinalIgnoreCase))
 				{
 					processedAnswer = processedAnswer + "\r\n\r\n[提示] *（已达到单次最大输出长度，发送“继续”可接着输出剩余内容）*";
 				}
@@ -2378,6 +2573,46 @@ namespace AiDesk
 				UpdateContextMeter();
 				input.Focus();
 			}
+		}
+
+		internal static bool HasCompleteActionBlocks(string answer)
+		{
+			if (string.IsNullOrEmpty(answer))
+			{
+				return true;
+			}
+			string[] tagNames = new string[] { "tool_call", "office_action", "code_action" };
+			for (int t = 0; t < tagNames.Length; t++)
+			{
+				string openTag = "<" + tagNames[t] + ">";
+				string closeTag = "</" + tagNames[t] + ">";
+				int pos = 0;
+				while (pos < answer.Length)
+				{
+					int openIdx = answer.IndexOf(openTag, pos, StringComparison.OrdinalIgnoreCase);
+					int closeIdx = answer.IndexOf(closeTag, pos, StringComparison.OrdinalIgnoreCase);
+					if (openIdx < 0 && closeIdx < 0)
+					{
+						break;
+					}
+					if (closeIdx >= 0 && (openIdx < 0 || closeIdx < openIdx))
+					{
+						return false;
+					}
+					int nextClose = answer.IndexOf(closeTag, openIdx + openTag.Length, StringComparison.OrdinalIgnoreCase);
+					if (nextClose < 0)
+					{
+						return false;
+					}
+					int nestedOpen = answer.IndexOf(openTag, openIdx + openTag.Length, StringComparison.OrdinalIgnoreCase);
+					if (nestedOpen >= 0 && nestedOpen < nextClose)
+					{
+						return false;
+					}
+					pos = nextClose + closeTag.Length;
+				}
+			}
+			return true;
 		}
 
 		private ChatMessageView AddStreamingBubble()
@@ -2926,6 +3161,7 @@ namespace AiDesk
 				globalHotkeyRegistered = false;
 			}
 			try { streamTimer.Stop(); } catch { }
+			try { CancelWarmup(); } catch { }
 			try { SaveWindowState(); } catch { }
 			try { ConversationStore.FlushPendingSaves(3000); } catch { }
 			try { closing.Cancel(); } catch { }

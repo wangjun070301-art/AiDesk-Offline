@@ -1,5 +1,5 @@
 {
-  "version": "4.1.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.1.0/AiDesk.exe",
-  "notes": "AiDesk v4.1.0 纯CPU架构大重构：1.接入Win32真实物理核拓扑识别(修复4核4线程误判为2核)+固定纯CPU跨回退一致+OCR独立CPU封顶；2.流式输出改为增量测高+O(1)末尾局部重排(30帧0次全文测高)；3.独立确定性本地直答引擎(修复分步折扣与Python嵌套len/切片错题，30题纯CPU题库25/30→30/30，直答平均4.7ms)；4.突破32K大附件前置内存召回+后台顺序落盘防覆盖；5.OCR移除即时取消+目录单次剪枝扫描批量索引一次写盘；6.34/34回归门禁通过(GDI零泄漏)"
+  "version": "4.2.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.2.0/AiDesk.exe",
+  "notes": "AiDesk v4.2.0 纯CPU十项高收益精简重构：1.截断保护(补齐SSE结束帧解析与CanApplyActions唯一门禁，6处流式调用全部绑定状态，杜绝半截回复误改文件)；2.本地计算防误判(新增万元/千元倍率换算+Excel否定句/多区域保护)；3.启动即用(打开软件不锁输入框，模型未就绪即可输入并秒答本地题)+首字零等待直显+前台提问取消延迟预热；4.历史加速(启动单次读盘+恢复60条历史批量一次排版)；5.纯文字PDF免加载OCR模型(V42懒加载)+Word/PPT重复插图哈希去重只识别一次；6.更新检测增加releases/latest零缓存探测"
 }

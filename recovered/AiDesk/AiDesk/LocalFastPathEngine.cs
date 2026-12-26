@@ -142,6 +142,21 @@ namespace AiDesk
 			{
 				return null;
 			}
+			// 含否定、修正或条件表达时保守交回模型，防止误吞“不要求和，求平均”类句式
+			if (p.IndexOf("不要", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("无需", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("不用", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("别", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("排除", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("改为", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("而不是", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("条件", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("大于", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("小于", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("如果", StringComparison.Ordinal) >= 0)
+			{
+				return null;
+			}
 			bool mentionsExcel = p.IndexOf("excel", StringComparison.OrdinalIgnoreCase) >= 0 ||
 				p.IndexOf("单元格", StringComparison.Ordinal) >= 0 ||
 				Regex.IsMatch(p, @"\b[A-Za-z]{1,2}\d{1,5}\s*(?:到|至|:|-)\s*[A-Za-z]{1,2}\d{1,5}\b");
@@ -149,55 +164,102 @@ namespace AiDesk
 			{
 				return null;
 			}
-			Match rangeMatch = Regex.Match(p, @"\b([A-Za-z]{1,2}\d{1,5})\s*(?:到|至|:|-)\s*([A-Za-z]{1,2}\d{1,5})\b");
-			if (!rangeMatch.Success)
+			MatchCollection rangeMatches = Regex.Matches(p, @"\b([A-Za-z]{1,2}\d{1,5})\s*(?:到|至|:|-)\s*([A-Za-z]{1,2}\d{1,5})\b");
+			// 仅当有且只有一个明确区域时直答，多区域一律交回模型
+			if (rangeMatches.Count != 1)
 			{
 				return null;
 			}
-			// 若含条件（如“大于”“条件”“如果”），不走简单聚合公式，交给模型处理 SUMIF/COUNTIF
-			if (p.IndexOf("条件", StringComparison.Ordinal) >= 0 || p.IndexOf("大于", StringComparison.Ordinal) >= 0 ||
-				p.IndexOf("小于", StringComparison.Ordinal) >= 0 || p.IndexOf("如果", StringComparison.Ordinal) >= 0)
-			{
-				return null;
-			}
+			Match rangeMatch = rangeMatches[0];
 			string startCell = rangeMatch.Groups[1].Value.ToUpperInvariant();
 			string endCell = rangeMatch.Groups[2].Value.ToUpperInvariant();
-			string fn = null;
+
+			List<string> matchedFns = new List<string>();
 			if (p.IndexOf("求和", StringComparison.Ordinal) >= 0 || p.IndexOf("总和", StringComparison.Ordinal) >= 0 || p.IndexOf("合计", StringComparison.Ordinal) >= 0)
 			{
-				fn = "SUM";
+				matchedFns.Add("SUM");
 			}
-			else if (p.IndexOf("平均", StringComparison.Ordinal) >= 0 || p.IndexOf("均值", StringComparison.Ordinal) >= 0)
+			if (p.IndexOf("平均", StringComparison.Ordinal) >= 0 || p.IndexOf("均值", StringComparison.Ordinal) >= 0)
 			{
-				fn = "AVERAGE";
+				matchedFns.Add("AVERAGE");
 			}
-			else if (p.IndexOf("最大", StringComparison.Ordinal) >= 0)
+			if (p.IndexOf("最大", StringComparison.Ordinal) >= 0)
 			{
-				fn = "MAX";
+				matchedFns.Add("MAX");
 			}
-			else if (p.IndexOf("最小", StringComparison.Ordinal) >= 0)
+			if (p.IndexOf("最小", StringComparison.Ordinal) >= 0)
 			{
-				fn = "MIN";
+				matchedFns.Add("MIN");
 			}
-			else if (p.IndexOf("计数", StringComparison.Ordinal) >= 0 || p.IndexOf("个数", StringComparison.Ordinal) >= 0)
+			if (p.IndexOf("计数", StringComparison.Ordinal) >= 0 || p.IndexOf("个数", StringComparison.Ordinal) >= 0)
 			{
-				fn = "COUNT";
+				matchedFns.Add("COUNT");
 			}
-			if (fn == null) return null;
-			return "=" + fn + "(" + startCell + ":" + endCell + ")";
+			// 仅当明确命中单一聚合操作时直答，多个不同操作一律交回模型
+			if (matchedFns.Count != 1)
+			{
+				return null;
+			}
+			return "=" + matchedFns[0] + "(" + startCell + ":" + endCell + ")";
+		}
+
+		private static bool TryGetMoneyScale(string unit, out decimal factor)
+		{
+			string u = (unit ?? "").Trim();
+			if (u == "" || u == "元" || u == "块")
+			{
+				factor = 1m;
+				return true;
+			}
+			if (u == "千" || u == "千元")
+			{
+				factor = 1000m;
+				return true;
+			}
+			if (u == "万" || u == "万元")
+			{
+				factor = 10000m;
+				return true;
+			}
+			factor = 1m;
+			return false;
+		}
+
+		private static bool TryExtractTargetMoneyScale(string fullPrompt, out decimal targetFactor)
+		{
+			targetFactor = 1m;
+			if (string.IsNullOrEmpty(fullPrompt)) return false;
+			Match m = Regex.Match(fullPrompt, @"(?:以|按|用|换算为|转为|只输出|仅输出)\s*(万元|千元|万|千|元|块)(?:为单位|数值|数字|金额)?");
+			if (!m.Success) return false;
+			return TryGetMoneyScale(m.Groups[1].Value, out targetFactor);
 		}
 
 		private static string TryResolveChainedPercentage(string p)
 		{
+			// 在剥离格式指令前先读取原始目标单位约束（如“以元为单位”“只输出万元数值”）
+			decimal targetScale;
+			bool hasTargetScale = TryExtractTargetMoneyScale(p, out targetScale);
+
 			string core = StripFormatDirectives(p);
-			// 必须出现明确的初始基准数（如“原价 80 元”、“80元”、“初始值为 100”）且至少有一个折扣/涨跌动作
-			Match baseMatch = Regex.Match(core, @"(?:原价|原来|初始(?:价|值)?|本金|售价|价格|定价)\s*(?:为|是)?\s*(\d+(?:\.\d+)?)\s*(?:元|块|万|千)?");
-			if (!baseMatch.Success)
+			// 必须出现明确的初始基准数（按最长单位优先匹配：万元/千元/万/千/元/块）
+			Regex baseRx = new Regex(@"(?:原价|原来|初始(?:价|值)?|本金|售价|价格|定价)\s*(?:为|是)?\s*(\d+(?:\.\d+)?)\s*(万元|千元|万|千|元|块)?");
+			MatchCollection baseMatches = baseRx.Matches(core);
+			Match baseMatch = null;
+			if (baseMatches.Count == 1)
 			{
-				// 兜底：句首直接给数字 + 单位，后跟折扣/涨跌
-				baseMatch = Regex.Match(core, @"^(\d+(?:\.\d+)?)\s*(?:元|块)\s*[，,]");
+				baseMatch = baseMatches[0];
 			}
-			if (!baseMatch.Success)
+			else if (baseMatches.Count > 1)
+			{
+				// 多个基准价交给模型，绝不猜测
+				return null;
+			}
+			else
+			{
+				Match headMatch = Regex.Match(core, @"^(\d+(?:\.\d+)?)\s*(万元|千元|万|千|元|块)\s*[，,]");
+				if (headMatch.Success) baseMatch = headMatch;
+			}
+			if (baseMatch == null || !baseMatch.Success)
 			{
 				return null;
 			}
@@ -206,6 +268,12 @@ namespace AiDesk
 			{
 				return null;
 			}
+			decimal sourceScale;
+			if (!TryGetMoneyScale(baseMatch.Groups[2].Value, out sourceScale))
+			{
+				return null;
+			}
+			value = value * sourceScale;
 
 			// 按文本中出现的先后顺序收集所有百分比变化步骤
 			Regex stepRx = new Regex(
@@ -220,7 +288,7 @@ namespace AiDesk
 				return null;
 			}
 			// 若文本中还存在“满减”“加 N 元”“减 N 元”等混合绝对金额变化，交给模型避免算错
-			if (Regex.IsMatch(core, @"满\s*\d+|(?:再|又)?(?:加|减|优惠|立减|便宜)\s*\d+(?:\.\d+)?\s*(?:元|块)"))
+			if (Regex.IsMatch(core, @"满\s*\d+|(?:再|又)?(?:加|减|优惠|立减|便宜)\s*\d+(?:\.\d+)?\s*(?:万元|千元|万|千|元|块)"))
 			{
 				return null;
 			}
@@ -256,6 +324,11 @@ namespace AiDesk
 				}
 			}
 
+			decimal outputScale = hasTargetScale ? targetScale : sourceScale;
+			if (outputScale > 0m)
+			{
+				value = value / outputScale;
+			}
 			return FormatDecimalClean(value);
 		}
 

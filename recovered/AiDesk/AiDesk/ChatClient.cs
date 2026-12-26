@@ -24,6 +24,10 @@ namespace AiDesk
 
 		public string FinishReason { get; set; }
 
+		public bool SawDone { get; set; }
+
+		public bool InvalidStream { get; set; }
+
 		public double TokensPerSecond
 		{
 			get
@@ -70,11 +74,17 @@ namespace AiDesk
 
 		public Task<StreamStats> StreamAsync(IList<Dictionary<string, object>> messages, IEnumerable<string> imagePaths, Action<string> onText, Action<string> onReasoning, CancellationToken cancellationToken)
 		{
-			return StreamAsync(messages, imagePaths, 0.2, onText, onReasoning, cancellationToken);
+			return StreamAsync(messages, imagePaths, 0.2, onText, onReasoning, cancellationToken, 0);
 		}
 
-		public async Task<StreamStats> StreamAsync(IList<Dictionary<string, object>> messages, IEnumerable<string> imagePaths, double temperature, Action<string> onText, Action<string> onReasoning, CancellationToken cancellationToken)
+		public Task<StreamStats> StreamAsync(IList<Dictionary<string, object>> messages, IEnumerable<string> imagePaths, double temperature, Action<string> onText, Action<string> onReasoning, CancellationToken cancellationToken)
 		{
+			return StreamAsync(messages, imagePaths, temperature, onText, onReasoning, cancellationToken, 0);
+		}
+
+		public async Task<StreamStats> StreamAsync(IList<Dictionary<string, object>> messages, IEnumerable<string> imagePaths, double temperature, Action<string> onText, Action<string> onReasoning, CancellationToken cancellationToken, int outputLimit)
+		{
+			int effectiveOutputLimit = (outputLimit > 0) ? outputLimit : ((MaxTokensOverride > 0) ? MaxTokensOverride : maxTokens);
 			JavaScriptSerializer serializer = new JavaScriptSerializer
 			{
 				MaxJsonLength = 67108864
@@ -90,7 +100,7 @@ namespace AiDesk
 				{ "repeat_penalty", 1.0 },
 				{ "presence_penalty", 0.0 },
 				{ "cache_prompt", true },
-				{ "max_tokens", (MaxTokensOverride > 0) ? MaxTokensOverride : maxTokens },
+				{ "max_tokens", effectiveOutputLimit },
 				{
 					"stream_options",
 					new Dictionary<string, object> { { "include_usage", true } }
@@ -203,16 +213,22 @@ namespace AiDesk
 									string data = line.Substring(5).Trim();
 									if (data == "[DONE]")
 									{
+										stats.SawDone = true;
 										break;
 									}
 									string deltaText;
 									bool reasoning;
 									int usageCompletionTokens;
 									string finishReason;
-									if (TryReadChunk(serializer, data, out deltaText, out reasoning, out usageCompletionTokens, out finishReason))
+									bool parseError;
+									if (TryParseSseDataFrame(serializer, data, out deltaText, out reasoning, out usageCompletionTokens, out finishReason, out parseError))
 									{
 										if (!string.IsNullOrEmpty(finishReason))
 										{
+											if (!string.IsNullOrEmpty(stats.FinishReason) && !string.Equals(stats.FinishReason, finishReason, StringComparison.OrdinalIgnoreCase))
+											{
+												stats.InvalidStream = true;
+											}
 											stats.FinishReason = finishReason;
 										}
 										if (usageCompletionTokens > 0)
@@ -246,6 +262,10 @@ namespace AiDesk
 												}
 											}
 										}
+									}
+									else if (parseError)
+									{
+										stats.InvalidStream = true;
 									}
 								}
 							}
@@ -298,17 +318,37 @@ namespace AiDesk
 			return false;
 		}
 
+		/// <summary>
+		/// 唯一动作执行门禁：只有收到明确正常结束信号（stop + [DONE]）、无取消、无熔断、无协议损坏，才允许执行本地工具或文件写入动作。
+		/// </summary>
+		internal static bool CanApplyActions(StreamStats stats, bool cancelled)
+		{
+			if (stats == null || cancelled || stats.TruncatedByLoopGuard || stats.InvalidStream || !stats.SawDone)
+			{
+				return false;
+			}
+			return string.Equals(stats.FinishReason, "stop", StringComparison.OrdinalIgnoreCase);
+		}
+
 		private static bool TryReadChunk(JavaScriptSerializer serializer, string json, out string text, out bool reasoning, out int completionTokens, out string finishReason)
+		{
+			bool parseError;
+			return TryParseSseDataFrame(serializer, json, out text, out reasoning, out completionTokens, out finishReason, out parseError);
+		}
+
+		internal static bool TryParseSseDataFrame(JavaScriptSerializer serializer, string json, out string text, out bool reasoning, out int completionTokens, out string finishReason, out bool parseError)
 		{
 			text = null;
 			reasoning = false;
 			completionTokens = 0;
 			finishReason = null;
+			parseError = false;
 			try
 			{
 				Dictionary<string, object> root = serializer.DeserializeObject(json) as Dictionary<string, object>;
 				if (root == null)
 				{
+					parseError = true;
 					return false;
 				}
 				object usageObj;
@@ -343,17 +383,21 @@ namespace AiDesk
 				object frObj;
 				if (first.TryGetValue("finish_reason", out frObj) && frObj != null)
 				{
-					finishReason = frObj.ToString();
+					string fr = frObj.ToString();
+					if (!string.IsNullOrEmpty(fr))
+					{
+						finishReason = fr;
+					}
 				}
 				object deltaObj;
 				if (!first.TryGetValue("delta", out deltaObj))
 				{
-					return completionTokens > 0;
+					return completionTokens > 0 || !string.IsNullOrEmpty(finishReason);
 				}
 				Dictionary<string, object> delta = deltaObj as Dictionary<string, object>;
 				if (delta == null)
 				{
-					return completionTokens > 0;
+					return completionTokens > 0 || !string.IsNullOrEmpty(finishReason);
 				}
 				object contentObj;
 				if (delta.TryGetValue("content", out contentObj) && contentObj != null && !string.IsNullOrEmpty(contentObj.ToString()))
@@ -361,16 +405,17 @@ namespace AiDesk
 					text = contentObj.ToString();
 					return true;
 				}
-				if (delta.TryGetValue("reasoning_content", out contentObj) && contentObj != null)
+				if (delta.TryGetValue("reasoning_content", out contentObj) && contentObj != null && !string.IsNullOrEmpty(contentObj.ToString()))
 				{
 					text = contentObj.ToString();
 					reasoning = true;
 					return true;
 				}
-				return completionTokens > 0;
+				return completionTokens > 0 || !string.IsNullOrEmpty(finishReason);
 			}
 			catch
 			{
+				parseError = true;
 			}
 			return false;
 		}

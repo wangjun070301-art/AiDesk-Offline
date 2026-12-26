@@ -275,14 +275,29 @@ namespace AiDesk
 
 		public static string BuildTurnGuidance(bool hasAttachments, string userPrompt)
 		{
+			string p = (userPrompt ?? "").Trim();
+			bool asksOnlyResult = p.IndexOf("只输出", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("仅输出", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("只回复", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("仅回复", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("不要解释", StringComparison.Ordinal) >= 0;
+			bool asksExplain = p.IndexOf("为什么", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("详细", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("逐项", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("步骤", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("过程", StringComparison.Ordinal) >= 0;
 			UserIntent intent = ClassifyIntent(hasAttachments, userPrompt);
 			switch (intent)
 			{
 			case UserIntent.StrictFormat:
-				return "【输出要求】先在内部核对题意、运算顺序和数据结构，再只给出指定格式的最终结果。仅要求数字时禁止输出算式、单位和说明。";
+				return "【输出要求】先在内部核对题意、运算顺序和数据结构，再只给出指定格式的最终结果。仅要求数字或选项字母时禁止输出算式、单位和说明。";
 			case UserIntent.OfficeEditOrCreate:
 				return OfficeAgentInstruction();
 			case UserIntent.Quiz:
+				if (asksOnlyResult && !asksExplain)
+				{
+					return "【答题要求】直接按用户要求的格式输出最终选项或结果，禁止添加多余解释。";
+				}
 				return "【答题要求】先简明分析各选项，最后单独一行给出“答案：”及正确选项字母。Python 条件按 bool(表达式) 判断。";
 			case UserIntent.CodeFix:
 				if (NeedsCodeActionProtocol(hasAttachments, userPrompt))
@@ -297,6 +312,55 @@ namespace AiDesk
 			default:
 				return AgentToolbox.BuildDynamicToolInstruction(userPrompt, false) ?? "";
 			}
+		}
+
+		/// <summary>
+		/// 按任务类型选择单轮输出上限（纯 CPU 单答案短题收紧至 128 token 省算力，长文/代码/附件/工具/GPU 均保持完整预算）。
+		/// </summary>
+		internal static int SelectOutputLimit(int baseLimit, bool isCpu, bool hasAttachment, UserIntent intent, string prompt)
+		{
+			if (!isCpu || hasAttachment || baseLimit <= 128)
+			{
+				return baseLimit;
+			}
+			string p = (prompt ?? "").Trim();
+			if (string.IsNullOrEmpty(p) || p.Length > 260)
+			{
+				return baseLimit;
+			}
+			if (intent == UserIntent.CrawlerOrCoding || intent == UserIntent.CodeFix || intent == UserIntent.OfficeEditOrCreate || intent == UserIntent.DocSummary)
+			{
+				return baseLimit;
+			}
+			// 凡是要求长文、详细解释、多题、代码、表格、继续输出的，绝不降预算
+			string[] longKeywords = new string[]
+			{
+				"详细", "解释", "步骤", "过程", "举例", "代码", "脚本", "文章", "说明文", "作文", "总结", "报告",
+				"表格", "列表", "继续", "全部", "依次列出", "1到", "多题", "逐题", "几道"
+			};
+			for (int i = 0; i < longKeywords.Length; i++)
+			{
+				if (p.IndexOf(longKeywords[i], StringComparison.Ordinal) >= 0)
+				{
+					return baseLimit;
+				}
+			}
+			bool asksSingleShortOutput =
+				p.IndexOf("只输出阿拉伯数字", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("只输出数字", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("只输出选项字母", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("只输出字母", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("只回复人名", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("只回复四个字", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("只输出一个", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("只输出两个", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("仅输出数字", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("仅输出选项", StringComparison.Ordinal) >= 0;
+			if (asksSingleShortOutput)
+			{
+				return Math.Min(baseLimit, 128);
+			}
+			return baseLimit;
 		}
 
 		public static string StrictFormatInstruction()

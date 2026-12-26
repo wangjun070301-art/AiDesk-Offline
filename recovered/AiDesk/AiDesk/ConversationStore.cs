@@ -26,7 +26,12 @@ namespace AiDesk
 
 		public static StoredConversation Load(string root, string mode)
 		{
-			List<StoredConversation> sessions = ListSessions(root);
+			return Load(root, mode, ListSessions(root));
+		}
+
+		internal static StoredConversation Load(string root, string mode, List<StoredConversation> preloadedSessions)
+		{
+			List<StoredConversation> sessions = preloadedSessions ?? ListSessions(root);
 			if (sessions.Count > 0)
 			{
 				return sessions[0];
@@ -343,6 +348,16 @@ namespace AiDesk
 		{
 			try
 			{
+				string dir = SessionsDir(root);
+				if (!Directory.Exists(dir))
+				{
+					return;
+				}
+				// 快速短路：未超 30 个会话时不反序列化任何 JSON
+				if (Directory.GetFiles(dir, "*.json").Length <= MaxSessions)
+				{
+					return;
+				}
 				List<StoredConversation> all = ListSessions(root);
 				for (int i = MaxSessions; i < all.Count; i++)
 				{

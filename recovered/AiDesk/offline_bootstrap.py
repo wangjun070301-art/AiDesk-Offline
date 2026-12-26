@@ -1,4 +1,4 @@
-# AIDESK_OCR_ENGINE_V40
+# AIDESK_OCR_ENGINE_V42
 import json
 import os
 import queue
@@ -515,8 +515,8 @@ def _clean_pdf_pages_noise(page_texts):
     return cleaned
 
 
-def _extract_pdf_hybrid_pipelined(engine: FastCascadeOcrEngine, src: Path, max_ocr_pages: int = 40, page_start: int = 1, page_end: int = 0) -> str:
-    """页级混合路由 + 双线程预渲染流水线：支持指定页码范围，电子页 2ms/页直提，扫描页后台预渲染+主线程极速 OCR。"""
+def _extract_pdf_hybrid_pipelined(engine_or_getter, src: Path, max_ocr_pages: int = 40, page_start: int = 1, page_end: int = 0) -> str:
+    """页级混合路由 + 双线程预渲染流水线：支持指定页码范围，电子页 2ms/页直提，仅当存在扫描页时才按需加载 OCR 引擎。"""
     from pypdf import PdfReader
 
     reader = PdfReader(str(src))
@@ -539,7 +539,10 @@ def _extract_pdf_hybrid_pipelined(engine: FastCascadeOcrEngine, src: Path, max_o
             scan_indices.append(idx)
 
     target_scans = scan_indices[:max_ocr_pages]
-    if target_scans and engine is not None:
+    if target_scans:
+        engine = engine_or_getter() if callable(engine_or_getter) else engine_or_getter
+        if engine is None:
+            raise RuntimeError("OCR 引擎不可用，无法识别扫描页")
         import cv2
         import numpy as np
         import pypdfium2 as pdfium
@@ -660,10 +663,17 @@ def run_ocr_server(argv):
         elif argv[i] == "--token":
             token = argv[i + 1]
 
-    engine = FastCascadeOcrEngine()
+    engine_box = {"instance": None}
     engine_lock = threading.Lock()
     activity_lock = threading.Lock()
     state = {"last_active": time.monotonic(), "pending": 0}
+
+    def get_engine_locked():
+        inst = engine_box["instance"]
+        if inst is None:
+            inst = FastCascadeOcrEngine()
+            engine_box["instance"] = inst
+        return inst
 
     class OcrHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -687,7 +697,7 @@ def run_ocr_server(argv):
                     return
                 with activity_lock:
                     state["last_active"] = time.monotonic()
-                self._send_json(200, {"status": "ok", "engine": "v4.0"})
+                self._send_json(200, {"status": "ok", "engine": "v4.2", "ocr_loaded": engine_box["instance"] is not None})
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -707,7 +717,7 @@ def run_ocr_server(argv):
                         self._send_json(400, {"error": "file not found"})
                         return
                     with engine_lock:
-                        text = engine.run_on_file(img_path)
+                        text = get_engine_locked().run_on_file(img_path)
                     self._send_json(200, {"text": text})
                     return
 
@@ -715,9 +725,15 @@ def run_ocr_server(argv):
                     paths = req.get("paths") or []
                     results = []
                     with engine_lock:
+                        eng = None
                         for p_str in paths:
                             p = Path(p_str)
-                            results.append(engine.run_on_file(p) if p.is_file() else "")
+                            if p.is_file():
+                                if eng is None:
+                                    eng = get_engine_locked()
+                                results.append(eng.run_on_file(p))
+                            else:
+                                results.append("")
                     self._send_json(200, {"texts": results})
                     return
 
@@ -729,7 +745,7 @@ def run_ocr_server(argv):
                     p_start = int(req.get("page_start") or 1)
                     p_end = int(req.get("page_end") or 0)
                     with engine_lock:
-                        text = _extract_pdf_hybrid_pipelined(engine, pdf_path, page_start=p_start, page_end=p_end)
+                        text = _extract_pdf_hybrid_pipelined(get_engine_locked, pdf_path, page_start=p_start, page_end=p_end)
                     self._send_json(200, {"text": text})
                     return
 

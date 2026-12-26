@@ -21,9 +21,26 @@ internal static class CpuQuizBench
         public bool MultiTurnFollowup;
     }
 
+    internal static int ResultCode(int total, int passed, int speedPassed, bool cpuConfirmed)
+    {
+        if (!cpuConfirmed) return 2;
+        if (total <= 0 || passed != total || speedPassed != 3) return 1;
+        return 0;
+    }
+
     static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (args != null && args.Length > 0 && string.Equals(args[0], "--self-test", StringComparison.OrdinalIgnoreCase))
+        {
+            int c1 = ResultCode(30, 30, 3, true);
+            int c2 = ResultCode(30, 29, 3, true);
+            int c3 = ResultCode(30, 30, 2, true);
+            int c4 = ResultCode(30, 30, 3, false);
+            bool ok = (c1 == 0 && c2 == 1 && c3 == 1 && c4 == 2);
+            Console.WriteLine("SELFTEST {0} 4/4 (codes={1},{2},{3},{4})", ok ? "PASS" : "FAIL", c1, c2, c3, c4);
+            return ok ? 0 : 1;
+        }
         string root = AppDomain.CurrentDomain.BaseDirectory;
         var cfg = AppConfig.Load(root);
         Console.WriteLine("Version={0} Model={1} PhysicalCores={2} LogicalCores={3}",
@@ -98,7 +115,13 @@ internal static class CpuQuizBench
                 // 7. 多轮连续追问 (3)
                 new QuizItem { Id = "T01", Category = "多轮对话", Prompt = "记住：我的测试项目代号是 NOVA-7，预算为 120 万元。请只回复“已记住”。", Pattern = @"已记住", MultiTurnFollowup = true },
                 new QuizItem { Id = "T02", Category = "多轮对话", Prompt = "刚刚记住的测试项目代号是什么？只输出代号。", Pattern = @"NOVA-7", MultiTurnFollowup = true },
-                new QuizItem { Id = "T03", Category = "多轮对话", Prompt = "它的预算是多少万元？只输出数字。", Pattern = @"^120$", MultiTurnFollowup = true }
+                new QuizItem { Id = "T03", Category = "多轮对话", Prompt = "它的预算是多少万元？只输出数字。", Pattern = @"^120$", MultiTurnFollowup = true },
+
+                // 8. v4.2 防误判与短答变体 (4)
+                new QuizItem { Id = "V01", Category = "防误判变体", Prompt = "原价2万元，打八折，以元为单位，只输出数字", Pattern = @"^16000$" },
+                new QuizItem { Id = "V02", Category = "防误判变体", Prompt = "原价2万元，打八折，只输出万元数值", Pattern = @"^1\.6$" },
+                new QuizItem { Id = "V03", Category = "防误判变体", Prompt = "不要求和，只输出 Excel 对 B2 到 B9 求平均值的公式。", Pattern = @"=AVERAGE\(B2:B9\)" },
+                new QuizItem { Id = "V04", Category = "防误判变体", Prompt = "单选题：栈的特点是 A 先进先出 B 后进先出。只输出选项字母。", Pattern = @"^B$" }
             };
 
             var multiTurnHistory = new List<StoredMessage>();
@@ -186,6 +209,7 @@ internal static class CpuQuizBench
 
             // 额外跑 3 轮标准速度序列 (1..60) 核对纯 CPU 吞吐无回退
             var speedTotals = new List<long>();
+            int speedPassCount = 0;
             for (int r = 1; r <= 3; r++)
             {
                 string q = "依次列出从1到60的全部整数，用英文逗号分隔，只输出数字与逗号。";
@@ -195,6 +219,7 @@ internal static class CpuQuizBench
                 var st = chat.StreamAsync(payload, null, 0, x => sb.Append(x), null, deadline.Token).GetAwaiter().GetResult();
                 string ans = sb.ToString().Trim();
                 bool ok = ans.Replace(" ", "") == string.Join(",", Enumerable.Range(1, 60));
+                if (ok) speedPassCount++;
                 speedTotals.Add(st.TotalMs);
                 Console.WriteLine("SPEED{0} {1} first_ms={2} total_ms={3} tok={4}", r, ok ? "PASS" : "FAIL", st.FirstTokenMs, st.TotalMs, st.CompletionTokens);
             }
@@ -205,7 +230,7 @@ internal static class CpuQuizBench
             {
                 Console.WriteLine("CAT {0}={1}/{2}", kv.Key, catPass[kv.Key], kv.Value);
             }
+            return ResultCode(items.Count, totalPass, speedPassCount, service.ActiveBackend.StartsWith("CPU", StringComparison.OrdinalIgnoreCase));
         }
-        return 0;
     }
 }

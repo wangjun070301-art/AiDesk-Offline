@@ -20,7 +20,7 @@ namespace AiDesk
 
 	internal static class Updater
 	{
-		public const string CurrentVersion = "4.1.0";
+		public const string CurrentVersion = "4.2.0";
 		public const string Repo = "wangjun070301-art/AiDesk-Offline";
 
 		private static readonly string[] DraftModelUrls = new string[]
@@ -161,12 +161,83 @@ namespace AiDesk
 				}
 			}
 
+			// 兜底：若 JSON 节点受 GitHub CDN 5 分钟缓存影响未检出新版，直接读取 releases/latest 零缓存 302 跳转头
+			if (bestRes == null || !bestRes.HasUpdate)
+			{
+				UpdateCheckResult liveTag = TryCheckLatestReleaseRedirect();
+				if (liveTag != null)
+				{
+					anyValidResponse = true;
+					if (bestRes == null || CompareVersions(liveTag.LatestVersion, bestRes.LatestVersion) > 0)
+					{
+						bestRes = liveTag;
+					}
+				}
+			}
+
 			if (!anyValidResponse || bestRes == null)
 			{
 				res.Error = "无法连接到更新服务器（离线模式下无需更新）。";
 				return res;
 			}
 			return bestRes;
+		}
+
+		private static UpdateCheckResult TryCheckLatestReleaseRedirect()
+		{
+			try
+			{
+				HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://github.com/" + Repo + "/releases/latest");
+				req.Method = "HEAD";
+				req.AllowAutoRedirect = false;
+				req.Timeout = 4500;
+				req.UserAgent = "AiDesk/" + CurrentVersion;
+				using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+				{
+					string loc = resp.Headers["Location"];
+					return ParseReleaseRedirectLocation(loc);
+				}
+			}
+			catch (WebException wex)
+			{
+				try
+				{
+					HttpWebResponse resp = wex.Response as HttpWebResponse;
+					if (resp != null)
+					{
+						string loc = resp.Headers["Location"];
+						return ParseReleaseRedirectLocation(loc);
+					}
+				}
+				catch
+				{
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		internal static UpdateCheckResult ParseReleaseRedirectLocation(string location)
+		{
+			if (string.IsNullOrWhiteSpace(location)) return null;
+			int idx = location.IndexOf("/releases/tag/", StringComparison.OrdinalIgnoreCase);
+			if (idx < 0) return null;
+			string tag = location.Substring(idx + "/releases/tag/".Length).Trim().TrimEnd('/');
+			int q = tag.IndexOf('?');
+			if (q >= 0) tag = tag.Substring(0, q);
+			string ver = tag.TrimStart('v', 'V');
+			if (string.IsNullOrEmpty(ver)) return null;
+			string downloadUrl = "https://github.com/" + Repo + "/releases/download/" + tag + "/AiDesk.exe";
+			return new UpdateCheckResult
+			{
+				CurrentVersion = CurrentVersion,
+				LatestVersion = ver,
+				DownloadUrl = downloadUrl,
+				ReleaseNotes = "检测到最新 GitHub Release " + tag + "，点击即可一键热更新。",
+				HasUpdate = CompareVersions(ver, CurrentVersion) > 0
+			};
 		}
 
 		public static bool DownloadAndApplyHotUpdate(string downloadUrl, string currentExePath, out string error)

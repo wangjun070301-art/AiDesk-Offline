@@ -21,7 +21,7 @@ namespace AiDesk
 	internal static class MinerU
 	{
 		private const string CacheVersion = "v7";
-		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V40";
+		private const string BootstrapMarker = "# AIDESK_OCR_ENGINE_V42";
 
 		private static readonly HttpClient SharedOcrHttp = new HttpClient(new HttpClientHandler { UseProxy = false })
 		{
@@ -72,23 +72,31 @@ namespace AiDesk
 		}
 
 		/// <summary>
-		/// 后台静默预热常驻 OCR + 页级混合 PDF 微服，让首张图片/PDF 识别接近零等待。
+		/// 后台静默预热常驻 OCR + 页级混合 PDF 微服，支持取消令牌以便前台提问立即让路。
 		/// </summary>
 		public static void PrewarmOcrServerInBackground(string root)
 		{
-			if (!Available(root)) return;
-			Task.Run(delegate
+			Task unused = PrewarmOcrServerAsync(root, CancellationToken.None);
+		}
+
+		internal static Task PrewarmOcrServerAsync(string root, CancellationToken token)
+		{
+			if (!Available(root) || token.IsCancellationRequested)
+			{
+				return Task.FromResult(false);
+			}
+			return Task.Run(delegate
 			{
 				try
 				{
 					int port;
 					string auth;
-					EnsureOcrServerRunning(root, CancellationToken.None, out port, out auth);
+					EnsureOcrServerRunning(root, token, out port, out auth);
 				}
 				catch
 				{
 				}
-			});
+			}, token);
 		}
 
 		public static bool Available(string root)
@@ -391,6 +399,69 @@ namespace AiDesk
 			return null;
 		}
 
+		/// <summary>
+		/// 08 重复插图去重映射：按内容 SHA-256 摘要归并完全相同的插图文件，只把唯一图片送去 OCR，摘要失败则按独立项保留。
+		/// </summary>
+		internal static int[] BuildMediaMap(IList<string> paths, List<string> uniquePaths, CancellationToken token)
+		{
+			if (paths == null || paths.Count == 0)
+			{
+				return new int[0];
+			}
+			int[] map = new int[paths.Count];
+			Dictionary<string, int> hashToUniqueIdx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+			for (int i = 0; i < paths.Count; i++)
+			{
+				token.ThrowIfCancellationRequested();
+				string p = paths[i];
+				string hash = ComputeFileHash(p);
+				int mapped;
+				if (!string.IsNullOrEmpty(hash) && hashToUniqueIdx.TryGetValue(hash, out mapped))
+				{
+					map[i] = mapped;
+				}
+				else
+				{
+					int newIdx = uniquePaths.Count;
+					uniquePaths.Add(p);
+					if (!string.IsNullOrEmpty(hash))
+					{
+						hashToUniqueIdx[hash] = newIdx;
+					}
+					map[i] = newIdx;
+				}
+			}
+			return map;
+		}
+
+		/// <summary>
+		/// 08 按原插图位置无损回填去重后的 OCR 结果：回包数不匹配时返回 null 防止错位。
+		/// </summary>
+		internal static string ExpandMediaTexts(int[] originalToUnique, IList<string> uniqueTexts)
+		{
+			if (originalToUnique == null || originalToUnique.Length == 0 || uniqueTexts == null)
+			{
+				return null;
+			}
+			StringBuilder sb = new StringBuilder();
+			for (int i = 0; i < originalToUnique.Length; i++)
+			{
+				int uIdx = originalToUnique[i];
+				if (uIdx < 0 || uIdx >= uniqueTexts.Count)
+				{
+					return null;
+				}
+				string t = (uniqueTexts[uIdx] != null) ? uniqueTexts[uIdx].Trim() : "";
+				if (!string.IsNullOrEmpty(t))
+				{
+					sb.AppendLine("### [文档插图 " + (i + 1) + " OCR 识别内容]");
+					sb.AppendLine(t);
+					sb.AppendLine();
+				}
+			}
+			return sb.ToString().Trim();
+		}
+
 		private static string TryOcrPackageEmbeddedImages(string root, string pkgPath, string mediaPrefix, CancellationToken token)
 		{
 			if (!Available(root)) return null;
@@ -403,6 +474,7 @@ namespace AiDesk
 					int idx = 0;
 					foreach (PackagePart part in package.GetParts())
 					{
+						token.ThrowIfCancellationRequested();
 						string uri = part.Uri.ToString();
 						if (!uri.StartsWith(mediaPrefix, StringComparison.OrdinalIgnoreCase)) continue;
 						string ext = (Path.GetExtension(uri) ?? "").ToLowerInvariant();
@@ -423,6 +495,10 @@ namespace AiDesk
 				}
 				if (imgPaths.Count == 0) return null;
 
+				List<string> uniquePaths = new List<string>();
+				int[] originalToUnique = BuildMediaMap(imgPaths, uniquePaths, token);
+				if (uniquePaths.Count == 0) return null;
+
 				int port;
 				string authToken;
 				if (!EnsureOcrServerRunning(root, token, out port, out authToken)) return null;
@@ -431,7 +507,7 @@ namespace AiDesk
 					client.Timeout = TimeSpan.FromSeconds(90);
 					client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", authToken);
 					JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 67108864 };
-					string bodyJson = ser.Serialize(new Dictionary<string, object> { { "paths", imgPaths.ToArray() } });
+					string bodyJson = ser.Serialize(new Dictionary<string, object> { { "paths", uniquePaths.ToArray() } });
 					using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + port + "/ocr_batch"))
 					{
 						req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
@@ -444,20 +520,17 @@ namespace AiDesk
 							object textsObj;
 							if (dict != null && dict.TryGetValue("texts", out textsObj) && textsObj is object[])
 							{
-								StringBuilder sb = new StringBuilder();
-								int imgNo = 0;
-								foreach (object item in (object[])textsObj)
+								object[] rawArr = (object[])textsObj;
+								if (rawArr.Length != uniquePaths.Count)
 								{
-									imgNo++;
-									string t = (item != null) ? item.ToString().Trim() : "";
-									if (!string.IsNullOrEmpty(t))
-									{
-										sb.AppendLine("### [文档插图 " + imgNo + " OCR 识别内容]");
-										sb.AppendLine(t);
-										sb.AppendLine();
-									}
+									return null;
 								}
-								return sb.ToString().Trim();
+								List<string> uniqueTexts = new List<string>(rawArr.Length);
+								for (int i = 0; i < rawArr.Length; i++)
+								{
+									uniqueTexts.Add(rawArr[i] != null ? rawArr[i].ToString() : "");
+								}
+								return ExpandMediaTexts(originalToUnique, uniqueTexts);
 							}
 						}
 					}
