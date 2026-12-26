@@ -83,6 +83,7 @@ internal static class FocusedTests
             TestV442ModernCSharpTopLevelAndInterpolatedStrings();
             TestV443UsbRealChatSnippets();
             TestV444DotnetBuildErrorPreservedOverStaleCscError();
+            TestV445MultiLanguageRealExamSuite();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -1825,6 +1826,102 @@ internal static class FocusedTests
             Assert(!res.Stderr.Contains("CS1056"), "Must NOT overwrite .NET SDK error with stale csc.exe CS1056 error: " + res.Stderr);
         }
         Console.WriteLine("  [PASS] v4.4.4 .NET SDK real compile errors preserved cleanly (never overwritten by stale csc CS1056)");
+    }
+
+    private static void TestV445MultiLanguageRealExamSuite()
+    {
+        using (CodePreviewRunner runner = new CodePreviewRunner(ResolveTestAppRoot()))
+        {
+            // 1. Python matplotlib 真实绘图（含 1 张 plt.show() + 1 张未调 plt.show() 由 atexit 自动捕获 + 中文标题）
+            string pyChart =
+                "import matplotlib.pyplot as plt\n" +
+                "plt.figure()\nplt.plot([1, 2, 3], [2, 4, 6])\nplt.title('中文折线图1')\nplt.show()\n" +
+                "plt.figure()\nplt.bar(['甲', '乙'], [10, 20])\nplt.title('自动捕获柱状图2')\n";
+            CodePreviewResult chartRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "python",
+                Code = pyChart,
+                InputMode = PreviewInputMode.None,
+                InputModeExplicit = true,
+                ConsoleTimeoutMs = 20000
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(chartRes.Success && chartRes.RenderKind == PreviewRenderKind.Chart && chartRes.ImagePaths.Count == 2,
+                "Python matplotlib 2-chart (show + atexit) failed: count=" + chartRes.ImagePaths.Count + " err=" + chartRes.Stderr);
+
+            // 2. Python tkinter 自动回退系统 Python（避免内置精简 Python 报 No module named 'tkinter'）
+            string pyTk = "import tkinter as tk\nprint('TK_IMPORT_OK=' + str(hasattr(tk, 'Tk')))\n";
+            CodePreviewResult tkRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "python",
+                Code = pyTk,
+                InputMode = PreviewInputMode.None,
+                InputModeExplicit = true,
+                ConsoleTimeoutMs = 15000
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(tkRes.Success && tkRes.Stdout != null && tkRes.Stdout.Contains("TK_IMPORT_OK=True"),
+                "Python tkinter auto-fallback to system Python failed: " + tkRes.Stderr);
+
+            // 3. Java 真实编译运行（含 package 声明 + UTF-8 中文输出 + Scanner 多轮输入）
+            PreviewCapability javaCap = runner.ProbeCapability(PreviewLanguage.Java, PreviewRenderKind.Console);
+            if (javaCap.CanRun)
+            {
+                string javaPkg =
+                    "package com.exam;\n" +
+                    "import java.util.Scanner;\n" +
+                    "public class SumExam {\n" +
+                    "  public static void main(String[] args) {\n" +
+                    "    Scanner sc = new Scanner(System.in);\n" +
+                    "    int a = sc.nextInt();\n" +
+                    "    int b = sc.nextInt();\n" +
+                    "    System.out.println(\"求和结果=\" + (a + b));\n" +
+                    "  }\n" +
+                    "}\n";
+                CodePreviewResult javaRes = runner.RunAsync(new CodePreviewRequest
+                {
+                    RawLanguage = "java",
+                    Code = javaPkg,
+                    InputMode = PreviewInputMode.PresetThenEof,
+                    InputModeExplicit = true,
+                    StdinText = "6\n7\n",
+                    ConsoleTimeoutMs = 15000
+                }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                Assert(javaRes.Success && javaRes.Stdout != null && javaRes.Stdout.Contains("求和结果=13"),
+                    "Java package + UTF-8 + Scanner failed: " + javaRes.Stderr + " | out=" + javaRes.Stdout);
+
+                // 4. Java 多类无 public class，自动定位含 main 的第二个类
+                string javaMulti =
+                    "class Helper { static int add(int x, int y) { return x + y; } }\n" +
+                    "class ExamEntry { public static void main(String[] a) { System.out.println(\"MULTI_OK=\" + Helper.add(20, 22)); } }\n";
+                Assert(CodePreviewRunner.ExtractJavaPublicClassName(javaMulti) == "ExamEntry", "Must pick class containing main()");
+                CodePreviewResult multiRes = runner.RunAsync(new CodePreviewRequest
+                {
+                    RawLanguage = "java",
+                    Code = javaMulti,
+                    InputMode = PreviewInputMode.None,
+                    InputModeExplicit = true,
+                    ConsoleTimeoutMs = 15000
+                }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                Assert(multiRes.Success && multiRes.Stdout != null && multiRes.Stdout.Contains("MULTI_OK=42"),
+                    "Java multi-class non-public main failed: " + multiRes.Stderr);
+            }
+
+            // 5. HTML5 + SVG + Canvas 中文生成与兼容包装
+            string htmlFull = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p>中文13</p><svg><circle r=\"10\"/></svg><canvas id=\"c\"></canvas></body></html>";
+            CodePreviewResult htmlRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "html",
+                Code = htmlFull
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(htmlRes.Success && File.Exists(htmlRes.HtmlFilePath), "HTML5 full doc failed");
+            string htmlContent = File.ReadAllText(htmlRes.HtmlFilePath, Encoding.UTF8);
+            Assert(htmlContent.Contains("中文13") && htmlContent.Contains("X-UA-Compatible") && htmlContent.Contains("<canvas"), "HTML5 UTF-8/compat check failed");
+
+            // 6. C / C++ 能力探测（无论本机是否安装 MinGW 都应给出清晰结果不崩溃）
+            PreviewCapability cCap = runner.ProbeCapability(PreviewLanguage.C, PreviewRenderKind.Console);
+            PreviewCapability cppCap = runner.ProbeCapability(PreviewLanguage.Cpp, PreviewRenderKind.Console);
+            Assert(cCap != null && cppCap != null && !string.IsNullOrEmpty(cCap.StatusSummary) && !string.IsNullOrEmpty(cppCap.StatusSummary), "C/C++ capability probe must return clean status");
+        }
+        Console.WriteLine("  [PASS] v4.4.5 Multi-language real exam suite (Python matplotlib/tkinter, Java package/UTF-8/multi-class, HTML5, C/C++)");
     }
 
     private static void Assert(bool condition, string message)

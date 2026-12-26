@@ -1,5 +1,5 @@
 {
-  "version": "4.4.4",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.4/AiDesk.exe",
-  "notes": "AiDesk v4.4.4 现代 C# 真实报错透传修复：修复 TryRunCSharpWithDotnet 编译失败时返回 false 导致真实 .NET SDK 报错（如 CS1061 缺少 IsNumber、CS1503 类型不匹配）被旧版 csc.exe 的 CS1056 意外字符 $ 覆盖的缺陷；自动去重精简 MSBuild 噪声并把准确行号和报错直接展示给用户及请 AI 分析，54/54 全量回归通过"
+  "version": "4.4.5",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.5/AiDesk.exe",
+  "notes": "AiDesk v4.4.5 全语言代码预览实测修复：1.Python tkinter/turtle GUI 自动识别内置精简 Python 缺失 tkinter 并切换本机系统 Python 运行；matplotlib 增加 atexit 自动捕获（忘记写 plt.show() 也能出图）；2.Java 支持 package 包声明（javac -d + 完整包类名运行）、修复 JDK 21 Windows 中文输出乱码（-J-Dfile.encoding=UTF-8 / -Dsun.stdout.encoding=UTF-8）并支持无 public class 的多类文件自动定位 main 类；3.C/C++ 补充 UTF-8 编译参数、-std=c++17 与常见 MinGW/MSYS2 目录探测；4.55/55 全量回归通过"
 }

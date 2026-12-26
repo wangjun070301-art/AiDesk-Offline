@@ -343,10 +343,30 @@ namespace AiDesk
 			{
 				Match m = Regex.Match(code, @"\bpublic\s+(?:final\s+|abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\b");
 				if (m.Success) return m.Groups[1].Value;
+
+				// 若无 public class 但有多个 class，优先选择包含 main 方法的类
+				Match mainMatch = Regex.Match(code, @"\bpublic\s+static\s+void\s+main\s*\(", RegexOptions.Multiline);
+				if (mainMatch.Success)
+				{
+					string prefix = code.Substring(0, mainMatch.Index);
+					MatchCollection allBefore = Regex.Matches(prefix, @"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b");
+					if (allBefore.Count > 0)
+					{
+						return allBefore[allBefore.Count - 1].Groups[1].Value;
+					}
+				}
+
 				Match m2 = Regex.Match(code, @"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b");
 				if (m2.Success) return m2.Groups[1].Value;
 			}
 			return "Main";
+		}
+
+		internal static string ExtractJavaPackageName(string code)
+		{
+			if (string.IsNullOrWhiteSpace(code)) return "";
+			Match m = Regex.Match(code, @"(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_\.]*)\s*;");
+			return m.Success ? m.Groups[1].Value.Trim() : "";
 		}
 
 		public static string BuildHtmlPreviewDocument(string code, bool isSvg)
@@ -681,9 +701,10 @@ namespace AiDesk
 
 			if (language == PreviewLanguage.C || language == PreviewLanguage.Cpp)
 			{
-				string exeName = (language == PreviewLanguage.Cpp) ? "g++.exe" : "gcc.exe";
-				string toolName = (language == PreviewLanguage.Cpp) ? "g++" : "gcc";
-				string compiler = FindExecutableInPath(exeName);
+				bool isCpp = (language == PreviewLanguage.Cpp);
+				string exeName = isCpp ? "g++.exe" : "gcc.exe";
+				string toolName = isCpp ? "g++" : "gcc";
+				string compiler = FindCCppCompiler(isCpp);
 				if (!string.IsNullOrEmpty(compiler))
 				{
 					cap.Level = PreviewCapabilityLevel.Detected;
@@ -693,7 +714,7 @@ namespace AiDesk
 					cap.StatusSummary = "可运行 · 系统 " + toolName;
 					return cap;
 				}
-				cap.MissingRequirement = "未在 PATH 中找到 " + exeName + "（如 MinGW / MSYS2）";
+				cap.MissingRequirement = "未在 PATH 或常见 MinGW/MSYS2 目录中找到 " + exeName;
 				cap.StatusSummary = "缺少 " + toolName + " 编译器";
 				return cap;
 			}
@@ -1030,9 +1051,28 @@ namespace AiDesk
 			CancellationToken ct)
 		{
 			string pyExe = cap.ToolPath;
+			string codeToWrite = request.Code ?? "";
+
+			// 内置精简 Python 不含 tkinter/turtle；若为 GUI 代码且本机系统 Python 支持 tkinter，自动切到系统 Python
+			if (res.RenderKind == PreviewRenderKind.Gui && Regex.IsMatch(codeToWrite, @"\b(tkinter|turtle)\b"))
+			{
+				if (!PythonHasModule(pyExe, "tkinter"))
+				{
+					string sysPy = FindSystemPythonWithModule("tkinter");
+					if (!string.IsNullOrEmpty(sysPy))
+					{
+						pyExe = sysPy;
+						res.ToolSource = "系统 Python (支持 tkinter)";
+						if (onChunk != null)
+						{
+							onChunk("[环境切换] 内置精简 Python 不含 tkinter，已自动切换本机系统 Python 运行 GUI 窗口...\r\n", false);
+						}
+					}
+				}
+			}
+
 			string scriptPath = Path.Combine(runDir, "preview_main.py");
 			string chartDir = Path.Combine(runDir, "_charts");
-			string codeToWrite = request.Code ?? "";
 
 			if (res.RenderKind == PreviewRenderKind.Chart)
 			{
@@ -1040,7 +1080,7 @@ namespace AiDesk
 				string escapedChartDir = chartDir.Replace("\\", "\\\\");
 				string hook =
 					"# -*- coding: utf-8 -*-\n" +
-					"import os as _ad_os\n" +
+					"import os as _ad_os, atexit as _ad_atexit\n" +
 					"try:\n" +
 					"    import matplotlib as _ad_mpl\n" +
 					"    _ad_mpl.use('Agg')\n" +
@@ -1054,6 +1094,7 @@ namespace AiDesk
 					"            _ad_plt.figure(_num).savefig(_ad_os.path.join('" + escapedChartDir + "', f'chart_{_ad_fig_idx[0]}.png'), dpi=130, bbox_inches='tight')\n" +
 					"        _ad_plt.close('all')\n" +
 					"    _ad_plt.show = _ad_capture_show\n" +
+					"    _ad_atexit.register(_ad_capture_show)\n" +
 					"except Exception as _ad_hook_err:\n" +
 					"    import sys as _ad_sys\n" +
 					"    _ad_sys.stderr.write('[图表捕获初始化失败] ' + str(_ad_hook_err) + '\\n')\n";
@@ -1616,12 +1657,14 @@ namespace AiDesk
 			res.ToolSource = jdkSource;
 
 			string className = ExtractJavaPublicClassName(request.Code);
+			string pkgName = ExtractJavaPackageName(request.Code);
+			string fullClassName = string.IsNullOrEmpty(pkgName) ? className : (pkgName + "." + className);
 			string javaFile = Path.Combine(runDir, className + ".java");
 			File.WriteAllText(javaFile, request.Code ?? "", new UTF8Encoding(false));
 
 			Stopwatch compileSw = Stopwatch.StartNew();
 			CodePreviewResult compileRes = new CodePreviewResult { RunId = res.RunId, Language = PreviewLanguage.Java, RenderKind = PreviewRenderKind.Console };
-			ExecuteProcess(javac, "-encoding UTF-8 \"" + javaFile + "\"", runDir, null, request, PreviewInputMode.None, Math.Max(5000, request.CompileTimeoutMs), true, compileRes, null, ct);
+			ExecuteProcess(javac, "-J-Dfile.encoding=UTF-8 -encoding UTF-8 -d \"" + runDir + "\" \"" + javaFile + "\"", runDir, null, request, PreviewInputMode.None, Math.Max(5000, request.CompileTimeoutMs), true, compileRes, null, ct);
 			compileSw.Stop();
 			res.CompileElapsedMs = compileSw.ElapsedMilliseconds;
 			res.GuardReport = compileRes.GuardReport;
@@ -1647,10 +1690,10 @@ namespace AiDesk
 			{
 				if (isGui) onChunk("[编译成功] 正在启动 Java Swing/AWT 窗口...\r\n", false);
 				else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 逐行交互模式已启动：请在下方输入内容并按回车发送。\r\n", false);
-				else onChunk("[编译成功] 开始运行 " + className + "...\r\n", false);
+				else onChunk("[编译成功] 开始运行 " + fullClassName + "...\r\n", false);
 			}
 			int timeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
-			ExecuteProcess(javaExe, "-Dfile.encoding=UTF-8 -cp \"" + runDir + "\" " + className, runDir, null, request, inputMode, timeoutMs, false, res, onChunk, ct);
+			ExecuteProcess(javaExe, "-Dfile.encoding=UTF-8 -Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8 -cp \"" + runDir + "\" " + fullClassName, runDir, null, request, inputMode, timeoutMs, false, res, onChunk, ct);
 		}
 
 		private void RunCCpp(
@@ -1670,7 +1713,8 @@ namespace AiDesk
 
 			Stopwatch compileSw = Stopwatch.StartNew();
 			CodePreviewResult compileRes = new CodePreviewResult { RunId = res.RunId, Language = res.Language, RenderKind = PreviewRenderKind.Console };
-			ExecuteProcess(compiler, "\"" + srcPath + "\" -o \"" + exePath + "\"", runDir, null, request, PreviewInputMode.None, Math.Max(5000, request.CompileTimeoutMs), true, compileRes, null, ct);
+			string stdFlag = isCpp ? "-std=c++17 " : "";
+			ExecuteProcess(compiler, stdFlag + "-finput-charset=UTF-8 -fexec-charset=UTF-8 \"" + srcPath + "\" -o \"" + exePath + "\"", runDir, null, request, PreviewInputMode.None, Math.Max(5000, request.CompileTimeoutMs), true, compileRes, null, ct);
 			compileSw.Stop();
 			res.CompileElapsedMs = compileSw.ElapsedMilliseconds;
 			res.GuardReport = compileRes.GuardReport;
@@ -1805,6 +1849,76 @@ namespace AiDesk
 				missingReason = "仅检测到 Java 运行时 (java.exe)，缺少 Java 编译器 (javac.exe)。请安装完整 JDK。";
 			}
 			return false;
+		}
+
+		private static bool PythonHasModule(string pyExe, string moduleName)
+		{
+			if (string.IsNullOrWhiteSpace(pyExe) || !File.Exists(pyExe)) return false;
+			try
+			{
+				ProcessStartInfo psi = new ProcessStartInfo
+				{
+					FileName = pyExe,
+					Arguments = "-c \"import " + moduleName + "\"",
+					UseShellExecute = false,
+					CreateNoWindow = true,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true
+				};
+				using (Process p = Process.Start(psi))
+				{
+					if (!p.WaitForExit(4000)) { try { p.Kill(); } catch { } return false; }
+					return p.ExitCode == 0;
+				}
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		private static string FindSystemPythonWithModule(string moduleName)
+		{
+			string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+			string[] parts = pathEnv.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+			for (int i = 0; i < parts.Length; i++)
+			{
+				try
+				{
+					string dir = parts[i].Trim().Trim('"');
+					if (string.IsNullOrEmpty(dir)) continue;
+					if (dir.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+					string full = Path.Combine(dir, "python.exe");
+					if (File.Exists(full) && PythonHasModule(full, moduleName))
+					{
+						return full;
+					}
+				}
+				catch
+				{
+				}
+			}
+			return null;
+		}
+
+		private static string FindCCppCompiler(bool isCpp)
+		{
+			string exeName = isCpp ? "g++.exe" : "gcc.exe";
+			string inPath = FindExecutableInPath(exeName);
+			if (!string.IsNullOrEmpty(inPath)) return inPath;
+			string[] commonDirs = new string[]
+			{
+				@"C:\msys64\ucrt64\bin",
+				@"C:\msys64\mingw64\bin",
+				@"C:\MinGW\bin",
+				@"C:\Program Files (x86)\Dev-Cpp\MinGW64\bin"
+			};
+			for (int i = 0; i < commonDirs.Length; i++)
+			{
+				string full = Path.Combine(commonDirs[i], exeName);
+				if (File.Exists(full)) return full;
+			}
+			return null;
 		}
 
 		private static string FindExecutableInPath(string exeName)
