@@ -1058,7 +1058,7 @@ namespace AiDesk
 			};
 			bar.Controls.Add(langLabel);
 			bar.Controls.Add(copy);
-			if (CodePreviewRunner.IsPreviewSupported(segment.Language, code))
+			if (!string.IsNullOrWhiteSpace(code))
 			{
 				Panel spacer = new Panel
 				{
@@ -1066,12 +1066,12 @@ namespace AiDesk
 					Width = 6,
 					BackColor = Color.Transparent
 				};
-				Size runSz = TextRenderer.MeasureText("运行预览", SmallUiFont);
-				int runW = Math.Max(82, runSz.Width + 24);
+				Size runSz = TextRenderer.MeasureText("预览", SmallUiFont);
+				int runW = Math.Max(60, runSz.Width + 22);
 				string capturedLang = segment.Language ?? "";
 				Button runBtn = new Button
 				{
-					Text = "运行预览",
+					Text = "预览",
 					Dock = DockStyle.Right,
 					Width = runW,
 					FlatStyle = FlatStyle.Flat,

@@ -71,6 +71,12 @@ internal static class FocusedTests
             TestV43CodePreviewClassificationAndRiskGuard();
             TestV43CodePreviewRealSandboxRunPythonCSharpHtml();
             TestV431InteractiveConsoleMultiTurnInput();
+            TestPreviewOpenDoesNotRun();
+            TestPreviewRunOwnership();
+            TestPreviewInputModes();
+            TestPreviewOutputLimit();
+            TestPreviewFixContext();
+            TestPreviewCapabilities();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -1290,29 +1296,257 @@ internal static class FocusedTests
         using (CodePreviewRunner runner = new CodePreviewRunner(@"D:\Codex\本地部署模型\release\v4.0.0\Portable"))
         {
             int promptCount = 0;
+            StringBuilder accOut = new StringBuilder();
+            int scannedLen = 0;
             System.Threading.Tasks.Task<CodePreviewResult> runTask = runner.RunAsync(new CodePreviewRequest
             {
                 RawLanguage = "csharp",
                 Code = csCalc,
+                InputMode = PreviewInputMode.InteractiveLine,
+                InputModeExplicit = true,
                 StdinText = "",
                 ConsoleTimeoutMs = 10000
             }, delegate(string chunk, bool isErr)
             {
-                if (!isErr && chunk != null && chunk.IndexOf("PROMPT:", StringComparison.Ordinal) >= 0)
+                if (!isErr && !string.IsNullOrEmpty(chunk))
                 {
-                    int c = System.Threading.Interlocked.Increment(ref promptCount);
-                    if (c == 1) runner.SendInputLine("1+2");
-                    else if (c == 2) runner.SendInputLine("exit");
+                    lock (accOut)
+                    {
+                        accOut.Append(chunk);
+                        string cur = accOut.ToString();
+                        int idx = cur.IndexOf("PROMPT:", scannedLen, StringComparison.Ordinal);
+                        while (idx >= 0)
+                        {
+                            scannedLen = idx + "PROMPT:".Length;
+                            int c = System.Threading.Interlocked.Increment(ref promptCount);
+                            if (c == 1) runner.SendInputLine("1+2");
+                            else if (c == 2) runner.SendInputLine("exit");
+                            idx = cur.IndexOf("PROMPT:", scannedLen, StringComparison.Ordinal);
+                        }
+                    }
                 }
             }, System.Threading.CancellationToken.None);
 
             Assert(runTask.Wait(15000), "Interactive C# calculator did not finish after exit command");
             CodePreviewResult res = runTask.Result;
-            Assert(res.Success && res.ExitCode == 0, "Interactive C# failed: " + res.Stderr);
+            Assert(res.Success && res.ExitCode == 0 && res.EndReason == PreviewEndReason.Completed, "Interactive C# failed: " + res.Stderr);
             Assert(res.Stdout != null && res.Stdout.Contains("ECHO=1+2"), "Missing interactive echo output: " + res.Stdout);
             Assert(string.IsNullOrEmpty(res.Stderr), "Must not throw NullReferenceException: " + res.Stderr);
         }
         Console.WriteLine("  [PASS] v4.3.1 Interactive console real-time char stream & multi-turn SendInputLine (zero NullRef)");
+    }
+
+    private static void TestPreviewOpenDoesNotRun()
+    {
+        Assert(CodePreviewRunner.CanStartPreview(true, true, true, false), "All-true gate must allow start");
+        Assert(!CodePreviewRunner.CanStartPreview(false, true, true, false), "Read-only policy must block start");
+        Assert(!CodePreviewRunner.CanStartPreview(true, false, true, false), "Without user action must block start");
+        Assert(!CodePreviewRunner.CanStartPreview(true, true, false, false), "Missing tool must block start");
+        Assert(!CodePreviewRunner.CanStartPreview(true, true, true, true), "Already running must block start");
+
+        Assert(CodePreviewRunner.NormalizeLanguage("css", "body { color: red; }") == PreviewLanguage.Unknown, "Standalone CSS must not auto-classify as runnable");
+        Assert(CodePreviewRunner.NormalizeLanguage("javascript", "console.log(1);") == PreviewLanguage.Unknown, "Standalone JS must not auto-classify as runnable");
+
+        string appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        using (CodePreviewForm form = new CodePreviewForm(appRoot, "python", "print('hello')", "conv_a", null, null, null, true))
+        {
+            IntPtr h = form.Handle;
+            Assert(h != IntPtr.Zero, "Form handle must be created");
+            Assert(form.RunInvocationCountForTest == 0, "Opening preview must not auto-run code");
+            Assert(form.WebNavigationCountForTest == 0, "Opening preview must not navigate browser");
+        }
+
+        using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
+        {
+            CodePreviewResult blocked = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "python",
+                Code = "print('should not run')",
+                PolicyAllowsRun = false,
+                UserRequestedRun = true
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(!blocked.Success && blocked.EndReason == PreviewEndReason.PolicyBlocked, "Read-only policy must return PolicyBlocked");
+        }
+        Console.WriteLine("  [PASS] v4.4 Preview open-does-not-run gate & read-only policy enforcement");
+    }
+
+    private static void TestPreviewRunOwnership()
+    {
+        string appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
+        {
+            long rid = CodePreviewRunner.AllocateRunId();
+            // 1. 进程保护失败测试替身：JobAssigned=false 时必须中止并返回 GuardNotReady
+            CodePreviewResult guardFail = runner.RunAsync(new CodePreviewRequest
+            {
+                RunId = rid,
+                RawLanguage = "python",
+                Code = "print('SHOULD_NOT_COMPLETE')",
+                RequireProcessGuard = true,
+                ProcessGuardHook = delegate(System.Diagnostics.Process p, ProcessJob j, ComputeProfile prof)
+                {
+                    return new ProcessGuardReport { JobAssigned = false, RequestedCpuCapPercent = 60, CpuRateLimitApplied = false, LastWin32Error = 5 };
+                }
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(!guardFail.Success && guardFail.RunId == rid && guardFail.EndReason == PreviewEndReason.GuardNotReady, "Guard failure must stop and return GuardNotReady");
+
+            // 2. 编译错误与运行错误区分
+            CodePreviewResult compileFail = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "csharp",
+                Code = "class Broken { static void Main() { int x = ; } }"
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(!compileFail.Success && compileFail.EndReason == PreviewEndReason.CompileError, "C# syntax error must report CompileError");
+
+            CodePreviewResult runtimeFail = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "python",
+                Code = "raise ValueError('boom_test')"
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(!runtimeFail.Success && runtimeFail.EndReason == PreviewEndReason.RuntimeError, "Python exception must report RuntimeError");
+
+            // 3. 超时必须准确归类为 TimedOut
+            CodePreviewResult timeoutRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "python",
+                Code = "import time\ntime.sleep(5)",
+                ConsoleTimeoutMs = 1200
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(!timeoutRes.Success && timeoutRes.TimedOut && timeoutRes.EndReason == PreviewEndReason.TimedOut, "Slow loop must return TimedOut");
+        }
+        Console.WriteLine("  [PASS] v4.4 Preview RunId ownership, guard seam & distinct EndReasons");
+    }
+
+    private static void TestPreviewInputModes()
+    {
+        string appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
+        {
+            // 1. 预置多行含空行 + 自动 EOF
+            CodePreviewResult presetRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "python",
+                Code = "import sys\nlines = sys.stdin.read().splitlines()\nprint('COUNT=' + str(len(lines)) + '|' + ','.join(lines))",
+                InputMode = PreviewInputMode.PresetThenEof,
+                InputModeExplicit = true,
+                StdinText = "first\n\nthird",
+                ConsoleTimeoutMs = 10000
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(presetRes.Success && presetRes.Stdout != null && presetRes.Stdout.Contains("COUNT=3|first,,third"), "PresetThenEof must preserve empty lines and send EOF: " + presetRes.Stdout);
+
+            // 2. 逐行交互 + 显式 CloseInputStream (EOF)
+            StringBuilder acc = new StringBuilder();
+            bool sent = false;
+            System.Threading.Tasks.Task<CodePreviewResult> interTask = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "python",
+                Code = "import sys\nprint('READY', flush=True)\ndata = sys.stdin.read().splitlines()\nprint('SUM=' + str(sum(int(x) for x in data if x.strip())))",
+                InputMode = PreviewInputMode.InteractiveLine,
+                InputModeExplicit = true,
+                ConsoleTimeoutMs = 10000
+            }, delegate(string chunk, bool isErr)
+            {
+                if (!isErr && !string.IsNullOrEmpty(chunk))
+                {
+                    lock (acc)
+                    {
+                        acc.Append(chunk);
+                        if (!sent && acc.ToString().IndexOf("READY", StringComparison.Ordinal) >= 0)
+                        {
+                            sent = true;
+                            runner.SendInputLine("6");
+                            runner.SendInputLine("7");
+                            runner.CloseInputStream();
+                        }
+                    }
+                }
+            }, System.Threading.CancellationToken.None);
+            Assert(interTask.Wait(12000), "Interactive EOF test timed out");
+            Assert(interTask.Result.Success && interTask.Result.Stdout.Contains("SUM=13"), "Interactive + explicit EOF must sum to 13: " + interTask.Result.Stdout);
+        }
+        Console.WriteLine("  [PASS] v4.4 Preview explicit input modes (PresetThenEof empty lines & Interactive + EOF)");
+    }
+
+    private static void TestPreviewOutputLimit()
+    {
+        // 1. UTF-8 字节边界与中文多字节无半字符截断
+        int used;
+        bool trunc;
+        string s1 = CodePreviewRunner.SliceUtf8Prefix("中文AB", 6, out used, out trunc);
+        Assert(s1 == "中文" && used == 6 && trunc, "SliceUtf8Prefix must cut cleanly at 6 UTF-8 bytes");
+        string s2 = CodePreviewRunner.SliceUtf8Prefix("中文AB", 5, out used, out trunc);
+        Assert(s2 == "中" && used == 3 && trunc, "SliceUtf8Prefix must not split 3-byte Chinese char");
+        string s3 = CodePreviewRunner.SliceUtf8Prefix("ABC", 3, out used, out trunc);
+        Assert(s3 == "ABC" && used == 3 && !trunc, "Exact fit must not mark truncated");
+
+        // 2. 真实 Python 输出超过 262,144 UTF-8 字节必须归类为 OutputLimitExceeded（非 TimedOut）
+        string appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
+        {
+            CodePreviewResult capRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "python",
+                Code = "print('A' * 300000)",
+                ConsoleTimeoutMs = 10000
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(!capRes.Success && capRes.OutputTruncated && !capRes.TimedOut && capRes.EndReason == PreviewEndReason.OutputLimitExceeded,
+                "Exceeding 262144 UTF-8 bytes must return OutputLimitExceeded, got " + capRes.EndReason);
+            Assert(Encoding.UTF8.GetByteCount(capRes.Stdout ?? "") <= CodePreviewRunner.MaxOutputBytes, "Captured stdout must not exceed 262144 UTF-8 bytes");
+        }
+        Console.WriteLine("  [PASS] v4.4 Preview UTF-8 262,144-byte cap, Chinese boundary safety & OutputLimitExceeded");
+    }
+
+    private static void TestPreviewFixContext()
+    {
+        // 1. 超长错误保留头尾并脱敏路径
+        string longErr = @"Traceback (most recent call last):
+  File ""C:\Users\alice\Desktop\test.py"", line 1, in <module>
+" + new string('x', 2600) + "\r\nZeroDivisionError: division by zero";
+        string excerpt = CodePreviewRunner.BuildErrorExcerpt(longErr, "fallback", 1000);
+        Assert(excerpt.Length <= 1050, "Excerpt must respect maxChars bound");
+        Assert(excerpt.Contains("ZeroDivisionError: division by zero"), "Excerpt must preserve tail root cause");
+        Assert(!excerpt.Contains(@"C:\Users\alice"), "Excerpt must redact local user path");
+        Assert(excerpt.Contains("<USER>"), "Excerpt must replace user path with <USER>");
+
+        // 2. Python 图表前置注入行号还原
+        string mapped = CodePreviewRunner.RemapInjectedPythonLineNumbers("File \"preview_main.py\", line 25, in <module>\nFile \"preview_main.py\", line 5, in <module>", 18);
+        Assert(mapped.Contains("line 7, in <module>"), "User line 25 - 18 must map back to line 7: " + mapped);
+        Assert(mapped.Contains("[图表捕获包装内部]"), "Wrapper internal line must be labeled: " + mapped);
+
+        // 3. 隔离诊断 Prompt 构建
+        string diag = MainForm.BuildIsolatedPreviewDiagnosticPrompt(new PreviewFixRequest
+        {
+            SourceConversationId = "sess_A",
+            FailedRunId = 99,
+            Language = "python",
+            FailedCode = "print(1/0)",
+            ErrorExcerpt = "ZeroDivisionError: division by zero"
+        });
+        Assert(diag.Contains("print(1/0)") && diag.Contains("ZeroDivisionError") && diag.Contains("不执行任何文件修改"), "Diagnostic prompt must bind failed code and error excerpt cleanly");
+        Console.WriteLine("  [PASS] v4.4 Preview error excerpt head+tail, path redaction, chart line remap & diagnostic prompt");
+    }
+
+    private static void TestPreviewCapabilities()
+    {
+        string appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
+        {
+            PreviewCapability pyCap = runner.ProbeCapability(PreviewLanguage.Python, PreviewRenderKind.Console);
+            Assert(pyCap.CanRun && !string.IsNullOrEmpty(pyCap.ToolPath), "Python capability must be detected");
+            PreviewCapability csCap = runner.ProbeCapability(PreviewLanguage.CSharp, PreviewRenderKind.Console);
+            Assert(csCap.CanRun && !string.IsNullOrEmpty(csCap.ToolPath), "C# capability must be detected");
+            PreviewCapability htmlCap = runner.ProbeCapability(PreviewLanguage.Html, PreviewRenderKind.Web);
+            Assert(htmlCap.CanRun, "HTML capability must be detected");
+            PreviewCapability unkCap = runner.ProbeCapability(PreviewLanguage.Unknown, PreviewRenderKind.Console);
+            Assert(!unkCap.CanRun && unkCap.Level == PreviewCapabilityLevel.Missing, "Unknown language must not be runnable");
+        }
+
+        // 自然数字排序：chart_2.png 必须在 chart_10.png 前面
+        string[] charts = new string[] { @"C:\tmp\chart_10.png", @"C:\tmp\chart_2.png", @"C:\tmp\chart_1.png" };
+        Array.Sort(charts, CodePreviewRunner.CompareNaturalFileName);
+        Assert(Path.GetFileName(charts[0]) == "chart_1.png" && Path.GetFileName(charts[1]) == "chart_2.png" && Path.GetFileName(charts[2]) == "chart_10.png",
+            "Natural sort failed: " + string.Join(", ", charts));
+        Console.WriteLine("  [PASS] v4.4 Preview capability probing & natural numeric chart ordering");
     }
 
     private static void Assert(bool condition, string message)

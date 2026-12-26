@@ -28,45 +28,128 @@ namespace AiDesk
 		Chart
 	}
 
+	internal enum PreviewEndReason
+	{
+		Completed,
+		CompileError,
+		RuntimeError,
+		MissingEnvironment,
+		UserCancelled,
+		TimedOut,
+		OutputLimitExceeded,
+		GuardNotReady,
+		PolicyBlocked,
+		UnsupportedLanguage
+	}
+
+	internal enum PreviewInputMode
+	{
+		None,
+		PresetThenEof,
+		InteractiveLine
+	}
+
+	internal enum PreviewCapabilityLevel
+	{
+		Missing,
+		Detected,
+		Verified
+	}
+
+	internal sealed class PreviewCapability
+	{
+		public PreviewLanguage Language;
+		public PreviewRenderKind RenderKind;
+		public PreviewCapabilityLevel Level;
+		public bool CanRun;
+		public string ToolSource;
+		public string ToolPath;
+		public string VersionInfo;
+		public string MissingRequirement;
+		public string StatusSummary;
+	}
+
+	internal sealed class PreviewFixRequest
+	{
+		public string SourceConversationId;
+		public long FailedRunId;
+		public string Language;
+		public string FailedCode;
+		public string ErrorExcerpt;
+		public string Summary;
+		public bool CodeModifiedAfterFail;
+	}
+
 	internal sealed class CodePreviewRequest
 	{
+		public long RunId;
 		public string RawLanguage;
+		public PreviewLanguage ExplicitLanguage = PreviewLanguage.Unknown;
 		public string Code;
+		public PreviewInputMode InputMode = PreviewInputMode.None;
+		public bool InputModeExplicit;
 		public string StdinText;
+		public int CompileTimeoutMs = 20000;
 		public int ConsoleTimeoutMs = 15000;
+		public int InteractiveTimeoutMs = 300000;
+		public bool PolicyAllowsRun = true;
+		public bool UserRequestedRun = true;
+		public bool RequireProcessGuard;
+		public Func<Process, ProcessJob, ComputeProfile, ProcessGuardReport> ProcessGuardHook;
 	}
 
 	internal sealed class CodePreviewResult
 	{
+		public long RunId;
 		public PreviewLanguage Language;
 		public PreviewRenderKind RenderKind;
+		public PreviewEndReason EndReason;
 		public bool Success;
 		public bool TimedOut;
+		public bool OutputTruncated;
 		public bool Cancelled;
 		public int ExitCode;
+		public long CompileElapsedMs;
 		public long ElapsedMs;
+		public string ToolSource;
 		public string Summary;
 		public string Stdout;
 		public string Stderr;
 		public string HtmlFilePath;
+		public int InjectedHeaderLines;
+		public int SkippedImageCount;
+		public string ImageSkipReason;
+		public ProcessGuardReport GuardReport;
+		public bool PendingCleanup;
+		public string PendingCleanupDir;
 		public List<string> ImagePaths = new List<string>();
 		public List<ErrorLocation> ErrorLocations = new List<ErrorLocation>();
 	}
 
 	/// <summary>
-	/// 独立、无全局可变状态的多语言代码沙箱预览引擎（v4.3.0）：
-	/// 每个实例独享临时沙箱目录、ProcessJob 与输出上限，关窗或 Dispose 即彻底回收整棵进程树并清理临时文件。
+	/// 独立、按实例管理生命周期的多语言代码预览运行器（v4.4.0）：
+	/// - 明确区分“查看源码”与“授权运行”，提供 CanStartPreview 门控与 ProbeCapability 工具链探测；
+	/// - 每次运行分配独立 RunId 与独立临时子目录，精确区分编译失败、运行失败、超时、输出超限与保护未就绪；
+	/// - 统一按 UTF-8 字节计数（双流合计 262,144 字节）并在字符边界安全截断；
+	/// - 显式支持 无需输入 / 预置后结束(EOF) / 逐行交互 三种输入模式，写入不阻塞停止流程。
 	/// </summary>
 	internal sealed class CodePreviewRunner : IDisposable
 	{
-		private const int MaxOutputBytes = 256 * 1024;
+		internal const int MaxOutputBytes = 256 * 1024;
+		internal const int MaxPreviewImages = 12;
+		internal const long MaxPreviewImagesTotalBytes = 32L * 1024L * 1024L;
+		private static long nextRunIdSeed;
 
 		private readonly string appRoot;
 		private readonly object runLock = new object();
 		private readonly string sandboxDir;
+		private readonly List<string> ownedRunDirs = new List<string>();
+		private readonly Dictionary<string, PreviewCapability> capabilityCache = new Dictionary<string, PreviewCapability>(StringComparer.OrdinalIgnoreCase);
 		private ProcessJob activeJob;
 		private Process activeProcess;
 		private StreamWriter activeStdin;
+		private bool activeStdinClosed;
+		private long activeRunId;
 		private bool disposed;
 
 		public CodePreviewRunner(string appRoot)
@@ -80,12 +163,40 @@ namespace AiDesk
 			get { return sandboxDir; }
 		}
 
+		public bool HasPendingCleanup
+		{
+			get
+			{
+				lock (runLock)
+				{
+					for (int i = 0; i < ownedRunDirs.Count; i++)
+					{
+						if (Directory.Exists(ownedRunDirs[i])) return true;
+					}
+					return Directory.Exists(sandboxDir);
+				}
+			}
+		}
+
+		public static long AllocateRunId()
+		{
+			return Interlocked.Increment(ref nextRunIdSeed);
+		}
+
+		internal static bool CanStartPreview(bool policyAllowsRun, bool userRequestedRun, bool toolReady, bool alreadyRunning)
+		{
+			return policyAllowsRun && userRequestedRun && toolReady && !alreadyRunning;
+		}
+
 		public static bool IsPreviewSupported(string fenceLanguage, string code)
 		{
 			return NormalizeLanguage(fenceLanguage, code) != PreviewLanguage.Unknown;
 		}
 
-		public static PreviewLanguage NormalizeLanguage(string fenceLanguage, string code)
+		/// <summary>
+		/// 仅按显式代码块标签解析语言（css / js 等独立片段返回 Unknown，避免误判为可直接执行的独立网页）。
+		/// </summary>
+		public static PreviewLanguage ResolveExplicitLanguage(string fenceLanguage)
 		{
 			string l = (fenceLanguage ?? "").Trim().ToLowerInvariant();
 			if (l == "python" || l == "py" || l == "python3") return PreviewLanguage.Python;
@@ -94,8 +205,26 @@ namespace AiDesk
 			if (l == "html" || l == "htm" || l == "svg" || l == "xhtml") return PreviewLanguage.Html;
 			if (l == "cpp" || l == "c++" || l == "cxx" || l == "cc") return PreviewLanguage.Cpp;
 			if (l == "c") return PreviewLanguage.C;
+			return PreviewLanguage.Unknown;
+		}
 
-			// 未标注语言时根据源码特征做保守推断
+		public static PreviewLanguage NormalizeLanguage(string fenceLanguage, string code)
+		{
+			string l = (fenceLanguage ?? "").Trim().ToLowerInvariant();
+			// 独立 CSS/JS/JSON/XML/Markdown 等非可执行标签不强行推断
+			if (l == "css" || l == "js" || l == "javascript" || l == "ts" || l == "typescript" ||
+				l == "json" || l == "xml" || l == "yaml" || l == "yml" || l == "md" || l == "markdown" ||
+				l == "text" || l == "txt" || l == "sql" || l == "bash" || l == "sh" || l == "cmd" || l == "powershell")
+			{
+				return PreviewLanguage.Unknown;
+			}
+			PreviewLanguage explicitLang = ResolveExplicitLanguage(l);
+			if (explicitLang != PreviewLanguage.Unknown)
+			{
+				return explicitLang;
+			}
+
+			// 未标注语言时根据源码特征做保守推荐
 			string src = code ?? "";
 			if (Regex.IsMatch(src, @"<!DOCTYPE\s+html|<html\b|<svg\b", RegexOptions.IgnoreCase)) return PreviewLanguage.Html;
 			if (src.IndexOf("public static void main", StringComparison.Ordinal) >= 0 && src.IndexOf("System.out", StringComparison.Ordinal) >= 0) return PreviewLanguage.Java;
@@ -115,13 +244,17 @@ namespace AiDesk
 				case PreviewLanguage.Html: baseName = "HTML/SVG"; break;
 				case PreviewLanguage.Cpp: baseName = "C++"; break;
 				case PreviewLanguage.C: baseName = "C"; break;
-				default: baseName = "代码"; break;
+				default: baseName = "仅查看源码"; break;
+			}
+			if (lang == PreviewLanguage.Unknown)
+			{
+				return baseName;
 			}
 			switch (kind)
 			{
 				case PreviewRenderKind.Gui: return baseName + " · 桌面窗口";
 				case PreviewRenderKind.Chart: return baseName + " · 图表预览";
-				case PreviewRenderKind.Web: return baseName + " · 网页渲染";
+				case PreviewRenderKind.Web: return baseName + " · 网页兼容预览";
 				default: return baseName + " · 控制台";
 			}
 		}
@@ -168,8 +301,17 @@ namespace AiDesk
 			return PreviewRenderKind.Console;
 		}
 
+		public static PreviewInputMode RecommendInputMode(PreviewLanguage lang, PreviewRenderKind kind, string code)
+		{
+			if (lang == PreviewLanguage.Unknown || lang == PreviewLanguage.Html || kind == PreviewRenderKind.Gui)
+			{
+				return PreviewInputMode.None;
+			}
+			return IsInteractiveConsoleCode(lang, code) ? PreviewInputMode.InteractiveLine : PreviewInputMode.None;
+		}
+
 		/// <summary>
-		/// 静态扫描明显高危系统/删除/外部进程调用语句，命中后由 UI 弹窗请用户二次确认。
+		/// 静态扫描明显高危系统/删除/外部进程调用语句，作为补充风险提示（不替代运行权限控制）。
 		/// </summary>
 		public static List<string> FindRiskyPatterns(string code)
 		{
@@ -260,95 +402,409 @@ namespace AiDesk
 		}
 
 		/// <summary>
-		/// 向正在运行的交互式控制台进程实时发送一行输入（不关闭 stdin，支持 while(true) 多轮连续交互）。
+		/// 构建用于发送给 AI 诊断的错误摘要：短错误完整保留；超长错误保留开头上下文 + 末尾根因并脱敏本地用户路径。
 		/// </summary>
-		public bool SendInputLine(string line)
+		internal static string BuildErrorExcerpt(string stderr, string summary, int maxChars)
 		{
-			lock (runLock)
+			int limit = Math.Max(200, maxChars);
+			string raw = !string.IsNullOrWhiteSpace(stderr) ? stderr.Trim() : (summary ?? "").Trim();
+			if (string.IsNullOrEmpty(raw))
 			{
-				if (activeStdin == null || activeProcess == null || activeProcess.HasExited)
+				return "(无详细错误输出)";
+			}
+			raw = RedactUserPaths(raw);
+			if (raw.Length <= limit)
+			{
+				return raw;
+			}
+			string marker = "\r\n...(中间已省略，已保留开头上下文与末尾报错根因)...\r\n";
+			int remain = Math.Max(40, limit - marker.Length);
+			int headLen = Math.Max(20, (int)(remain * 0.4));
+			int tailLen = Math.Max(20, remain - headLen);
+			return raw.Substring(0, headLen).TrimEnd() + marker + raw.Substring(raw.Length - tailLen).TrimStart();
+		}
+
+		private static string RedactUserPaths(string text)
+		{
+			if (string.IsNullOrEmpty(text)) return "";
+			string s = Regex.Replace(text, @"[A-Za-z]:\\Users\\[^\\\r\n""']+", @"<USER>", RegexOptions.IgnoreCase);
+			return s;
+		}
+
+		/// <summary>
+		/// 将 Python 图表前置注入代码偏移后的行号映射回用户原始代码行号。
+		/// </summary>
+		internal static string RemapInjectedPythonLineNumbers(string stderr, int injectedLines)
+		{
+			if (string.IsNullOrWhiteSpace(stderr) || injectedLines <= 0)
+			{
+				return stderr ?? "";
+			}
+			return Regex.Replace(
+				stderr,
+				@"(File\s+""[^""]*preview_main\.py"",\s*line\s+)(\d+)",
+				delegate(Match m)
 				{
-					return false;
+					int reported;
+					if (int.TryParse(m.Groups[2].Value, out reported))
+					{
+						if (reported > injectedLines)
+						{
+							return m.Groups[1].Value + (reported - injectedLines).ToString();
+						}
+						return m.Groups[1].Value + reported.ToString() + " [图表捕获包装内部]";
+					}
+					return m.Value;
+				},
+				RegexOptions.IgnoreCase);
+		}
+
+		/// <summary>
+		/// 自然数字排序（确保 chart_2.png 排在 chart_10.png 之前）。
+		/// </summary>
+		internal static int CompareNaturalFileName(string pathA, string pathB)
+		{
+			string a = Path.GetFileName(pathA ?? "") ?? "";
+			string b = Path.GetFileName(pathB ?? "") ?? "";
+			int ia = 0;
+			int ib = 0;
+			while (ia < a.Length && ib < b.Length)
+			{
+				if (char.IsDigit(a[ia]) && char.IsDigit(b[ib]))
+				{
+					int sa = ia;
+					while (ia < a.Length && char.IsDigit(a[ia])) ia++;
+					int sb = ib;
+					while (ib < b.Length && char.IsDigit(b[ib])) ib++;
+					string na = a.Substring(sa, ia - sa).TrimStart('0');
+					string nb = b.Substring(sb, ib - sb).TrimStart('0');
+					if (na.Length != nb.Length) return na.Length.CompareTo(nb.Length);
+					int numCmp = string.CompareOrdinal(na, nb);
+					if (numCmp != 0) return numCmp;
+					if ((ia - sa) != (ib - sb)) return (ia - sa).CompareTo(ib - sb);
 				}
-				try
+				else
 				{
-					activeStdin.WriteLine(line ?? "");
-					activeStdin.Flush();
-					return true;
+					char ca = char.ToLowerInvariant(a[ia]);
+					char cb = char.ToLowerInvariant(b[ib]);
+					if (ca != cb) return ca.CompareTo(cb);
+					ia++;
+					ib++;
 				}
-				catch
+			}
+			return (a.Length - ia).CompareTo(b.Length - ib);
+		}
+
+		/// <summary>
+		/// 在不超出 UTF-8 剩余字节额度的前提下，按完整 Unicode 字符（含代理对）截取最大前缀。
+		/// </summary>
+		internal static string SliceUtf8Prefix(string text, int maxUtf8Bytes, out int usedBytes, out bool truncated)
+		{
+			usedBytes = 0;
+			truncated = false;
+			if (string.IsNullOrEmpty(text))
+			{
+				return "";
+			}
+			if (maxUtf8Bytes <= 0)
+			{
+				truncated = true;
+				return "";
+			}
+			int totalBytes = Encoding.UTF8.GetByteCount(text);
+			if (totalBytes <= maxUtf8Bytes)
+			{
+				usedBytes = totalBytes;
+				return text;
+			}
+			truncated = true;
+			char[] chars = text.ToCharArray();
+			int i = 0;
+			int acc = 0;
+			while (i < chars.Length)
+			{
+				int charLen = 1;
+				if (char.IsHighSurrogate(chars[i]) && i + 1 < chars.Length && char.IsLowSurrogate(chars[i + 1]))
 				{
-					return false;
+					charLen = 2;
+				}
+				int stepBytes = Encoding.UTF8.GetByteCount(chars, i, charLen);
+				if (acc + stepBytes > maxUtf8Bytes)
+				{
+					break;
+				}
+				acc += stepBytes;
+				i += charLen;
+			}
+			usedBytes = acc;
+			return i > 0 ? text.Substring(0, i) : "";
+		}
+
+		public void InvalidateCapabilityCache()
+		{
+			lock (capabilityCache)
+			{
+				capabilityCache.Clear();
+			}
+		}
+
+		/// <summary>
+		/// 按需探测本机工具链可用性（不执行任何用户代码，结果仅在当前预览实例会话内缓存）。
+		/// </summary>
+		internal PreviewCapability ProbeCapability(PreviewLanguage language, PreviewRenderKind kind)
+		{
+			string cacheKey = language.ToString() + ":" + kind.ToString();
+			lock (capabilityCache)
+			{
+				PreviewCapability cached;
+				if (capabilityCache.TryGetValue(cacheKey, out cached))
+				{
+					return cached;
+				}
+			}
+
+			PreviewCapability cap = ProbeCapabilityUncached(language, kind);
+			lock (capabilityCache)
+			{
+				capabilityCache[cacheKey] = cap;
+			}
+			return cap;
+		}
+
+		private PreviewCapability ProbeCapabilityUncached(PreviewLanguage language, PreviewRenderKind kind)
+		{
+			PreviewCapability cap = new PreviewCapability
+			{
+				Language = language,
+				RenderKind = kind,
+				Level = PreviewCapabilityLevel.Missing,
+				CanRun = false
+			};
+
+			if (language == PreviewLanguage.Unknown)
+			{
+				cap.MissingRequirement = "未识别为可运行语言（可手动切换语言后重试）";
+				cap.StatusSummary = "仅查看源码 · 未指定可运行语言";
+				return cap;
+			}
+
+			if (language == PreviewLanguage.Html)
+			{
+				cap.Level = PreviewCapabilityLevel.Detected;
+				cap.CanRun = true;
+				cap.ToolSource = "内置兼容网页控件";
+				cap.StatusSummary = "可预览 · 内置兼容网页控件";
+				return cap;
+			}
+
+			if (language == PreviewLanguage.Python)
+			{
+				string bundled = CodeAgent.FindBundledPython(appRoot);
+				string pyExe = bundled;
+				string source = "内置 Python";
+				if (string.IsNullOrEmpty(pyExe))
+				{
+					pyExe = FindExecutableInPath("python.exe");
+					source = "系统 PATH Python";
+				}
+				if (string.IsNullOrEmpty(pyExe))
+				{
+					cap.MissingRequirement = "未找到内置 runtime\\mineru\\python\\python.exe 或系统 PATH 中的 python.exe";
+					cap.StatusSummary = "缺少 Python 解释器";
+					return cap;
+				}
+				cap.Level = PreviewCapabilityLevel.Detected;
+				cap.CanRun = true;
+				cap.ToolSource = source;
+				cap.ToolPath = pyExe;
+				cap.StatusSummary = (kind == PreviewRenderKind.Chart)
+					? ("可运行 · " + source + "（图表依赖本机绘图库）")
+					: ("可运行 · " + source);
+				return cap;
+			}
+
+			if (language == PreviewLanguage.CSharp)
+			{
+				string csc = LocateFrameworkCsc();
+				string dotnet = FindExecutableInPath("dotnet.exe");
+				if (!string.IsNullOrEmpty(csc))
+				{
+					cap.Level = PreviewCapabilityLevel.Detected;
+					cap.CanRun = true;
+					cap.ToolSource = "系统 .NET Framework csc";
+					cap.ToolPath = csc;
+					cap.StatusSummary = !string.IsNullOrEmpty(dotnet)
+						? "可运行 · 系统 csc（支持 .NET SDK 回退）"
+						: "可运行 · 系统 csc (.NET 4.x / C# 5.0)";
+					return cap;
+				}
+				if (!string.IsNullOrEmpty(dotnet))
+				{
+					bool hasSdk = HasDotnetSdkInstalled(dotnet);
+					if (hasSdk)
+					{
+						cap.Level = PreviewCapabilityLevel.Detected;
+						cap.CanRun = true;
+						cap.ToolSource = "系统 .NET SDK";
+						cap.ToolPath = dotnet;
+						cap.StatusSummary = "可运行 · 系统 .NET SDK";
+						return cap;
+					}
+					cap.MissingRequirement = "仅检测到 dotnet 运行时，缺少 .NET SDK 与系统 csc.exe";
+					cap.StatusSummary = "缺少 C# 编译器";
+					return cap;
+				}
+				cap.MissingRequirement = "未检测到系统 csc.exe 或 .NET SDK";
+				cap.StatusSummary = "缺少 C# 编译器";
+				return cap;
+			}
+
+			if (language == PreviewLanguage.Java)
+			{
+				string javac;
+				string javaExe;
+				string jdkSource;
+				string jdkReason;
+				if (TryLocateJdk(out javac, out javaExe, out jdkSource, out jdkReason))
+				{
+					cap.Level = PreviewCapabilityLevel.Detected;
+					cap.CanRun = true;
+					cap.ToolSource = jdkSource;
+					cap.ToolPath = javac;
+					cap.StatusSummary = "可运行 · " + jdkSource;
+					return cap;
+				}
+				cap.MissingRequirement = jdkReason;
+				cap.StatusSummary = "缺少 Java 编译器 (JDK)";
+				return cap;
+			}
+
+			if (language == PreviewLanguage.C || language == PreviewLanguage.Cpp)
+			{
+				string exeName = (language == PreviewLanguage.Cpp) ? "g++.exe" : "gcc.exe";
+				string toolName = (language == PreviewLanguage.Cpp) ? "g++" : "gcc";
+				string compiler = FindExecutableInPath(exeName);
+				if (!string.IsNullOrEmpty(compiler))
+				{
+					cap.Level = PreviewCapabilityLevel.Detected;
+					cap.CanRun = true;
+					cap.ToolSource = "系统 " + toolName;
+					cap.ToolPath = compiler;
+					cap.StatusSummary = "可运行 · 系统 " + toolName;
+					return cap;
+				}
+				cap.MissingRequirement = "未在 PATH 中找到 " + exeName + "（如 MinGW / MSYS2）";
+				cap.StatusSummary = "缺少 " + toolName + " 编译器";
+				return cap;
+			}
+
+			return cap;
+		}
+
+		private void MarkCapabilityVerified(PreviewLanguage language, PreviewRenderKind kind)
+		{
+			string cacheKey = language.ToString() + ":" + kind.ToString();
+			lock (capabilityCache)
+			{
+				PreviewCapability cap;
+				if (capabilityCache.TryGetValue(cacheKey, out cap) && cap != null)
+				{
+					cap.Level = PreviewCapabilityLevel.Verified;
 				}
 			}
 		}
 
-		public void CloseInputStream()
+		/// <summary>
+		/// 向正在运行的交互式控制台进程实时发送一行输入（写入不长时间占用 runLock，避免阻塞停止）。
+		/// </summary>
+		public bool SendInputLine(string line)
 		{
+			StreamWriter writer = null;
 			lock (runLock)
 			{
+				if (activeStdin == null || activeStdinClosed || activeProcess == null)
+				{
+					return false;
+				}
 				try
 				{
-					if (activeStdin != null)
-					{
-						activeStdin.Close();
-						activeStdin = null;
-					}
+					if (activeProcess.HasExited) return false;
 				}
 				catch
 				{
+					return false;
+				}
+				writer = activeStdin;
+			}
+			try
+			{
+				writer.WriteLine(line ?? "");
+				writer.Flush();
+				return true;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		public bool CloseInputStream()
+		{
+			StreamWriter writer = null;
+			lock (runLock)
+			{
+				if (activeStdin == null || activeStdinClosed)
+				{
+					return false;
+				}
+				writer = activeStdin;
+				activeStdin = null;
+				activeStdinClosed = true;
+			}
+			try
+			{
+				writer.Close();
+				return true;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		public bool IsInputStreamOpen
+		{
+			get
+			{
+				lock (runLock)
+				{
+					if (activeStdin == null || activeStdinClosed || activeProcess == null) return false;
+					try { return !activeProcess.HasExited; } catch { return false; }
 				}
 			}
 		}
 
 		public void StopCurrentProcess()
 		{
+			StreamWriter stdinToClose = null;
+			Process procToKill = null;
+			ProcessJob jobToDispose = null;
+
 			lock (runLock)
 			{
-				try
-				{
-					if (activeStdin != null)
-					{
-						activeStdin.Close();
-						activeStdin = null;
-					}
-				}
-				catch
-				{
-				}
-				try
-				{
-					if (activeProcess != null && !activeProcess.HasExited)
-					{
-						activeProcess.Kill();
-					}
-				}
-				catch
-				{
-				}
-				try
-				{
-					if (activeJob != null)
-					{
-						activeJob.Dispose();
-						activeJob = null;
-					}
-				}
-				catch
-				{
-				}
-				try
-				{
-					if (activeProcess != null)
-					{
-						activeProcess.Dispose();
-						activeProcess = null;
-					}
-				}
-				catch
-				{
-				}
+				stdinToClose = activeStdin;
+				activeStdin = null;
+				activeStdinClosed = true;
+				procToKill = activeProcess;
+				activeProcess = null;
+				jobToDispose = activeJob;
+				activeJob = null;
 			}
+
+			try { if (stdinToClose != null) stdinToClose.Close(); } catch { }
+			try { if (procToKill != null && !procToKill.HasExited) procToKill.Kill(); } catch { }
+			try { if (jobToDispose != null) jobToDispose.Dispose(); } catch { }
+			try { if (procToKill != null) procToKill.Dispose(); } catch { }
 		}
 
 		public Task<CodePreviewResult> RunAsync(CodePreviewRequest request, Action<string, bool> onOutputChunk, CancellationToken cancellationToken)
@@ -361,67 +817,121 @@ namespace AiDesk
 
 		private CodePreviewResult RunInternal(CodePreviewRequest request, Action<string, bool> onOutputChunk, CancellationToken ct)
 		{
+			if (request == null) throw new ArgumentNullException("request");
+			long runId = request.RunId > 0 ? request.RunId : AllocateRunId();
+			request.RunId = runId;
+
 			Stopwatch sw = Stopwatch.StartNew();
-			PreviewLanguage lang = NormalizeLanguage(request.RawLanguage, request.Code);
+			PreviewLanguage lang = (request.ExplicitLanguage != PreviewLanguage.Unknown)
+				? request.ExplicitLanguage
+				: NormalizeLanguage(request.RawLanguage, request.Code);
 			PreviewRenderKind kind = DetectRenderKind(lang, request.Code);
+
 			CodePreviewResult res = new CodePreviewResult
 			{
+				RunId = runId,
 				Language = lang,
-				RenderKind = kind
+				RenderKind = kind,
+				EndReason = PreviewEndReason.RuntimeError
 			};
 
-			if (lang == PreviewLanguage.Unknown)
+			if (!request.PolicyAllowsRun)
 			{
 				res.Success = false;
-				res.Summary = "当前代码块暂不支持内置运行预览。";
+				res.EndReason = PreviewEndReason.PolicyBlocked;
+				res.Summary = "当前策略为只读模式，已阻止运行代码";
 				res.Stderr = res.Summary;
 				return res;
 			}
 
+			if (!request.UserRequestedRun)
+			{
+				res.Success = false;
+				res.EndReason = PreviewEndReason.PolicyBlocked;
+				res.Summary = "未收到明确运行指令，已跳过执行";
+				res.Stderr = res.Summary;
+				return res;
+			}
+
+			if (lang == PreviewLanguage.Unknown)
+			{
+				res.Success = false;
+				res.EndReason = PreviewEndReason.UnsupportedLanguage;
+				res.Summary = "当前代码块未识别为可运行语言，请先手动选择语言。";
+				res.Stderr = res.Summary;
+				return res;
+			}
+
+			PreviewCapability cap = ProbeCapability(lang, kind);
+			res.ToolSource = cap.ToolSource;
+			if (!CanStartPreview(request.PolicyAllowsRun, request.UserRequestedRun, cap.CanRun, false))
+			{
+				res.Success = false;
+				res.EndReason = PreviewEndReason.MissingEnvironment;
+				res.Summary = cap.StatusSummary;
+				res.Stderr = cap.MissingRequirement ?? cap.StatusSummary;
+				if (onOutputChunk != null && !string.IsNullOrEmpty(res.Stderr)) onOutputChunk(res.Stderr, true);
+				return res;
+			}
+
 			StopCurrentProcess();
-			PrepareCleanSandbox();
+			lock (runLock)
+			{
+				activeRunId = runId;
+			}
+
+			string runDir = PrepareRunDirectory(runId);
 
 			try
 			{
 				if (lang == PreviewLanguage.Html)
 				{
 					bool isSvg = string.Equals((request.RawLanguage ?? "").Trim(), "svg", StringComparison.OrdinalIgnoreCase);
-					string htmlPath = Path.Combine(sandboxDir, "preview.html");
+					string htmlPath = Path.Combine(runDir, "preview.html");
 					File.WriteAllText(htmlPath, BuildHtmlPreviewDocument(request.Code, isSvg), new UTF8Encoding(false));
 					res.HtmlFilePath = htmlPath;
 					res.Success = true;
+					res.EndReason = PreviewEndReason.Completed;
 					res.ExitCode = 0;
-					res.ElapsedMs = sw.ElapsedMilliseconds;
-					res.Summary = "网页预览已就绪";
+					res.Summary = "网页文件已生成，等待控件载入";
 					return res;
 				}
 
+				PreviewInputMode effectiveInputMode = ResolveEffectiveInputMode(request, lang, kind);
+
 				if (lang == PreviewLanguage.Python)
 				{
-					RunPython(request, res, onOutputChunk, ct);
+					RunPython(request, res, runDir, cap, effectiveInputMode, onOutputChunk, ct);
 				}
 				else if (lang == PreviewLanguage.CSharp)
 				{
-					RunCSharp(request, res, onOutputChunk, ct);
+					RunCSharp(request, res, runDir, cap, effectiveInputMode, onOutputChunk, ct);
 				}
 				else if (lang == PreviewLanguage.Java)
 				{
-					RunJava(request, res, onOutputChunk, ct);
+					RunJava(request, res, runDir, cap, effectiveInputMode, onOutputChunk, ct);
 				}
 				else if (lang == PreviewLanguage.Cpp || lang == PreviewLanguage.C)
 				{
-					RunCCpp(request, res, onOutputChunk, ct, lang == PreviewLanguage.Cpp);
+					RunCCpp(request, res, runDir, cap, effectiveInputMode, onOutputChunk, ct, lang == PreviewLanguage.Cpp);
+				}
+
+				if (res.Success && res.EndReason == PreviewEndReason.Completed)
+				{
+					MarkCapabilityVerified(lang, kind);
 				}
 			}
 			catch (OperationCanceledException)
 			{
 				res.Cancelled = true;
 				res.Success = false;
+				res.EndReason = PreviewEndReason.UserCancelled;
 				res.Summary = "已手动停止运行";
 			}
 			catch (Exception ex)
 			{
 				res.Success = false;
+				res.EndReason = PreviewEndReason.RuntimeError;
 				res.Stderr = string.IsNullOrEmpty(res.Stderr) ? ex.Message : (res.Stderr + "\r\n" + ex.Message);
 				res.Summary = "运行异常：" + ex.Message;
 			}
@@ -431,44 +941,94 @@ namespace AiDesk
 				res.ElapsedMs = sw.ElapsedMilliseconds;
 				if (!string.IsNullOrWhiteSpace(res.Stderr))
 				{
+					if (res.InjectedHeaderLines > 0)
+					{
+						res.Stderr = RemapInjectedPythonLineNumbers(res.Stderr, res.InjectedHeaderLines);
+					}
 					res.ErrorLocations = CodeAgent.ParseErrorLocations(res.Stderr);
 				}
 			}
 			return res;
 		}
 
-		private void PrepareCleanSandbox()
+		private static PreviewInputMode ResolveEffectiveInputMode(CodePreviewRequest request, PreviewLanguage lang, PreviewRenderKind kind)
 		{
-			try
+			if (request.InputModeExplicit)
 			{
-				if (Directory.Exists(sandboxDir))
-				{
-					Directory.Delete(sandboxDir, true);
-				}
+				return request.InputMode;
 			}
-			catch
+			if (kind == PreviewRenderKind.Gui)
 			{
+				return PreviewInputMode.None;
 			}
-			Directory.CreateDirectory(sandboxDir);
+			if (!string.IsNullOrEmpty(request.StdinText))
+			{
+				return PreviewInputMode.PresetThenEof;
+			}
+			return IsInteractiveConsoleCode(lang, request.Code) ? PreviewInputMode.InteractiveLine : PreviewInputMode.None;
 		}
 
-		private void RunPython(CodePreviewRequest request, CodePreviewResult res, Action<string, bool> onChunk, CancellationToken ct)
+		private string PrepareRunDirectory(long runId)
 		{
-			string pyExe = CodeAgent.FindBundledPython(appRoot);
-			if (string.IsNullOrEmpty(pyExe))
-			{
-				pyExe = FindExecutableInPath("python.exe");
-			}
-			if (string.IsNullOrEmpty(pyExe))
-			{
-				res.Success = false;
-				res.Stderr = "未找到 Python 解释器（runtime\\mineru\\python\\python.exe 或系统 PATH）。";
-				res.Summary = "缺少 Python 环境";
-				return;
-			}
+			Directory.CreateDirectory(sandboxDir);
+			// 清理已结束的历史子目录（仅清理本实例登记过的目录）
+			TryCleanupOldRunDirs(null);
 
-			string scriptPath = Path.Combine(sandboxDir, "preview_main.py");
-			string chartDir = Path.Combine(sandboxDir, "_charts");
+			string runDir = Path.Combine(sandboxDir, "run_" + runId.ToString());
+			Directory.CreateDirectory(runDir);
+			lock (runLock)
+			{
+				if (!ownedRunDirs.Contains(runDir))
+				{
+					ownedRunDirs.Add(runDir);
+				}
+			}
+			return runDir;
+		}
+
+		private void TryCleanupOldRunDirs(string keepDir)
+		{
+			List<string> snapshot;
+			lock (runLock)
+			{
+				snapshot = new List<string>(ownedRunDirs);
+			}
+			for (int i = 0; i < snapshot.Count; i++)
+			{
+				string dir = snapshot[i];
+				if (!string.IsNullOrEmpty(keepDir) && string.Equals(dir, keepDir, StringComparison.OrdinalIgnoreCase))
+				{
+					continue;
+				}
+				try
+				{
+					if (Directory.Exists(dir))
+					{
+						Directory.Delete(dir, true);
+					}
+					lock (runLock)
+					{
+						ownedRunDirs.Remove(dir);
+					}
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		private void RunPython(
+			CodePreviewRequest request,
+			CodePreviewResult res,
+			string runDir,
+			PreviewCapability cap,
+			PreviewInputMode inputMode,
+			Action<string, bool> onChunk,
+			CancellationToken ct)
+		{
+			string pyExe = cap.ToolPath;
+			string scriptPath = Path.Combine(runDir, "preview_main.py");
+			string chartDir = Path.Combine(runDir, "_charts");
 			string codeToWrite = request.Code ?? "";
 
 			if (res.RenderKind == PreviewRenderKind.Chart)
@@ -491,8 +1051,10 @@ namespace AiDesk
 					"            _ad_plt.figure(_num).savefig(_ad_os.path.join('" + escapedChartDir + "', f'chart_{_ad_fig_idx[0]}.png'), dpi=130, bbox_inches='tight')\n" +
 					"        _ad_plt.close('all')\n" +
 					"    _ad_plt.show = _ad_capture_show\n" +
-					"except Exception:\n" +
-					"    pass\n";
+					"except Exception as _ad_hook_err:\n" +
+					"    import sys as _ad_sys\n" +
+					"    _ad_sys.stderr.write('[图表捕获初始化失败] ' + str(_ad_hook_err) + '\\n')\n";
+				res.InjectedHeaderLines = hook.Split('\n').Length;
 				codeToWrite = hook + "\n" + codeToWrite;
 			}
 
@@ -504,48 +1066,99 @@ namespace AiDesk
 				{ "PYTHONDONTWRITEBYTECODE", "1" }
 			};
 
-			bool interactive = IsInteractiveConsoleCode(PreviewLanguage.Python, request.Code) && string.IsNullOrEmpty(request.StdinText);
-			int timeoutMs = (res.RenderKind == PreviewRenderKind.Gui || interactive) ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
-			ExecuteProcess(pyExe, "-u -B \"" + scriptPath + "\"", sandboxDir, env, request.StdinText, timeoutMs, interactive, res, onChunk, ct);
+			int timeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
+			ExecuteProcess(pyExe, "-u -B \"" + scriptPath + "\"", runDir, env, request, inputMode, timeoutMs, false, res, onChunk, ct);
 
-			if (res.RenderKind == PreviewRenderKind.Chart && Directory.Exists(chartDir))
-			{
-				string[] imgs = Directory.GetFiles(chartDir, "*.png");
-				Array.Sort(imgs, StringComparer.OrdinalIgnoreCase);
-				res.ImagePaths.AddRange(imgs);
-			}
-			// 若代码用 PIL / OpenCV 保存了 png/jpg 到沙箱根目录，也自动拾取展示
-			foreach (string f in Directory.GetFiles(sandboxDir))
-			{
-				string ext = (Path.GetExtension(f) ?? "").ToLowerInvariant();
-				if ((ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") && !res.ImagePaths.Contains(f))
-				{
-					res.ImagePaths.Add(f);
-				}
-			}
+			CollectPreviewImages(runDir, chartDir, res);
 			if (res.ImagePaths.Count > 0 && res.RenderKind == PreviewRenderKind.Console)
 			{
 				res.RenderKind = PreviewRenderKind.Chart;
 			}
 		}
 
-		private void RunCSharp(CodePreviewRequest request, CodePreviewResult res, Action<string, bool> onChunk, CancellationToken ct)
+		private static void CollectPreviewImages(string runDir, string chartDir, CodePreviewResult res)
 		{
-			string csc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
-			if (!File.Exists(csc))
+			List<string> candidates = new List<string>();
+			if (Directory.Exists(chartDir))
 			{
-				csc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework\v4.0.30319\csc.exe");
+				string[] imgs = Directory.GetFiles(chartDir, "*.png");
+				Array.Sort(imgs, CompareNaturalFileName);
+				candidates.AddRange(imgs);
 			}
-			if (!File.Exists(csc))
+			if (Directory.Exists(runDir))
 			{
+				string[] rootFiles = Directory.GetFiles(runDir);
+				Array.Sort(rootFiles, CompareNaturalFileName);
+				for (int i = 0; i < rootFiles.Length; i++)
+				{
+					string f = rootFiles[i];
+					string ext = (Path.GetExtension(f) ?? "").ToLowerInvariant();
+					if ((ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") && !candidates.Contains(f))
+					{
+						candidates.Add(f);
+					}
+				}
+			}
+
+			long totalBytes = 0;
+			int skipped = 0;
+			for (int i = 0; i < candidates.Count; i++)
+			{
+				string path = candidates[i];
+				if (res.ImagePaths.Count >= MaxPreviewImages)
+				{
+					skipped++;
+					res.ImageSkipReason = string.Format("超出单轮最多 {0} 张图表上限", MaxPreviewImages);
+					continue;
+				}
+				try
+				{
+					FileInfo fi = new FileInfo(path);
+					if (totalBytes + fi.Length > MaxPreviewImagesTotalBytes)
+					{
+						skipped++;
+						res.ImageSkipReason = "超出单轮图表总文件体积 32 MiB 上限";
+						continue;
+					}
+					totalBytes += fi.Length;
+					res.ImagePaths.Add(path);
+				}
+				catch
+				{
+					skipped++;
+				}
+			}
+			res.SkippedImageCount = skipped;
+		}
+
+		private void RunCSharp(
+			CodePreviewRequest request,
+			CodePreviewResult res,
+			string runDir,
+			PreviewCapability cap,
+			PreviewInputMode inputMode,
+			Action<string, bool> onChunk,
+			CancellationToken ct)
+		{
+			string csc = LocateFrameworkCsc();
+			string dotnetExe = FindExecutableInPath("dotnet.exe");
+
+			if (string.IsNullOrEmpty(csc))
+			{
+				if (!string.IsNullOrEmpty(dotnetExe) && HasDotnetSdkInstalled(dotnetExe))
+				{
+					TryRunCSharpWithDotnet(dotnetExe, request, res, runDir, inputMode, onChunk, ct);
+					return;
+				}
 				res.Success = false;
-				res.Stderr = "未找到系统内置的 .NET Framework csc.exe 编译器。";
+				res.EndReason = PreviewEndReason.MissingEnvironment;
+				res.Stderr = "未找到系统内置 .NET Framework csc.exe 或可用 .NET SDK。";
 				res.Summary = "缺少 C# 编译器";
 				return;
 			}
 
-			string csPath = Path.Combine(sandboxDir, "Program.cs");
-			string exePath = Path.Combine(sandboxDir, "PreviewApp.exe");
+			string csPath = Path.Combine(runDir, "Program.cs");
+			string exePath = Path.Combine(runDir, "PreviewApp.exe");
 			File.WriteAllText(csPath, request.Code ?? "", new UTF8Encoding(false));
 
 			bool isGui = (res.RenderKind == PreviewRenderKind.Gui);
@@ -554,44 +1167,81 @@ namespace AiDesk
 				"/nologo /utf8output /target:{0} /out:\"{1}\" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Data.dll /reference:System.Xml.dll \"{2}\"",
 				target, exePath, csPath);
 
-			CodePreviewResult compileRes = new CodePreviewResult { Language = PreviewLanguage.CSharp, RenderKind = PreviewRenderKind.Console };
-			ExecuteProcess(csc, cscArgs, sandboxDir, null, null, 20000, false, compileRes, null, ct);
+			Stopwatch compileSw = Stopwatch.StartNew();
+			CodePreviewResult compileRes = new CodePreviewResult { RunId = res.RunId, Language = PreviewLanguage.CSharp, RenderKind = PreviewRenderKind.Console };
+			ExecuteProcess(csc, cscArgs, runDir, null, request, PreviewInputMode.None, Math.Max(5000, request.CompileTimeoutMs), true, compileRes, null, ct);
+			compileSw.Stop();
+			res.CompileElapsedMs = compileSw.ElapsedMilliseconds;
+			res.GuardReport = compileRes.GuardReport;
+
+			if (compileRes.EndReason == PreviewEndReason.GuardNotReady || compileRes.EndReason == PreviewEndReason.UserCancelled || compileRes.EndReason == PreviewEndReason.TimedOut)
+			{
+				CopyTerminalFailure(compileRes, res);
+				return;
+			}
 
 			if (!compileRes.Success || !File.Exists(exePath))
 			{
-				// 若系统装有 dotnet CLI，则对现代 C# 语法自动尝试 dotnet 回退
-				string dotnetExe = FindExecutableInPath("dotnet.exe");
-				if (!string.IsNullOrEmpty(dotnetExe))
+				string cscErr = string.IsNullOrWhiteSpace(compileRes.Stderr) ? compileRes.Stdout : compileRes.Stderr;
+				// 仅在疑似现代 C# 语法且本机确有 .NET SDK 时才回退 dotnet，避免普通语法错误重复慢构建
+				if (!string.IsNullOrEmpty(dotnetExe) && LooksLikeModernCSharpError(request.Code, cscErr) && HasDotnetSdkInstalled(dotnetExe))
 				{
-					if (TryRunCSharpWithDotnet(dotnetExe, request, res, onChunk, ct))
+					if (TryRunCSharpWithDotnet(dotnetExe, request, res, runDir, inputMode, onChunk, ct))
 					{
 						return;
 					}
 				}
 				res.Success = false;
+				res.EndReason = PreviewEndReason.CompileError;
 				res.ExitCode = compileRes.ExitCode;
-				res.Stderr = string.IsNullOrWhiteSpace(compileRes.Stderr) ? compileRes.Stdout : compileRes.Stderr;
-				res.Summary = "C# 编译失败（提示：系统内置 csc.exe 支持 C# 5.0 / .NET 4.x 语法）";
+				res.Stderr = cscErr;
+				res.Summary = "C# 编译失败（系统内置 csc.exe 支持 C# 5.0 / .NET 4.x 语法）";
 				if (onChunk != null && !string.IsNullOrEmpty(res.Stderr)) onChunk(res.Stderr, true);
 				return;
 			}
 
-			bool interactive = !isGui && IsInteractiveConsoleCode(PreviewLanguage.CSharp, request.Code) && string.IsNullOrEmpty(request.StdinText);
 			if (onChunk != null)
 			{
 				if (isGui) onChunk("[编译成功] 正在启动 C# WinForms 桌面窗口（关闭窗口或点击“停止”结束）...\r\n", false);
-				else if (interactive) onChunk("[编译成功] 交互模式已启动：请在下方输入框输入内容并按回车发送，点击“停止”可结束程序。\r\n", false);
+				else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 逐行交互模式已启动：请在下方输入内容并按回车发送。\r\n", false);
 				else onChunk("[编译成功] 开始运行程序...\r\n", false);
 			}
-			int timeoutMs = (isGui || interactive) ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
-			ExecuteProcess(exePath, "", sandboxDir, null, request.StdinText, timeoutMs, interactive, res, onChunk, ct);
+			int timeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
+			ExecuteProcess(exePath, "", runDir, null, request, inputMode, timeoutMs, false, res, onChunk, ct);
 		}
 
-		private bool TryRunCSharpWithDotnet(string dotnetExe, CodePreviewRequest request, CodePreviewResult res, Action<string, bool> onChunk, CancellationToken ct)
+		private static bool LooksLikeModernCSharpError(string code, string compilerErr)
+		{
+			string s = code ?? "";
+			string e = compilerErr ?? "";
+			if (e.IndexOf("CS8", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				e.IndexOf("CS1056", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				e.IndexOf("CS1525", StringComparison.OrdinalIgnoreCase) >= 0)
+			{
+				return true;
+			}
+			if (s.IndexOf("$\"", StringComparison.Ordinal) >= 0 ||
+				s.IndexOf("record ", StringComparison.Ordinal) >= 0 ||
+				s.IndexOf("=>", StringComparison.Ordinal) >= 0 ||
+				s.IndexOf("var ", StringComparison.Ordinal) >= 0)
+			{
+				return e.IndexOf("CS", StringComparison.OrdinalIgnoreCase) >= 0;
+			}
+			return false;
+		}
+
+		private bool TryRunCSharpWithDotnet(
+			string dotnetExe,
+			CodePreviewRequest request,
+			CodePreviewResult res,
+			string runDir,
+			PreviewInputMode inputMode,
+			Action<string, bool> onChunk,
+			CancellationToken ct)
 		{
 			try
 			{
-				string projDir = Path.Combine(sandboxDir, "_dotnet");
+				string projDir = Path.Combine(runDir, "_dotnet");
 				Directory.CreateDirectory(projDir);
 				bool isGui = (res.RenderKind == PreviewRenderKind.Gui);
 				string csproj = isGui
@@ -599,10 +1249,27 @@ namespace AiDesk
 					: "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>";
 				File.WriteAllText(Path.Combine(projDir, "Preview.csproj"), csproj, new UTF8Encoding(false));
 				File.WriteAllText(Path.Combine(projDir, "Program.cs"), request.Code ?? "", new UTF8Encoding(false));
-				bool interactive = !isGui && IsInteractiveConsoleCode(PreviewLanguage.CSharp, request.Code) && string.IsNullOrEmpty(request.StdinText);
-				int timeoutMs = (isGui || interactive) ? 0 : Math.Max(15000, request.ConsoleTimeoutMs + 10000);
-				ExecuteProcess(dotnetExe, "run --nologo", projDir, null, request.StdinText, timeoutMs, interactive, res, onChunk, ct);
-				return res.Success || !string.IsNullOrWhiteSpace(res.Stdout);
+
+				Stopwatch buildSw = Stopwatch.StartNew();
+				CodePreviewResult buildRes = new CodePreviewResult { RunId = res.RunId, Language = PreviewLanguage.CSharp, RenderKind = PreviewRenderKind.Console };
+				ExecuteProcess(dotnetExe, "build --nologo --no-restore -c Release", projDir, null, request, PreviewInputMode.None, Math.Max(15000, request.CompileTimeoutMs), true, buildRes, null, ct);
+				buildSw.Stop();
+				res.CompileElapsedMs += buildSw.ElapsedMilliseconds;
+				res.ToolSource = "系统 .NET SDK";
+
+				if (!buildRes.Success)
+				{
+					res.Success = false;
+					res.EndReason = PreviewEndReason.CompileError;
+					res.ExitCode = buildRes.ExitCode;
+					res.Stderr = string.IsNullOrWhiteSpace(buildRes.Stderr) ? buildRes.Stdout : buildRes.Stderr;
+					res.Summary = ".NET SDK 离线构建失败";
+					return false;
+				}
+
+				int timeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
+				ExecuteProcess(dotnetExe, "run --no-build -c Release", projDir, null, request, inputMode, timeoutMs, false, res, onChunk, ct);
+				return true;
 			}
 			catch
 			{
@@ -610,28 +1277,50 @@ namespace AiDesk
 			}
 		}
 
-		private void RunJava(CodePreviewRequest request, CodePreviewResult res, Action<string, bool> onChunk, CancellationToken ct)
+		private void RunJava(
+			CodePreviewRequest request,
+			CodePreviewResult res,
+			string runDir,
+			PreviewCapability cap,
+			PreviewInputMode inputMode,
+			Action<string, bool> onChunk,
+			CancellationToken ct)
 		{
 			string javac;
 			string javaExe;
-			if (!TryLocateJdk(out javac, out javaExe))
+			string jdkSource;
+			string jdkReason;
+			if (!TryLocateJdk(out javac, out javaExe, out jdkSource, out jdkReason))
 			{
 				res.Success = false;
-				res.Stderr = "未检测到本机 JDK（javac / java）。\r\n如需离线运行 Java 预览，请在电脑安装 JDK，或将绿色版 OpenJDK 放入程序目录的 runtime\\java\\ 文件夹中。";
-				res.Summary = "未检测到 JDK 环境";
+				res.EndReason = PreviewEndReason.MissingEnvironment;
+				res.Stderr = jdkReason;
+				res.Summary = "缺少 JDK 环境";
 				if (onChunk != null) onChunk(res.Stderr, true);
 				return;
 			}
+			res.ToolSource = jdkSource;
 
 			string className = ExtractJavaPublicClassName(request.Code);
-			string javaFile = Path.Combine(sandboxDir, className + ".java");
+			string javaFile = Path.Combine(runDir, className + ".java");
 			File.WriteAllText(javaFile, request.Code ?? "", new UTF8Encoding(false));
 
-			CodePreviewResult compileRes = new CodePreviewResult { Language = PreviewLanguage.Java, RenderKind = PreviewRenderKind.Console };
-			ExecuteProcess(javac, "-encoding UTF-8 \"" + javaFile + "\"", sandboxDir, null, null, 20000, false, compileRes, null, ct);
+			Stopwatch compileSw = Stopwatch.StartNew();
+			CodePreviewResult compileRes = new CodePreviewResult { RunId = res.RunId, Language = PreviewLanguage.Java, RenderKind = PreviewRenderKind.Console };
+			ExecuteProcess(javac, "-encoding UTF-8 \"" + javaFile + "\"", runDir, null, request, PreviewInputMode.None, Math.Max(5000, request.CompileTimeoutMs), true, compileRes, null, ct);
+			compileSw.Stop();
+			res.CompileElapsedMs = compileSw.ElapsedMilliseconds;
+			res.GuardReport = compileRes.GuardReport;
+
+			if (compileRes.EndReason == PreviewEndReason.GuardNotReady || compileRes.EndReason == PreviewEndReason.UserCancelled || compileRes.EndReason == PreviewEndReason.TimedOut)
+			{
+				CopyTerminalFailure(compileRes, res);
+				return;
+			}
 			if (!compileRes.Success)
 			{
 				res.Success = false;
+				res.EndReason = PreviewEndReason.CompileError;
 				res.ExitCode = compileRes.ExitCode;
 				res.Stderr = string.IsNullOrWhiteSpace(compileRes.Stderr) ? compileRes.Stdout : compileRes.Stderr;
 				res.Summary = "Java 编译失败";
@@ -640,38 +1329,47 @@ namespace AiDesk
 			}
 
 			bool isGui = (res.RenderKind == PreviewRenderKind.Gui);
-			bool interactive = !isGui && IsInteractiveConsoleCode(PreviewLanguage.Java, request.Code) && string.IsNullOrEmpty(request.StdinText);
 			if (onChunk != null)
 			{
 				if (isGui) onChunk("[编译成功] 正在启动 Java Swing/AWT 窗口...\r\n", false);
-				else if (interactive) onChunk("[编译成功] 交互模式已启动：请在下方输入框输入内容并按回车发送。\r\n", false);
+				else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 逐行交互模式已启动：请在下方输入内容并按回车发送。\r\n", false);
 				else onChunk("[编译成功] 开始运行 " + className + "...\r\n", false);
 			}
-			int timeoutMs = (isGui || interactive) ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
-			ExecuteProcess(javaExe, "-Dfile.encoding=UTF-8 -cp \"" + sandboxDir + "\" " + className, sandboxDir, null, request.StdinText, timeoutMs, interactive, res, onChunk, ct);
+			int timeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
+			ExecuteProcess(javaExe, "-Dfile.encoding=UTF-8 -cp \"" + runDir + "\" " + className, runDir, null, request, inputMode, timeoutMs, false, res, onChunk, ct);
 		}
 
-		private void RunCCpp(CodePreviewRequest request, CodePreviewResult res, Action<string, bool> onChunk, CancellationToken ct, bool isCpp)
+		private void RunCCpp(
+			CodePreviewRequest request,
+			CodePreviewResult res,
+			string runDir,
+			PreviewCapability cap,
+			PreviewInputMode inputMode,
+			Action<string, bool> onChunk,
+			CancellationToken ct,
+			bool isCpp)
 		{
-			string compiler = FindExecutableInPath(isCpp ? "g++.exe" : "gcc.exe");
-			if (string.IsNullOrEmpty(compiler))
-			{
-				res.Success = false;
-				res.Stderr = "未检测到本机 " + (isCpp ? "g++" : "gcc") + " 编译器（如 MinGW / Dev-C++）。";
-				res.Summary = "缺少 C/C++ 编译器";
-				if (onChunk != null) onChunk(res.Stderr, true);
-				return;
-			}
-
-			string srcPath = Path.Combine(sandboxDir, isCpp ? "main.cpp" : "main.c");
-			string exePath = Path.Combine(sandboxDir, "preview_c.exe");
+			string compiler = cap.ToolPath;
+			string srcPath = Path.Combine(runDir, isCpp ? "main.cpp" : "main.c");
+			string exePath = Path.Combine(runDir, "preview_c.exe");
 			File.WriteAllText(srcPath, request.Code ?? "", new UTF8Encoding(false));
 
-			CodePreviewResult compileRes = new CodePreviewResult { Language = res.Language, RenderKind = PreviewRenderKind.Console };
-			ExecuteProcess(compiler, "\"" + srcPath + "\" -o \"" + exePath + "\"", sandboxDir, null, null, 20000, false, compileRes, null, ct);
+			Stopwatch compileSw = Stopwatch.StartNew();
+			CodePreviewResult compileRes = new CodePreviewResult { RunId = res.RunId, Language = res.Language, RenderKind = PreviewRenderKind.Console };
+			ExecuteProcess(compiler, "\"" + srcPath + "\" -o \"" + exePath + "\"", runDir, null, request, PreviewInputMode.None, Math.Max(5000, request.CompileTimeoutMs), true, compileRes, null, ct);
+			compileSw.Stop();
+			res.CompileElapsedMs = compileSw.ElapsedMilliseconds;
+			res.GuardReport = compileRes.GuardReport;
+
+			if (compileRes.EndReason == PreviewEndReason.GuardNotReady || compileRes.EndReason == PreviewEndReason.UserCancelled || compileRes.EndReason == PreviewEndReason.TimedOut)
+			{
+				CopyTerminalFailure(compileRes, res);
+				return;
+			}
 			if (!compileRes.Success || !File.Exists(exePath))
 			{
 				res.Success = false;
+				res.EndReason = PreviewEndReason.CompileError;
 				res.ExitCode = compileRes.ExitCode;
 				res.Stderr = string.IsNullOrWhiteSpace(compileRes.Stderr) ? compileRes.Stdout : compileRes.Stderr;
 				res.Summary = (isCpp ? "C++" : "C") + " 编译失败";
@@ -679,43 +1377,118 @@ namespace AiDesk
 				return;
 			}
 
-			bool interactive = IsInteractiveConsoleCode(res.Language, request.Code) && string.IsNullOrEmpty(request.StdinText);
-			int timeoutMs = interactive ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
-			ExecuteProcess(exePath, "", sandboxDir, null, request.StdinText, timeoutMs, interactive, res, onChunk, ct);
+			int timeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
+			ExecuteProcess(exePath, "", runDir, null, request, inputMode, timeoutMs, false, res, onChunk, ct);
 		}
 
-		private bool TryLocateJdk(out string javac, out string javaExe)
+		private static int ComputeExecutionTimeoutMs(CodePreviewRequest request, PreviewRenderKind kind, PreviewInputMode inputMode)
+		{
+			if (kind == PreviewRenderKind.Gui || inputMode == PreviewInputMode.InteractiveLine)
+			{
+				return request.InteractiveTimeoutMs > 0 ? request.InteractiveTimeoutMs : 300000;
+			}
+			return Math.Max(1000, request.ConsoleTimeoutMs);
+		}
+
+		private static void CopyTerminalFailure(CodePreviewResult src, CodePreviewResult dst)
+		{
+			dst.Success = false;
+			dst.EndReason = src.EndReason;
+			dst.Cancelled = src.Cancelled;
+			dst.TimedOut = src.TimedOut;
+			dst.OutputTruncated = src.OutputTruncated;
+			dst.ExitCode = src.ExitCode;
+			dst.Stdout = src.Stdout;
+			dst.Stderr = src.Stderr;
+			dst.Summary = src.Summary;
+		}
+
+		private static string LocateFrameworkCsc()
+		{
+			string csc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
+			if (File.Exists(csc)) return csc;
+			csc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework\v4.0.30319\csc.exe");
+			return File.Exists(csc) ? csc : null;
+		}
+
+		private static bool HasDotnetSdkInstalled(string dotnetExe)
+		{
+			try
+			{
+				ProcessStartInfo psi = new ProcessStartInfo
+				{
+					FileName = dotnetExe,
+					Arguments = "--list-sdks",
+					UseShellExecute = false,
+					CreateNoWindow = true,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true
+				};
+				using (Process p = Process.Start(psi))
+				{
+					string output = p.StandardOutput.ReadToEnd();
+					p.WaitForExit(4000);
+					return !string.IsNullOrWhiteSpace(output);
+				}
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		private bool TryLocateJdk(out string javac, out string javaExe, out string sourceLabel, out string missingReason)
 		{
 			javac = null;
 			javaExe = null;
-			List<string> binCandidates = new List<string>();
+			sourceLabel = null;
+			missingReason = "未检测到本机 JDK（javac / java）。可将绿色版 OpenJDK 放入 runtime\\java\\ 目录或安装系统 JDK。";
+
+			bool sawJavaRuntimeOnly = false;
+			List<KeyValuePair<string, string>> binCandidates = new List<KeyValuePair<string, string>>();
 			if (!string.IsNullOrWhiteSpace(appRoot))
 			{
-				binCandidates.Add(Path.Combine(appRoot, "runtime", "java", "bin"));
+				binCandidates.Add(new KeyValuePair<string, string>(Path.Combine(appRoot, "runtime", "java", "bin"), "便携 JDK"));
 			}
 			string javaHome = Environment.GetEnvironmentVariable("JAVA_HOME");
 			if (!string.IsNullOrWhiteSpace(javaHome))
 			{
-				binCandidates.Add(Path.Combine(javaHome.Trim('"'), "bin"));
+				binCandidates.Add(new KeyValuePair<string, string>(Path.Combine(javaHome.Trim('"'), "bin"), "JAVA_HOME JDK"));
 			}
-			foreach (string dir in binCandidates)
+			for (int i = 0; i < binCandidates.Count; i++)
 			{
+				string dir = binCandidates[i].Key;
 				string jc = Path.Combine(dir, "javac.exe");
 				string jv = Path.Combine(dir, "java.exe");
 				if (File.Exists(jc) && File.Exists(jv))
 				{
 					javac = jc;
 					javaExe = jv;
+					sourceLabel = binCandidates[i].Value;
 					return true;
 				}
+				if (File.Exists(jv) && !File.Exists(jc))
+				{
+					sawJavaRuntimeOnly = true;
+				}
 			}
+
 			string pathJavac = FindExecutableInPath("javac.exe");
 			string pathJava = FindExecutableInPath("java.exe");
 			if (!string.IsNullOrEmpty(pathJavac) && !string.IsNullOrEmpty(pathJava))
 			{
 				javac = pathJavac;
 				javaExe = pathJava;
+				sourceLabel = "系统 PATH JDK";
 				return true;
+			}
+			if (!string.IsNullOrEmpty(pathJava) && string.IsNullOrEmpty(pathJavac))
+			{
+				sawJavaRuntimeOnly = true;
+			}
+			if (sawJavaRuntimeOnly)
+			{
+				missingReason = "仅检测到 Java 运行时 (java.exe)，缺少 Java 编译器 (javac.exe)。请安装完整 JDK。";
 			}
 			return false;
 		}
@@ -745,9 +1518,10 @@ namespace AiDesk
 			string arguments,
 			string workingDir,
 			Dictionary<string, string> envVars,
-			string stdinText,
+			CodePreviewRequest request,
+			PreviewInputMode inputMode,
 			int timeoutMs,
-			bool keepStdinOpen,
+			bool isCompileStep,
 			CodePreviewResult res,
 			Action<string, bool> onChunk,
 			CancellationToken ct)
@@ -756,7 +1530,7 @@ namespace AiDesk
 
 			StringBuilder stdoutBuf = new StringBuilder();
 			StringBuilder stderrBuf = new StringBuilder();
-			int capturedBytes = 0;
+			int capturedUtf8Bytes = 0;
 			bool outputCapped = false;
 			object outLock = new object();
 
@@ -789,20 +1563,39 @@ namespace AiDesk
 				if (disposed) throw new ObjectDisposedException("CodePreviewRunner");
 				activeJob = job;
 				activeProcess = proc;
+				activeStdinClosed = false;
 			}
 
 			using (ct.Register(delegate { StopCurrentProcess(); }))
 			{
 				proc.Start();
 				ComputeProfile profile = SystemGuard.DetectCurrentProfile(false);
-				SystemGuard.ApplyProcessGuard(proc, job, profile, true);
+				ProcessGuardReport guardReport = (request.ProcessGuardHook != null)
+					? request.ProcessGuardHook(proc, job, profile)
+					: SystemGuard.ApplyProcessGuard(proc, job, profile, true);
+				res.GuardReport = guardReport;
+
+				if (request.RequireProcessGuard && !IsGuardAcceptable(guardReport))
+				{
+					StopCurrentProcess();
+					res.Success = false;
+					res.EndReason = PreviewEndReason.GuardNotReady;
+					res.ExitCode = -1;
+					res.Summary = "进程保护未就绪，已中止运行";
+					res.Stderr = string.Format(
+						"进程作业或 CPU 限额未生效（JobAssigned={0}, CpuCap={1}%, RateApplied={2}, Win32Error={3}）。",
+						guardReport != null && guardReport.JobAssigned,
+						guardReport != null ? guardReport.RequestedCpuCapPercent : 0,
+						guardReport != null && guardReport.CpuRateLimitApplied,
+						guardReport != null ? guardReport.LastWin32Error : -1);
+					return;
+				}
 
 				lock (runLock)
 				{
 					activeStdin = proc.StandardInput;
 				}
 
-				// 使用字符流分块实时读取（即使 Console.Write / input() 不带换行也能 1ms 内实时显示提示语！）
 				Action<StreamReader, StringBuilder, bool> pumpReader = delegate(StreamReader reader, StringBuilder buf, bool isErr)
 				{
 					char[] chunk = new char[512];
@@ -812,27 +1605,43 @@ namespace AiDesk
 						{
 							int n = reader.Read(chunk, 0, chunk.Length);
 							if (n <= 0) break;
-							string s = new string(chunk, 0, n);
-							bool emit = false;
+							string rawChunk = new string(chunk, 0, n);
+							string toEmit = null;
+							string capNotice = null;
 							bool killSpam = false;
+
 							lock (outLock)
 							{
-								if (capturedBytes < MaxOutputBytes)
+								if (outputCapped)
 								{
-									buf.Append(s);
-									capturedBytes += n * 2;
-									emit = true;
+									break;
 								}
-								else if (!outputCapped)
+								int remain = MaxOutputBytes - capturedUtf8Bytes;
+								int used;
+								bool truncated;
+								string allowed = SliceUtf8Prefix(rawChunk, remain, out used, out truncated);
+								if (allowed.Length > 0)
+								{
+									buf.Append(allowed);
+									capturedUtf8Bytes += used;
+									toEmit = allowed;
+								}
+								if (truncated)
 								{
 									outputCapped = true;
-									s = "\r\n[输出已达 256KB 上限，检测到疑似死循环刷屏，已自动终止]\r\n";
-									buf.Append(s);
-									emit = true;
+									capNotice = "\r\n[输出已超过 262,144 UTF-8 字节上限，已自动终止以防死循环刷屏]\r\n";
 									killSpam = true;
 								}
 							}
-							if (emit && onChunk != null) onChunk(s, isErr);
+
+							if (!string.IsNullOrEmpty(toEmit) && onChunk != null)
+							{
+								onChunk(toEmit, isErr);
+							}
+							if (!string.IsNullOrEmpty(capNotice) && onChunk != null)
+							{
+								onChunk(capNotice, true);
+							}
 							if (killSpam)
 							{
 								StopCurrentProcess();
@@ -848,30 +1657,56 @@ namespace AiDesk
 				Task outPump = Task.Run(delegate { pumpReader(proc.StandardOutput, stdoutBuf, false); });
 				Task errPump = Task.Run(delegate { pumpReader(proc.StandardError, stderrBuf, true); });
 
-				try
+				// 计时从进程实际启动后开始，预置输入在后台写入，避免阻塞计时
+				Stopwatch execSw = Stopwatch.StartNew();
+				if (inputMode == PreviewInputMode.None || isCompileStep)
 				{
-					if (!string.IsNullOrEmpty(stdinText))
-					{
-						proc.StandardInput.Write(stdinText);
-						if (!stdinText.EndsWith("\n", StringComparison.Ordinal))
-						{
-							proc.StandardInput.WriteLine();
-						}
-						proc.StandardInput.Flush();
-					}
-					if (!keepStdinOpen)
-					{
-						CloseInputStream();
-					}
+					CloseInputStream();
 				}
-				catch
+				else
 				{
+					string initialStdin = request.StdinText;
+					bool closeAfterInitial = (inputMode == PreviewInputMode.PresetThenEof);
+					Task.Run(delegate
+					{
+						try
+						{
+							if (!string.IsNullOrEmpty(initialStdin))
+							{
+								StreamWriter w = null;
+								lock (runLock)
+								{
+									if (!activeStdinClosed) w = activeStdin;
+								}
+								if (w != null)
+								{
+									w.Write(initialStdin);
+									if (!initialStdin.EndsWith("\n", StringComparison.Ordinal))
+									{
+										w.WriteLine();
+									}
+									w.Flush();
+								}
+							}
+						}
+						catch
+						{
+						}
+						finally
+						{
+							if (closeAfterInitial)
+							{
+								CloseInputStream();
+							}
+						}
+					});
 				}
 
 				bool exited;
 				if (timeoutMs > 0)
 				{
-					exited = proc.WaitForExit(timeoutMs);
+					int remainWait = Math.Max(50, timeoutMs - (int)execSw.ElapsedMilliseconds);
+					exited = proc.WaitForExit(remainWait);
 					if (!exited)
 					{
 						res.TimedOut = true;
@@ -901,26 +1736,39 @@ namespace AiDesk
 				{
 					res.Cancelled = true;
 					res.Success = false;
+					res.EndReason = PreviewEndReason.UserCancelled;
 					res.Summary = "已手动停止";
 				}
 				else if (outputCapped)
 				{
-					res.TimedOut = true;
+					res.OutputTruncated = true;
+					res.TimedOut = false;
 					res.Success = false;
-					res.Summary = "输出超 256KB 上限已自动熔断（疑似死循环）";
+					res.EndReason = PreviewEndReason.OutputLimitExceeded;
+					res.Summary = "输出超过 256 KB UTF-8 上限已终止";
 				}
 				else if (res.TimedOut)
 				{
 					res.Success = false;
-					res.Summary = string.Format("运行超时（超过 {0} 秒已自动终止，防止死循环卡死）", timeoutMs / 1000);
+					res.EndReason = PreviewEndReason.TimedOut;
+					res.Summary = string.Format("{0}超时（超过 {1} 秒已自动终止）", isCompileStep ? "编译" : "运行", Math.Max(1, timeoutMs / 1000));
 					res.Stderr = (res.Stderr + "\r\n" + res.Summary).Trim();
 				}
 				else
 				{
 					res.Success = (exitCode == 0);
+					res.EndReason = res.Success ? PreviewEndReason.Completed : (isCompileStep ? PreviewEndReason.CompileError : PreviewEndReason.RuntimeError);
 					res.Summary = res.Success ? "运行完成 (ExitCode=0)" : ("运行结束，退出码 " + exitCode);
 				}
 			}
+		}
+
+		internal static bool IsGuardAcceptable(ProcessGuardReport report)
+		{
+			if (report == null) return false;
+			if (!report.JobAssigned) return false;
+			if (report.RequestedCpuCapPercent > 0 && !report.CpuRateLimitApplied) return false;
+			return true;
 		}
 
 		public void Dispose()
@@ -928,6 +1776,7 @@ namespace AiDesk
 			if (disposed) return;
 			disposed = true;
 			StopCurrentProcess();
+			TryCleanupOldRunDirs(null);
 			try
 			{
 				if (Directory.Exists(sandboxDir))

@@ -139,6 +139,8 @@ namespace AiDesk
 
 		private readonly Dictionary<PendingAttachment, CancellationTokenSource> ocrTasks = new Dictionary<PendingAttachment, CancellationTokenSource>();
 
+		private long activePreviewRunId;
+
 		private StoredConversation conversation;
 
 		private bool busy;
@@ -1665,8 +1667,11 @@ namespace AiDesk
 				return;
 			}
 			lastUserInput = lastUser.Content ?? "";
-			string prompt = lastUser.Content + (string.IsNullOrWhiteSpace(lastUser.Attachment) ? "" : ("\r\n" + lastUser.Attachment));
-			await RunModelTurnAsync(prompt, !string.IsNullOrWhiteSpace(lastUser.Attachment), null, null);
+			bool isDiagOnly = string.Equals(lastUser.AttachmentType, "preview_diagnose_only", StringComparison.Ordinal);
+			string prompt = isDiagOnly
+				? (lastUser.Content ?? "")
+				: (lastUser.Content + (string.IsNullOrWhiteSpace(lastUser.Attachment) ? "" : ("\r\n" + lastUser.Attachment)));
+			await RunModelTurnAsync(prompt, !isDiagOnly && !string.IsNullOrWhiteSpace(lastUser.Attachment), null, null, isDiagOnly);
 		}
 
 		private async void OnRetry(object sender, EventArgs e)
@@ -2161,7 +2166,7 @@ namespace AiDesk
 			await RunModelTurnAsync(prompt, attachmentSnapshot.Count > 0, userMessage, attachmentSnapshot);
 		}
 
-		private async Task RunModelTurnAsync(string prompt, bool hasAttachment, StoredMessage rollbackUserMessage, List<PendingAttachment> rollbackAttachments)
+		private async Task RunModelTurnAsync(string prompt, bool hasAttachment, StoredMessage rollbackUserMessage, List<PendingAttachment> rollbackAttachments, bool diagnosticOnly = false)
 		{
 			CancelWarmup();
 			busy = true;
@@ -2180,8 +2185,8 @@ namespace AiDesk
 			bubble.SetStatus("生成中");
 			try
 			{
-				// v2.5.0: 0ms 零模型确定性直通快车道（纯 CPU 下算术/时间/进制换算/系统体检/待办 1ms 秒回！）
-				string instantAnswer = AgentToolbox.TryInstantFastPath(root, prompt, hasAttachment);
+				// v2.5.0: 0ms 零模型确定性直通快车道（诊断专用模式跳过快车道）
+				string instantAnswer = diagnosticOnly ? null : AgentToolbox.TryInstantFastPath(root, prompt, hasAttachment);
 				if (!string.IsNullOrEmpty(instantAnswer))
 				{
 					streamTimer.Stop();
@@ -2199,21 +2204,23 @@ namespace AiDesk
 				SetStatus((llama.ActiveMode == "code") ? "正在回答..." : ("正在加载" + config.CodeModelName + "..."));
 				await llama.EnsureRunningAsync("code", requestCancellation.Token);
 				RefreshModelBadge();
-				UserIntent turnIntent = PromptComposer.ClassifyIntent(hasAttachment, prompt);
-				// v2.6.0: 锁定不可变固定 System Prompt，最大化 llama-server KV Cache 前缀命中率
-				conversationSystemPrompt = PromptComposer.FixedBaseSystemInstruction();
+				UserIntent turnIntent = diagnosticOnly ? UserIntent.CodeFix : PromptComposer.ClassifyIntent(hasAttachment, prompt);
+				// v2.6.0: 锁定不可变固定 System Prompt，最大化 llama-server KV Cache 前缀命中率；诊断模式使用严格只读分析指令
+				conversationSystemPrompt = diagnosticOnly
+					? "你是本地代码报错分析助手。仅根据用户提供的失败代码快照和错误摘要定位出错原因并给出修复建议。严禁输出或调用任何 <tool_call>、<office_action> 或 <code_action> 标签。"
+					: PromptComposer.FixedBaseSystemInstruction();
 				int effectiveCtx;
 				int effectiveMaxOut;
 				int budget = GetEffectiveBudget(out effectiveCtx, out effectiveMaxOut);
 				chat.MaxTokensOverride = effectiveMaxOut;
 				string effectivePrompt = prompt;
-				string turnGuidance = PromptComposer.BuildTurnGuidance(hasAttachment, prompt);
+				string turnGuidance = diagnosticOnly ? "" : PromptComposer.BuildTurnGuidance(hasAttachment, prompt);
 				if (!string.IsNullOrWhiteSpace(turnGuidance))
 				{
 					effectivePrompt = turnGuidance + "\r\n\r\n" + effectivePrompt;
 				}
-				// v4.0: 超长附件走纯内存召回（零临时磁盘目录、不混入内置手册）
-				if (effectivePrompt.Length + 100 > budget)
+				// v4.0: 超长附件走纯内存召回（诊断模式不读取额外附件）
+				if (!diagnosticOnly && effectivePrompt.Length + 100 > budget)
 				{
 					string questionHead = !string.IsNullOrWhiteSpace(lastUserInput) ? lastUserInput.Trim() : prompt.Substring(0, Math.Min(300, prompt.Length)).Trim();
 					string prefix = string.IsNullOrWhiteSpace(turnGuidance) ? questionHead : (turnGuidance + "\r\n\r\n" + questionHead);
@@ -2232,37 +2239,42 @@ namespace AiDesk
 						effectivePrompt = prefix + "\r\n\r\n[附件内容超出上下文预算，以下为节选部分]\r\n" + excerpt;
 					}
 				}
-				// C2: 自动注入报错堆栈精准切片（±25行 + 高频诊断提示）与项目 RepoMap 骨架地图
-				string errorContext = CodeAgent.BuildErrorAnchoredContext(prompt, lastTurnAttachmentPaths);
-				if (!string.IsNullOrWhiteSpace(errorContext))
+				// C2: 诊断专用模式严格跳过磁盘路径反查、RepoMap 与知识库自动注入，杜绝混入无关会话/项目/附件上下文
+				if (!diagnosticOnly)
 				{
-					effectivePrompt = errorContext + "\r\n\r\n" + effectivePrompt;
-				}
-				if (!string.IsNullOrWhiteSpace(activeRepoMap) && (turnIntent == UserIntent.CodeFix || turnIntent == UserIntent.CrawlerOrCoding))
-				{
-					if (effectivePrompt.Length + activeRepoMap.Length + 400 < budget)
+					string errorContext = CodeAgent.BuildErrorAnchoredContext(prompt, lastTurnAttachmentPaths);
+					if (!string.IsNullOrWhiteSpace(errorContext))
 					{
-						effectivePrompt = activeRepoMap + "\r\n\r\n" + effectivePrompt;
+						effectivePrompt = errorContext + "\r\n\r\n" + effectivePrompt;
 					}
-				}
-				// P2: 若本地持久化知识库已就绪，自动检索最相关片段注入（纯 CPU 精炼 Top-3 / 1800 字符，快准兼得）
-				if (knowledgeBase != null && knowledgeBase.ChunkCount > 0)
-				{
-					string ragQuery = !string.IsNullOrWhiteSpace(lastUserInput) ? lastUserInput : effectivePrompt.Substring(0, Math.Min(240, effectivePrompt.Length));
-					int ragCap = llama.IsCpuMode ? 1800 : 4200;
-					int ragTopK = llama.IsCpuMode ? 3 : 5;
-					int ragBudget = Math.Min(ragCap, Math.Max(0, budget - effectivePrompt.Length - 400));
-					if (ragBudget > 500)
+					if (!string.IsNullOrWhiteSpace(activeRepoMap) && (turnIntent == UserIntent.CodeFix || turnIntent == UserIntent.CrawlerOrCoding))
 					{
-						string kbBlock = knowledgeBase.BuildRagContextBlock(ragQuery, ragTopK, ragBudget);
-						if (!string.IsNullOrWhiteSpace(kbBlock))
+						if (effectivePrompt.Length + activeRepoMap.Length + 400 < budget)
 						{
-							effectivePrompt = kbBlock + "\r\n\r\n" + effectivePrompt;
+							effectivePrompt = activeRepoMap + "\r\n\r\n" + effectivePrompt;
+						}
+					}
+					if (knowledgeBase != null && knowledgeBase.ChunkCount > 0)
+					{
+						string ragQuery = !string.IsNullOrWhiteSpace(lastUserInput) ? lastUserInput : effectivePrompt.Substring(0, Math.Min(240, effectivePrompt.Length));
+						int ragCap = llama.IsCpuMode ? 1800 : 4200;
+						int ragTopK = llama.IsCpuMode ? 3 : 5;
+						int ragBudget = Math.Min(ragCap, Math.Max(0, budget - effectivePrompt.Length - 400));
+						if (ragBudget > 500)
+						{
+							string kbBlock = knowledgeBase.BuildRagContextBlock(ragQuery, ragTopK, ragBudget);
+							if (!string.IsNullOrWhiteSpace(kbBlock))
+							{
+								effectivePrompt = kbBlock + "\r\n\r\n" + effectivePrompt;
+							}
 						}
 					}
 				}
+				IEnumerable<StoredMessage> historyForTurn = diagnosticOnly
+					? Enumerable.Empty<StoredMessage>()
+					: conversation.Messages.Take(conversation.Messages.Count - 2);
 				List<Dictionary<string, object>> messagesPayload = PromptComposer.BuildMessages(
-					conversation.Messages.Take(conversation.Messages.Count - 2),
+					historyForTurn,
 					effectivePrompt,
 					budget,
 					conversationSystemPrompt);
@@ -2351,7 +2363,7 @@ namespace AiDesk
 					}));
 					return allowed;
 				};
-				for (int toolRound = 1; toolRound <= 4; toolRound++)
+				for (int toolRound = 1; !diagnosticOnly && toolRound <= 4; toolRound++)
 				{
 					bool hasToolTag = answer.IndexOf("<tool_call>", StringComparison.OrdinalIgnoreCase) >= 0;
 					if (!hasToolTag)
@@ -2389,7 +2401,7 @@ namespace AiDesk
 				List<string> generatedOfficeFiles = new List<string>();
 				List<string> actionErrors = new List<string>();
 				string processedAnswer = answer;
-				bool canRunDownstreamActions = !blockedIncompleteActions && ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) && HasCompleteActionBlocks(answer);
+				bool canRunDownstreamActions = !diagnosticOnly && !blockedIncompleteActions && ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) && HasCompleteActionBlocks(answer);
 				if (canRunDownstreamActions)
 				{
 					processedAnswer = OfficeSuite.ProcessModelResponseActionsDetailed(root, answer, lastTurnAttachmentPaths, out generatedOfficeFiles, out actionErrors);
@@ -2431,8 +2443,8 @@ namespace AiDesk
 				{
 					blockedIncompleteActions = true;
 				}
-				// C1: 代码生成 / 局部 Diff 补丁 + 本地沙箱自愈验证闭环（纯 CPU 限 1 轮防慢，GPU 最多 3 轮）
-				if (!blockedIncompleteActions && ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) && HasCompleteActionBlocks(processedAnswer))
+				// C1: 代码生成 / 局部 Diff 补丁 + 本地沙箱自愈验证闭环（诊断专用模式禁止自动改文件）
+				if (!diagnosticOnly && !blockedIncompleteActions && ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) && HasCompleteActionBlocks(processedAnswer))
 				{
 					CodeActionOutcome codeOutcome = CodeAgent.ProcessModelCodeActions(root, processedAnswer, lastTurnAttachmentPaths);
 					processedAnswer = codeOutcome.CleanedResponse;
@@ -2616,35 +2628,146 @@ namespace AiDesk
 			return true;
 		}
 
+		internal static string BuildIsolatedPreviewDiagnosticPrompt(PreviewFixRequest req)
+		{
+			if (req == null) return "";
+			StringBuilder sb = new StringBuilder();
+			sb.AppendLine("以下代码在本地预览运行报错，请仅基于下方失败代码快照与错误摘要分析出错原因并给出修复建议（不执行任何文件修改或工具调用）：");
+			sb.AppendLine();
+			sb.Append("```").AppendLine(string.IsNullOrWhiteSpace(req.Language) ? "" : req.Language);
+			sb.AppendLine((req.FailedCode ?? "").TrimEnd());
+			sb.AppendLine("```");
+			sb.AppendLine();
+			sb.AppendLine("错误摘要：");
+			sb.AppendLine("```text");
+			sb.AppendLine((req.ErrorExcerpt ?? req.Summary ?? "").Trim());
+			sb.AppendLine("```");
+			return sb.ToString();
+		}
+
+		private bool TryAcquirePreviewRunSlot(long runId)
+		{
+			if (runId <= 0) return false;
+			return Interlocked.CompareExchange(ref activePreviewRunId, runId, 0) == 0;
+		}
+
+		private void ReleasePreviewRunSlot(long runId)
+		{
+			if (runId <= 0) return;
+			Interlocked.CompareExchange(ref activePreviewRunId, 0, runId);
+		}
+
 		private void OnRunCodePreviewRequested(string language, string code)
 		{
 			if (IsDisposed || string.IsNullOrWhiteSpace(code))
 			{
 				return;
 			}
-			CodePreviewForm previewForm = new CodePreviewForm(root, language, code, delegate(string fixPrompt)
-			{
-				if (IsDisposed || string.IsNullOrWhiteSpace(fixPrompt))
-				{
-					return;
-				}
-				BeginInvoke(new Action(async delegate
-				{
-					if (IsDisposed) return;
-					input.Text = fixPrompt;
-					input.Focus();
-					input.SelectionStart = input.TextLength;
-					if (!busy)
-					{
-						await SendAsync();
-					}
-					else
-					{
-						SetStatus("报错内容已填入输入框，待当前回答结束后可发送修复");
-					}
-				}));
-			});
+			string sourceSessionId = (conversation != null) ? (conversation.Id ?? "") : "";
+			bool policyAllowsRun = !string.Equals(Environment.GetEnvironmentVariable("AIDESK_PREVIEW_READONLY"), "1", StringComparison.Ordinal);
+			CodePreviewForm previewForm = new CodePreviewForm(
+				root,
+				language,
+				code,
+				sourceSessionId,
+				HandlePreviewFixRequestAsync,
+				TryAcquirePreviewRunSlot,
+				ReleasePreviewRunSlot,
+				policyAllowsRun);
 			previewForm.Show(this);
+		}
+
+		private async Task<bool> HandlePreviewFixRequestAsync(PreviewFixRequest req)
+		{
+			if (IsDisposed || req == null)
+			{
+				return false;
+			}
+			string diagPrompt = BuildIsolatedPreviewDiagnosticPrompt(req);
+			if (busy)
+			{
+				DialogResult drBusy = MessageBox.Show(
+					this,
+					"主窗口当前正在生成回答，为避免覆盖草稿或干扰当前任务，未自动提交。\r\n\r\n是否将本次失败代码与错误摘要复制到剪贴板？",
+					"主窗口忙碌",
+					MessageBoxButtons.YesNo,
+					MessageBoxIcon.Information);
+				if (drBusy == DialogResult.Yes)
+				{
+					try { Clipboard.SetText(diagPrompt); SetStatus("已复制诊断信息到剪贴板"); } catch { }
+				}
+				return false;
+			}
+
+			bool switchedSession = conversation == null || !string.Equals(conversation.Id ?? "", req.SourceConversationId ?? "", StringComparison.Ordinal);
+			bool hasDraftOrAttachments = !string.IsNullOrWhiteSpace(input.Text) || attachments.Count > 0;
+
+			if (switchedSession)
+			{
+				List<StoredConversation> allSessions = ConversationStore.ListSessions(root);
+				StoredConversation srcSession = allSessions.Find(delegate(StoredConversation s)
+				{
+					return string.Equals(s.Id, req.SourceConversationId, StringComparison.Ordinal);
+				});
+				if (srcSession == null)
+				{
+					DialogResult drMissing = MessageBox.Show(
+						this,
+						"原来源会话已不存在，为保护当前会话草稿与附件，不自动发送到当前会话。\r\n\r\n是否将本次诊断信息复制到剪贴板？",
+						"来源会话已变更",
+						MessageBoxButtons.YesNo,
+						MessageBoxIcon.Warning);
+					if (drMissing == DialogResult.Yes)
+					{
+						try { Clipboard.SetText(diagPrompt); SetStatus("已复制诊断信息到剪贴板"); } catch { }
+					}
+					return false;
+				}
+
+				DialogResult drSwitch = MessageBox.Show(
+					this,
+					"你已切换到其他会话，为避免污染当前会话的草稿或附件，是否切回原来源会话并仅提交本次失败快照进行 AI 分析？\r\n\r\n点击“否”仅复制诊断信息到剪贴板。",
+					"确认提交目标会话",
+					MessageBoxButtons.YesNoCancel,
+					MessageBoxIcon.Question);
+				if (drSwitch == DialogResult.Cancel)
+				{
+					return false;
+				}
+				if (drSwitch == DialogResult.No)
+				{
+					try { Clipboard.SetText(diagPrompt); SetStatus("已复制诊断信息到剪贴板"); } catch { }
+					return false;
+				}
+				conversation = srcSession;
+				RenderCurrentConversation();
+				RefreshSessionSelector(conversation.Id, allSessions);
+			}
+
+			string confirmMsg = "即将向当前来源会话提交只读诊断请求（不会覆盖输入框草稿，也不会附带无关文件/项目上下文）：\r\n\r\n" +
+				(req.CodeModifiedAfterFail ? "[提示] 编辑器代码已在报错后被修改，本次将发送报错当时的失败代码快照。\r\n\r\n" : "") +
+				(hasDraftOrAttachments ? "[提示] 检测到当前输入框有草稿或待发送附件，本次提交将原样保留它们。\r\n\r\n" : "") +
+				"错误摘要预览：\r\n" + (req.ErrorExcerpt.Length > 360 ? req.ErrorExcerpt.Substring(0, 360) + "..." : req.ErrorExcerpt);
+			DialogResult confirm = MessageBox.Show(this, confirmMsg, "确认请本地 AI 分析报错", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+			if (confirm != DialogResult.Yes)
+			{
+				return false;
+			}
+
+			StoredMessage userMessage = new StoredMessage
+			{
+				Role = "user",
+				Content = diagPrompt,
+				Attachment = "",
+				AttachmentType = "preview_diagnose_only"
+			};
+			conversation.Messages.Add(userMessage);
+			RemoveEmptyStateIfPresent();
+			AddBubble(userMessage);
+			autoFollowScroll = true;
+			ScrollToBottom();
+			await RunModelTurnAsync(diagPrompt, false, userMessage, null, true);
+			return true;
 		}
 
 		private ChatMessageView AddStreamingBubble()

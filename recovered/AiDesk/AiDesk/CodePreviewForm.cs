@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,34 +12,106 @@ using System.Windows.Forms;
 namespace AiDesk
 {
 	/// <summary>
-	/// 内置多语言代码效果预览窗（v4.3.1）：
-	/// - 全面高 DPI 自适应排版（TextRenderer 动态测宽 + dpiScale），杜绝任何按钮裁切或重叠；
-	/// - 支持实时交互式控制台输入（运行中敲内容按回车实时喂给 Console.ReadLine / input() / Scanner）；
-	/// - 左侧支持在线微调代码重新运行，右侧自动切换控制台输出 / Python 图表 / HTML 网页渲染；
-	/// - 报错支持一键发回主窗让 AI 修复；关闭即彻底回收进程树与沙箱目录。
+	/// 跟踪 Windows IME 组合态的输入框，防止中文输入法按回车选词时误发送交互输入。
+	/// </summary>
+	internal sealed class ImeSafeTextBox : TextBox
+	{
+		private const int WM_IME_STARTCOMPOSITION = 0x010D;
+		private const int WM_IME_ENDCOMPOSITION = 0x010E;
+		private const int WM_IME_COMPOSITION = 0x010F;
+
+		public bool IsImeComposing { get; private set; }
+
+		protected override void WndProc(ref Message m)
+		{
+			if (m.Msg == WM_IME_STARTCOMPOSITION)
+			{
+				IsImeComposing = true;
+			}
+			else if (m.Msg == WM_IME_ENDCOMPOSITION)
+			{
+				IsImeComposing = false;
+			}
+			base.WndProc(ref m);
+		}
+	}
+
+	/// <summary>
+	/// 内置多语言代码效果预览窗（v4.4.0）：
+	/// - 分离“查看源码”与“允许运行”：打开窗口不自动执行任何代码或网页；
+	/// - 显式语言切换、显式输入模式（无需输入 / 预置后 EOF / 逐行交互）、独立 EOF 与停止按钮；
+	/// - 运行中 50ms 批量节流刷屏 + 智能跟随滚动（上滚看旧日志时不抢滚动条）+ IME 防回车误发；
+	/// - 失败快照绑定（改代码后不把旧报错配给新代码），请 AI 分析时经主窗确认并隔离草稿/附件；
+	/// - 小屏高缩放（1366x768 @ 175%）工作区钳位、工具栏双行自动折行、极窄宽自动切单栏页签。
 	/// </summary>
 	internal sealed class CodePreviewForm : Form
 	{
+		private const int MaxPendingConsoleChars = 128 * 1024;
+		private const long MaxDecodedImagePixels = 8000000L;
+
+		[DllImport("user32.dll")]
+		private static extern int GetScrollPos(IntPtr hWnd, int nBar);
+		[DllImport("user32.dll")]
+		private static extern bool GetScrollRange(IntPtr hWnd, int nBar, out int lpMinPos, out int lpMaxPos);
+		private const int SB_VERT = 1;
+
+		private sealed class ConsoleChunk
+		{
+			public long RunId;
+			public string Text;
+			public bool IsError;
+			public Color OverrideColor;
+		}
+
 		private readonly string appRoot;
 		private readonly string rawLanguage;
-		private readonly Action<string> onSendFixToAi;
+		private readonly string sourceConversationId;
+		private readonly Func<PreviewFixRequest, Task<bool>> onRequestAiFix;
+		private readonly Func<long, bool> tryAcquireRunSlot;
+		private readonly Action<long> releaseRunSlot;
+		private readonly bool policyAllowsRun;
 		private readonly CodePreviewRunner runner;
 
 		private float dpiScale = 1f;
 		private CancellationTokenSource runCts;
 		private bool isRunning;
+		private bool isStopping;
+		private long activeRunId;
+		private long heldSlotRunId;
 		private CodePreviewResult lastResult;
+		private string failedCodeSnapshot;
+		private long failedRunId;
+		private bool codeModifiedAfterFail;
+		private string authorizedRiskSnapshotKey;
+		private string expectedHtmlUri;
+		private long expectedWebRunId;
+
 		private List<string> previewImages = new List<string>();
 		private int currentImageIndex;
 		private Image currentBitmap;
 
+		private readonly object consoleQueueLock = new object();
+		private readonly Queue<ConsoleChunk> consoleQueue = new Queue<ConsoleChunk>();
+		private int queuedConsoleChars;
+		private bool firstChunkFlushedForRun;
+		private readonly System.Windows.Forms.Timer consoleFlushTimer = new System.Windows.Forms.Timer { Interval = 50 };
+
 		private Panel topBar;
-		private Label langBadge;
+		private ComboBox langCombo;
+		private ComboBox inputModeCombo;
 		private Button runButton;
 		private Button stopButton;
+		private Button copyCodeButton;
 		private Button openBrowserButton;
 		private Button fixWithAiButton;
 		private Label statusLabel;
+
+		private Panel mainBodyHost;
+		private SplitContainer split;
+		private TabControl narrowTabs;
+		private TabPage narrowCodePage;
+		private TabPage narrowOutputPage;
+		private bool isNarrowLayout;
 
 		private TextBox codeEditor;
 		private TabControl outputTabs;
@@ -48,20 +121,41 @@ namespace AiDesk
 		private WebBrowser webBrowser;
 		private Panel imagePanel;
 		private PictureBox pictureBox;
+		private Label imageErrorLabel;
 		private Panel imageNavBar;
 		private Button prevImgBtn;
 		private Button nextImgBtn;
 		private Label imgIndexLabel;
 
+		private Panel stdinPanel;
 		private Label stdinTitle;
-		private TextBox stdinBox;
+		private Panel inputRow;
+		private ImeSafeTextBox stdinBox;
 		private Button sendStdinButton;
+		private Button eofStdinButton;
 
-		public CodePreviewForm(string appRoot, string language, string code, Action<string> onSendFixToAi)
+		private bool suppressComboEvents;
+
+		internal int RunInvocationCountForTest { get; private set; }
+		internal int WebNavigationCountForTest { get; private set; }
+
+		public CodePreviewForm(
+			string appRoot,
+			string language,
+			string code,
+			string sourceConversationId,
+			Func<PreviewFixRequest, Task<bool>> onRequestAiFix,
+			Func<long, bool> tryAcquireRunSlot,
+			Action<long> releaseRunSlot,
+			bool policyAllowsRun)
 		{
 			this.appRoot = appRoot ?? "";
 			this.rawLanguage = language ?? "";
-			this.onSendFixToAi = onSendFixToAi;
+			this.sourceConversationId = sourceConversationId ?? "";
+			this.onRequestAiFix = onRequestAiFix;
+			this.tryAcquireRunSlot = tryAcquireRunSlot;
+			this.releaseRunSlot = releaseRunSlot;
+			this.policyAllowsRun = policyAllowsRun;
 			this.runner = new CodePreviewRunner(this.appRoot);
 
 			using (Graphics g = CreateGraphics())
@@ -69,29 +163,47 @@ namespace AiDesk
 				dpiScale = Math.Max(1f, g.DpiX / 96f);
 			}
 
-			PreviewLanguage lang = CodePreviewRunner.NormalizeLanguage(rawLanguage, code);
-			PreviewRenderKind kind = CodePreviewRunner.DetectRenderKind(lang, code);
+			PreviewLanguage initialLang = CodePreviewRunner.NormalizeLanguage(rawLanguage, code);
+			PreviewRenderKind initialKind = CodePreviewRunner.DetectRenderKind(initialLang, code);
+			PreviewInputMode initialInputMode = CodePreviewRunner.RecommendInputMode(initialLang, initialKind, code);
 
-			Text = "代码效果预览 - " + CodePreviewRunner.GetLanguageDisplayName(lang, kind);
-			Size = new Size(S(1040), S(680));
-			MinimumSize = new Size(S(760), S(500));
+			Text = "代码效果预览 - " + CodePreviewRunner.GetLanguageDisplayName(initialLang, initialKind);
 			StartPosition = FormStartPosition.CenterParent;
 			BackColor = Color.FromArgb(245, 247, 249);
 			Font = new Font("Microsoft YaHei UI", 9f);
+			KeyPreview = true;
 
-			BuildUi(lang, kind, code ?? "");
+			ApplyScreenClampedBounds();
+			BuildUi(initialLang, initialInputMode, code ?? "");
 			LayoutTopBar();
+			UpdateResponsiveBodyLayout();
+			RefreshCapabilityUi();
+
+			consoleFlushTimer.Tick += delegate { FlushConsoleQueue(); };
+			consoleFlushTimer.Start();
+
+			Resize += delegate
+			{
+				LayoutTopBar();
+				UpdateResponsiveBodyLayout();
+			};
 
 			FormClosing += delegate
 			{
+				consoleFlushTimer.Stop();
 				CancelActiveRun();
+				ReleaseRunSlotIfHeld();
 				DisposeCurrentBitmap();
 				runner.Dispose();
 			};
-			Shown += async delegate
+
+			Shown += delegate
 			{
+				ApplyScreenClampedBounds();
 				LayoutTopBar();
-				await RunPreviewAsync();
+				UpdateResponsiveBodyLayout();
+				RefreshCapabilityUi();
+				// A: 打开预览仅展示源码与本机能力，绝不自动启动编译器、解释器或活动网页
 			};
 		}
 
@@ -100,92 +212,171 @@ namespace AiDesk
 			return (int)Math.Round(px * dpiScale);
 		}
 
-		private void BuildUi(PreviewLanguage lang, PreviewRenderKind kind, string initialCode)
+		private void ApplyScreenClampedBounds()
+		{
+			Rectangle wa = Screen.FromControl(this).WorkingArea;
+			int minW = Math.Min(S(500), Math.Max(360, wa.Width - 32));
+			int minH = Math.Min(S(380), Math.Max(300, wa.Height - 32));
+			MinimumSize = new Size(minW, minH);
+
+			int prefW = Math.Min(S(1020), Math.Max(minW, wa.Width - 48));
+			int prefH = Math.Min(S(660), Math.Max(minH, wa.Height - 48));
+			if (Width < minW || Width > wa.Width || Height < minH || Height > wa.Height || !IsHandleCreated)
+			{
+				Size = new Size(prefW, prefH);
+			}
+		}
+
+		private void BuildUi(PreviewLanguage initialLang, PreviewInputMode initialInputMode, string initialCode)
 		{
 			Font uiBtnFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
 			Font uiPlainFont = new Font("Microsoft YaHei UI", 9f);
-			int btnH = Math.Max(S(30), TextRenderer.MeasureText("运行预览", uiBtnFont).Height + S(12));
-			int topH = btnH + S(16);
+			int btnH = Math.Max(S(28), TextRenderer.MeasureText("运行", uiBtnFont).Height + S(10));
 
 			topBar = new Panel
 			{
 				Dock = DockStyle.Top,
-				Height = topH,
+				Height = btnH + S(16),
 				BackColor = Color.White
 			};
 
-			langBadge = new Label
+			langCombo = new ComboBox
 			{
-				Text = CodePreviewRunner.GetLanguageDisplayName(lang, kind),
-				AutoSize = true,
-				Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
-				ForeColor = Color.FromArgb(15, 118, 110)
+				DropDownStyle = ComboBoxStyle.DropDownList,
+				Font = uiPlainFont,
+				Width = S(112),
+				TabIndex = 0
+			};
+			langCombo.Items.AddRange(new object[] { "Python", "C#", "Java", "HTML/SVG", "C++", "C", "仅查看源码" });
+			SelectLanguageCombo(initialLang);
+			langCombo.SelectedIndexChanged += delegate
+			{
+				if (suppressComboEvents) return;
+				authorizedRiskSnapshotKey = null;
+				RefreshCapabilityUi();
+				UpdateInputPanelVisibility();
+				LayoutTopBar();
 			};
 
-			runButton = MakeAutoBtn("▶ 运行预览", btnH, uiBtnFont, Color.FromArgb(15, 118, 110), Color.White, async delegate { await RunPreviewAsync(); });
+			inputModeCombo = new ComboBox
+			{
+				DropDownStyle = ComboBoxStyle.DropDownList,
+				Font = uiPlainFont,
+				Width = S(108),
+				TabIndex = 1
+			};
+			inputModeCombo.Items.AddRange(new object[] { "无需输入", "预置输入", "逐行交互" });
+			SelectInputModeCombo(initialInputMode);
+			inputModeCombo.SelectedIndexChanged += delegate
+			{
+				if (suppressComboEvents) return;
+				authorizedRiskSnapshotKey = null;
+				UpdateInputPanelVisibility();
+			};
+
+			runButton = MakeAutoBtn("▶ 运行", btnH, uiBtnFont, Color.FromArgb(15, 118, 110), Color.White, async delegate { await RunPreviewAsync(); });
+			runButton.TabIndex = 2;
+
 			stopButton = MakeAutoBtn("■ 停止", btnH, uiBtnFont, Color.FromArgb(220, 38, 38), Color.White, delegate { CancelActiveRun(); });
 			stopButton.Enabled = false;
+			stopButton.TabIndex = 3;
 
-			openBrowserButton = MakeAutoBtn("默认浏览器打开", btnH, uiPlainFont, Color.White, Color.FromArgb(40, 50, 55), delegate
+			copyCodeButton = MakeAutoBtn("复制源码", btnH, uiPlainFont, Color.White, Color.FromArgb(40, 50, 55), delegate
 			{
-				if (lastResult != null && !string.IsNullOrEmpty(lastResult.HtmlFilePath) && File.Exists(lastResult.HtmlFilePath))
+				try
 				{
-					try { Process.Start(new ProcessStartInfo(lastResult.HtmlFilePath) { UseShellExecute = true }); } catch { }
+					Clipboard.SetText(codeEditor.Text ?? "");
+					SetStatusText("已复制预览代码到剪贴板");
+				}
+				catch
+				{
 				}
 			});
-			openBrowserButton.Visible = (lang == PreviewLanguage.Html);
+			copyCodeButton.TabIndex = 4;
 
-			fixWithAiButton = MakeAutoBtn("报错发给 AI 修复", btnH, uiBtnFont, Color.FromArgb(234, 88, 12), Color.White, OnFixWithAiClicked);
+			openBrowserButton = MakeAutoBtn("外部浏览器", btnH, uiPlainFont, Color.White, Color.FromArgb(40, 50, 55), delegate
+			{
+				if (!policyAllowsRun)
+				{
+					SetStatusText("只读策略下已禁止外部浏览器打开");
+					return;
+				}
+				if (lastResult != null && !string.IsNullOrEmpty(lastResult.HtmlFilePath) && File.Exists(lastResult.HtmlFilePath))
+				{
+					try
+					{
+						Process.Start(new ProcessStartInfo(lastResult.HtmlFilePath) { UseShellExecute = true });
+						SetStatusText("已在外部浏览器打开（外部页面需手动关闭）");
+					}
+					catch (Exception ex)
+					{
+						SetStatusText("外部打开失败：" + ex.Message);
+					}
+				}
+			});
+			openBrowserButton.Visible = (initialLang == PreviewLanguage.Html && policyAllowsRun);
+			openBrowserButton.TabIndex = 5;
+
+			fixWithAiButton = MakeAutoBtn("请 AI 分析", btnH, uiBtnFont, Color.FromArgb(234, 88, 12), Color.White, async delegate { await OnFixWithAiClickedAsync(); });
 			fixWithAiButton.Enabled = false;
-			fixWithAiButton.Visible = (onSendFixToAi != null);
+			fixWithAiButton.Visible = (onRequestAiFix != null);
+			fixWithAiButton.TabIndex = 6;
 
 			statusLabel = new Label
 			{
-				Text = "准备运行...",
+				Text = "仅查看源码 · 点击“运行”后执行",
 				AutoSize = false,
 				Height = btnH,
-				TextAlign = ContentAlignment.MiddleRight,
+				TextAlign = ContentAlignment.MiddleLeft,
 				AutoEllipsis = true,
-				ForeColor = Color.FromArgb(90, 102, 110),
+				ForeColor = Color.FromArgb(75, 88, 96),
 				Font = uiPlainFont
 			};
 
-			topBar.Controls.Add(langBadge);
+			topBar.Controls.Add(langCombo);
+			topBar.Controls.Add(inputModeCombo);
 			topBar.Controls.Add(runButton);
 			topBar.Controls.Add(stopButton);
+			topBar.Controls.Add(copyCodeButton);
 			topBar.Controls.Add(openBrowserButton);
 			topBar.Controls.Add(fixWithAiButton);
 			topBar.Controls.Add(statusLabel);
-			topBar.Resize += delegate { LayoutTopBar(); };
 
-			// 底部实时交互终端输入区 (stdin)
-			int labelH = Math.Max(S(22), TextRenderer.MeasureText("交互输入", uiPlainFont).Height + S(4));
-			int inputRowH = Math.Max(S(34), TextRenderer.MeasureText("发送输入", uiBtnFont).Height + S(12));
-			Panel stdinPanel = new Panel
+			// 底部输入区：根据 InputMode 动态切换隐藏 / 预置多行 / 逐行交互
+			int labelH = Math.Max(S(20), TextRenderer.MeasureText("输入", uiPlainFont).Height + S(4));
+			int inputRowH = Math.Max(S(32), TextRenderer.MeasureText("发送", uiBtnFont).Height + S(10));
+			stdinPanel = new Panel
 			{
 				Dock = DockStyle.Bottom,
-				Height = labelH + inputRowH + S(18),
+				Height = labelH + inputRowH + S(16),
 				BackColor = Color.White,
-				Padding = new Padding(S(12), S(6), S(12), S(10))
+				Padding = new Padding(S(12), S(6), S(12), S(8))
 			};
 			stdinTitle = new Label
 			{
-				Text = "交互终端输入（运行中输入内容按回车实时发送给程序；未运行时填完点“运行预览”）：",
+				Text = "逐行交互输入（程序运行时按回车发送一行，支持发送空行；点“结束输入”发送 EOF）：",
 				Dock = DockStyle.Top,
 				Height = labelH,
 				AutoEllipsis = true,
 				ForeColor = Color.FromArgb(75, 88, 96),
 				Font = new Font("Microsoft YaHei UI", 8.5f)
 			};
-			Panel inputRow = new Panel
+			inputRow = new Panel
 			{
 				Dock = DockStyle.Fill,
 				Padding = new Padding(0, S(4), 0, 0)
 			};
-			sendStdinButton = MakeAutoBtn("发送输入 ↵", inputRowH - S(4), uiBtnFont, Color.FromArgb(37, 99, 235), Color.White, delegate { SubmitInteractiveStdin(); });
+			eofStdinButton = MakeAutoBtn("结束输入 (EOF)", inputRowH - S(4), uiPlainFont, Color.White, Color.FromArgb(55, 65, 81), delegate { OnSendEofClicked(); });
+			eofStdinButton.Dock = DockStyle.Right;
+			eofStdinButton.Enabled = false;
+			Panel eofGap = new Panel { Dock = DockStyle.Right, Width = S(6), BackColor = Color.Transparent };
+
+			sendStdinButton = MakeAutoBtn("发送 ↵", inputRowH - S(4), uiBtnFont, Color.FromArgb(37, 99, 235), Color.White, delegate { SubmitInteractiveStdin(); });
 			sendStdinButton.Dock = DockStyle.Right;
-			Panel inputGap = new Panel { Dock = DockStyle.Right, Width = S(8), BackColor = Color.Transparent };
-			stdinBox = new TextBox
+			sendStdinButton.Enabled = false;
+			Panel sendGap = new Panel { Dock = DockStyle.Right, Width = S(6), BackColor = Color.Transparent };
+
+			stdinBox = new ImeSafeTextBox
 			{
 				Dock = DockStyle.Fill,
 				Font = new Font("Consolas", 10f),
@@ -193,27 +384,47 @@ namespace AiDesk
 			};
 			stdinBox.KeyDown += delegate(object sender, KeyEventArgs e)
 			{
-				if (e.KeyCode == Keys.Enter)
+				if (e.KeyCode == Keys.Enter && GetSelectedInputMode() == PreviewInputMode.InteractiveLine)
 				{
+					if (stdinBox.IsImeComposing) return;
 					e.SuppressKeyPress = true;
 					SubmitInteractiveStdin();
 				}
 			};
 			inputRow.Controls.Add(stdinBox);
-			inputRow.Controls.Add(inputGap);
+			inputRow.Controls.Add(sendGap);
 			inputRow.Controls.Add(sendStdinButton);
+			inputRow.Controls.Add(eofGap);
+			inputRow.Controls.Add(eofStdinButton);
 
 			stdinPanel.Controls.Add(inputRow);
 			stdinPanel.Controls.Add(stdinTitle);
 
-			// 中部左右分栏：左代码编辑，右效果预览
-			SplitContainer split = new SplitContainer
+			// 主体容器：宽屏双栏，窄屏自动切单栏页签
+			mainBodyHost = new Panel
+			{
+				Dock = DockStyle.Fill,
+				BackColor = Color.FromArgb(228, 234, 238)
+			};
+
+			split = new SplitContainer
 			{
 				Dock = DockStyle.Fill,
 				Orientation = Orientation.Vertical,
 				SplitterWidth = S(6),
 				BackColor = Color.FromArgb(228, 234, 238)
 			};
+
+			narrowTabs = new TabControl
+			{
+				Dock = DockStyle.Fill,
+				Visible = false,
+				Font = uiPlainFont
+			};
+			narrowCodePage = new TabPage("代码编辑");
+			narrowOutputPage = new TabPage("运行结果");
+			narrowTabs.TabPages.Add(narrowCodePage);
+			narrowTabs.TabPages.Add(narrowOutputPage);
 
 			codeEditor = new TextBox
 			{
@@ -229,12 +440,20 @@ namespace AiDesk
 				BorderStyle = BorderStyle.None,
 				Text = initialCode.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n")
 			};
-			split.Panel1.Controls.Add(codeEditor);
+			codeEditor.TextChanged += delegate
+			{
+				authorizedRiskSnapshotKey = null;
+				if (failedRunId > 0 && !codeModifiedAfterFail)
+				{
+					codeModifiedAfterFail = true;
+					SetStatusText("代码已修改（上次报错基于旧版快照，可重跑验证）");
+				}
+			};
 
 			outputTabs = new TabControl
 			{
 				Dock = DockStyle.Fill,
-				Font = new Font("Microsoft YaHei UI", 9f)
+				Font = uiPlainFont
 			};
 			consoleTab = new TabPage("控制台输出");
 			visualTab = new TabPage("图形 / 网页预览");
@@ -259,6 +478,34 @@ namespace AiDesk
 				ScriptErrorsSuppressed = true,
 				Visible = false
 			};
+			webBrowser.NewWindow += delegate(object sender, System.ComponentModel.CancelEventArgs e)
+			{
+				e.Cancel = true;
+			};
+			webBrowser.Navigating += delegate(object sender, WebBrowserNavigatingEventArgs e)
+			{
+				string targetUrl = e.Url != null ? e.Url.AbsoluteUri : "";
+				if (string.Equals(targetUrl, "about:blank", StringComparison.OrdinalIgnoreCase))
+				{
+					return;
+				}
+				if (!policyAllowsRun || string.IsNullOrEmpty(expectedHtmlUri) ||
+					!string.Equals(targetUrl, expectedHtmlUri, StringComparison.OrdinalIgnoreCase))
+				{
+					e.Cancel = true;
+					SetStatusText("已拦截范围外的页面跳转：" + targetUrl);
+				}
+			};
+			webBrowser.DocumentCompleted += delegate(object sender, WebBrowserDocumentCompletedEventArgs e)
+			{
+				if (IsDisposed || expectedWebRunId != activeRunId) return;
+				string completedUrl = e.Url != null ? e.Url.AbsoluteUri : "";
+				if (!string.IsNullOrEmpty(expectedHtmlUri) &&
+					string.Equals(completedUrl, expectedHtmlUri, StringComparison.OrdinalIgnoreCase))
+				{
+					SetStatusText("网页顶层文档已载入（交互与脚本效果以页面实测为准）");
+				}
+			};
 
 			imagePanel = new Panel
 			{
@@ -279,7 +526,7 @@ namespace AiDesk
 			{
 				Text = "1 / 1",
 				Location = new Point(prevImgBtn.Right + S(6), S(5)),
-				Width = S(64),
+				Width = S(68),
 				Height = btnH,
 				TextAlign = ContentAlignment.MiddleCenter
 			};
@@ -289,6 +536,17 @@ namespace AiDesk
 			imageNavBar.Controls.Add(imgIndexLabel);
 			imageNavBar.Controls.Add(nextImgBtn);
 
+			imageErrorLabel = new Label
+			{
+				Dock = DockStyle.Top,
+				Height = S(28),
+				Visible = false,
+				ForeColor = Color.FromArgb(185, 28, 28),
+				BackColor = Color.FromArgb(254, 242, 242),
+				TextAlign = ContentAlignment.MiddleLeft,
+				Padding = new Padding(S(8), 0, S(8), 0)
+			};
+
 			pictureBox = new PictureBox
 			{
 				Dock = DockStyle.Fill,
@@ -296,6 +554,7 @@ namespace AiDesk
 				BackColor = Color.White
 			};
 			imagePanel.Controls.Add(pictureBox);
+			imagePanel.Controls.Add(imageErrorLabel);
 			imagePanel.Controls.Add(imageNavBar);
 
 			visualTab.Controls.Add(webBrowser);
@@ -303,59 +562,253 @@ namespace AiDesk
 
 			outputTabs.TabPages.Add(consoleTab);
 			outputTabs.TabPages.Add(visualTab);
+
+			split.Panel1.Controls.Add(codeEditor);
 			split.Panel2.Controls.Add(outputTabs);
 
-			Controls.Add(split);
+			mainBodyHost.Controls.Add(split);
+			mainBodyHost.Controls.Add(narrowTabs);
+
+			Controls.Add(mainBodyHost);
 			Controls.Add(stdinPanel);
 			Controls.Add(topBar);
 
-			Shown += delegate
+			UpdateInputPanelVisibility();
+		}
+
+		private void UpdateResponsiveBodyLayout()
+		{
+			if (mainBodyHost == null || split == null || narrowTabs == null) return;
+			bool shouldBeNarrow = ClientSize.Width < S(620);
+			if (shouldBeNarrow != isNarrowLayout)
+			{
+				isNarrowLayout = shouldBeNarrow;
+				if (isNarrowLayout)
+				{
+					split.Visible = false;
+					if (codeEditor.Parent != narrowCodePage) narrowCodePage.Controls.Add(codeEditor);
+					if (outputTabs.Parent != narrowOutputPage) narrowOutputPage.Controls.Add(outputTabs);
+					narrowTabs.Visible = true;
+				}
+				else
+				{
+					narrowTabs.Visible = false;
+					if (codeEditor.Parent != split.Panel1) split.Panel1.Controls.Add(codeEditor);
+					if (outputTabs.Parent != split.Panel2) split.Panel2.Controls.Add(outputTabs);
+					split.Visible = true;
+				}
+			}
+			if (!isNarrowLayout && split.Width > S(240))
 			{
 				try
 				{
-					split.SplitterDistance = Math.Max(S(280), ClientSize.Width / 2 - S(16));
+					int half = split.Width / 2;
+					int minPane = Math.Min(S(200), split.Width / 3);
+					split.SplitterDistance = Math.Max(minPane, Math.Min(split.Width - minPane, half));
 				}
 				catch
 				{
 				}
-			};
+			}
 		}
 
 		private void LayoutTopBar()
 		{
-			if (topBar == null || langBadge == null) return;
-			int yBtn = Math.Max(S(6), (topBar.ClientSize.Height - runButton.Height) / 2);
-			int yBadge = Math.Max(S(6), (topBar.ClientSize.Height - langBadge.Height) / 2);
-			int gap = S(8);
-			int x = S(12);
+			if (topBar == null || langCombo == null || runButton == null) return;
+			int padX = S(10);
+			int padY = S(7);
+			int gap = S(6);
+			int rowH = Math.Max(runButton.Height, langCombo.Height);
+			int maxRight = Math.Max(S(280), topBar.ClientSize.Width - padX);
 
-			langBadge.Location = new Point(x, yBadge);
-			x = langBadge.Right + S(14);
-
-			runButton.Location = new Point(x, yBtn);
-			x = runButton.Right + gap;
-
-			stopButton.Location = new Point(x, yBtn);
-			x = stopButton.Right + gap;
-
-			if (openBrowserButton.Visible)
+			// 第一行优先保留核心运行控制：语言、输入模式、运行、停止
+			int x = padX;
+			int y = padY;
+			Control[] controls = new Control[]
 			{
-				openBrowserButton.Location = new Point(x, yBtn);
-				x = openBrowserButton.Right + gap;
-			}
-			if (fixWithAiButton.Visible)
+				langCombo,
+				inputModeCombo,
+				runButton,
+				stopButton,
+				copyCodeButton,
+				openBrowserButton,
+				fixWithAiButton
+			};
+
+			for (int i = 0; i < controls.Length; i++)
 			{
-				fixWithAiButton.Location = new Point(x, yBtn);
-				x = fixWithAiButton.Right + gap;
+				Control c = controls[i];
+				if (c == null || !c.Visible) continue;
+				if (x > padX && x + c.Width > maxRight)
+				{
+					x = padX;
+					y += rowH + S(6);
+				}
+				int cy = y + Math.Max(0, (rowH - c.Height) / 2);
+				c.Location = new Point(x, cy);
+				x = c.Right + gap;
 			}
-			statusLabel.Location = new Point(x + S(4), yBtn);
-			statusLabel.Width = Math.Max(S(80), topBar.ClientSize.Width - statusLabel.Left - S(12));
+
+			// 状态标签：当前行剩余空间 >= 180px 则同行，否则单独折到下一行避免裁切
+			int remainW = maxRight - x;
+			if (remainW < S(180))
+			{
+				x = padX;
+				y += rowH + S(4);
+				statusLabel.Location = new Point(x, y);
+				statusLabel.Width = Math.Max(S(160), maxRight - x);
+				statusLabel.Height = S(22);
+			}
+			else
+			{
+				statusLabel.Location = new Point(x + S(4), y);
+				statusLabel.Width = Math.Max(S(120), remainW - S(4));
+				statusLabel.Height = rowH;
+			}
+
+			int desiredH = statusLabel.Bottom + padY;
+			if (topBar.Height != desiredH)
+			{
+				topBar.Height = desiredH;
+			}
+		}
+
+		private void UpdateInputPanelVisibility()
+		{
+			if (stdinPanel == null) return;
+			PreviewLanguage lang = GetSelectedLanguage();
+			PreviewInputMode mode = GetSelectedInputMode();
+			if (lang == PreviewLanguage.Unknown || lang == PreviewLanguage.Html || mode == PreviewInputMode.None)
+			{
+				stdinPanel.Visible = false;
+				return;
+			}
+
+			stdinPanel.Visible = true;
+			if (mode == PreviewInputMode.PresetThenEof)
+			{
+				stdinTitle.Text = "预置输入（运行前填写，支持多行和空行；程序启动后一次性写入并自动发送 EOF）：";
+				stdinBox.Multiline = true;
+				stdinBox.ScrollBars = ScrollBars.Vertical;
+				stdinBox.AcceptsReturn = true;
+				sendStdinButton.Visible = false;
+				eofStdinButton.Visible = false;
+				stdinPanel.Height = S(96);
+			}
+			else
+			{
+				stdinTitle.Text = "逐行交互输入（程序运行中输入内容按回车发送一行，空行有效；点“结束输入”发送 EOF）：";
+				stdinBox.Multiline = false;
+				stdinBox.ScrollBars = ScrollBars.None;
+				stdinBox.AcceptsReturn = false;
+				sendStdinButton.Visible = true;
+				eofStdinButton.Visible = true;
+				sendStdinButton.Enabled = isRunning && runner.IsInputStreamOpen;
+				eofStdinButton.Enabled = isRunning && runner.IsInputStreamOpen;
+				int labelH = Math.Max(S(20), stdinTitle.Height);
+				int rowH = Math.Max(S(32), sendStdinButton.Height + S(6));
+				stdinPanel.Height = labelH + rowH + S(16);
+			}
+		}
+
+		private void RefreshCapabilityUi()
+		{
+			PreviewLanguage lang = GetSelectedLanguage();
+			string code = codeEditor != null ? codeEditor.Text : "";
+			PreviewRenderKind kind = CodePreviewRunner.DetectRenderKind(lang, code);
+			Text = "代码效果预览 - " + CodePreviewRunner.GetLanguageDisplayName(lang, kind);
+
+			openBrowserButton.Visible = (lang == PreviewLanguage.Html && policyAllowsRun);
+			PreviewCapability cap = runner.ProbeCapability(lang, kind);
+
+			if (!policyAllowsRun)
+			{
+				runButton.Enabled = false;
+				SetStatusText("仅查看 · 当前策略不允许执行代码或活动网页");
+			}
+			else if (!cap.CanRun)
+			{
+				runButton.Enabled = false;
+				SetStatusText(cap.StatusSummary + (string.IsNullOrEmpty(cap.MissingRequirement) ? "" : ("（" + cap.MissingRequirement + "）")));
+			}
+			else
+			{
+				runButton.Enabled = !isRunning && !isStopping;
+				SetStatusText(cap.StatusSummary + " · 点击“运行”后执行");
+			}
+			LayoutTopBar();
+		}
+
+		private void SelectLanguageCombo(PreviewLanguage lang)
+		{
+			suppressComboEvents = true;
+			try
+			{
+				switch (lang)
+				{
+					case PreviewLanguage.Python: langCombo.SelectedIndex = 0; break;
+					case PreviewLanguage.CSharp: langCombo.SelectedIndex = 1; break;
+					case PreviewLanguage.Java: langCombo.SelectedIndex = 2; break;
+					case PreviewLanguage.Html: langCombo.SelectedIndex = 3; break;
+					case PreviewLanguage.Cpp: langCombo.SelectedIndex = 4; break;
+					case PreviewLanguage.C: langCombo.SelectedIndex = 5; break;
+					default: langCombo.SelectedIndex = 6; break;
+				}
+			}
+			finally
+			{
+				suppressComboEvents = false;
+			}
+		}
+
+		private PreviewLanguage GetSelectedLanguage()
+		{
+			if (langCombo == null) return PreviewLanguage.Unknown;
+			switch (langCombo.SelectedIndex)
+			{
+				case 0: return PreviewLanguage.Python;
+				case 1: return PreviewLanguage.CSharp;
+				case 2: return PreviewLanguage.Java;
+				case 3: return PreviewLanguage.Html;
+				case 4: return PreviewLanguage.Cpp;
+				case 5: return PreviewLanguage.C;
+				default: return PreviewLanguage.Unknown;
+			}
+		}
+
+		private void SelectInputModeCombo(PreviewInputMode mode)
+		{
+			suppressComboEvents = true;
+			try
+			{
+				switch (mode)
+				{
+					case PreviewInputMode.PresetThenEof: inputModeCombo.SelectedIndex = 1; break;
+					case PreviewInputMode.InteractiveLine: inputModeCombo.SelectedIndex = 2; break;
+					default: inputModeCombo.SelectedIndex = 0; break;
+				}
+			}
+			finally
+			{
+				suppressComboEvents = false;
+			}
+		}
+
+		private PreviewInputMode GetSelectedInputMode()
+		{
+			if (inputModeCombo == null) return PreviewInputMode.None;
+			switch (inputModeCombo.SelectedIndex)
+			{
+				case 1: return PreviewInputMode.PresetThenEof;
+				case 2: return PreviewInputMode.InteractiveLine;
+				default: return PreviewInputMode.None;
+			}
 		}
 
 		private Button MakeAutoBtn(string text, int height, Font font, Color bg, Color fg, EventHandler onClick)
 		{
 			Size sz = TextRenderer.MeasureText(text, font);
-			int w = Math.Max(S(68), sz.Width + S(24));
+			int w = Math.Max(S(64), sz.Width + S(20));
 			Button b = new Button
 			{
 				Text = text,
@@ -373,26 +826,69 @@ namespace AiDesk
 			return b;
 		}
 
+		private void SetStatusText(string text)
+		{
+			if (!IsDisposed && statusLabel != null)
+			{
+				statusLabel.Text = text ?? "";
+			}
+		}
+
 		private void SubmitInteractiveStdin()
 		{
-			string line = stdinBox.Text ?? "";
-			if (isRunning)
+			// A: 未运行时不得仅凭回车隐式启动程序
+			if (!isRunning || isStopping || GetSelectedInputMode() != PreviewInputMode.InteractiveLine)
 			{
-				if (runner.SendInputLine(line))
-				{
-					AppendConsoleText(line + "\r\n", false, Color.FromArgb(96, 211, 148));
-					stdinBox.Clear();
-					stdinBox.Focus();
-				}
+				return;
 			}
-			else if (!string.IsNullOrWhiteSpace(line))
+			string line = stdinBox.Text ?? "";
+			if (!runner.IsInputStreamOpen)
 			{
-				Task unused = RunPreviewAsync();
+				SetStatusText("当前程序输入通道未开放或已结束");
+				return;
+			}
+			if (runner.SendInputLine(line))
+			{
+				EnqueueConsoleChunk(activeRunId, line + "\r\n", false, Color.FromArgb(96, 211, 148));
+				stdinBox.Clear();
+				stdinBox.Focus();
+			}
+			else
+			{
+				SetStatusText("输入发送失败（程序可能已退出或关闭输入），已保留输入框内容");
+			}
+		}
+
+		private void OnSendEofClicked()
+		{
+			if (!isRunning || isStopping) return;
+			if (runner.CloseInputStream())
+			{
+				EnqueueConsoleChunk(activeRunId, "[已发送输入结束信号 EOF]\r\n", false, Color.FromArgb(148, 163, 184));
+				sendStdinButton.Enabled = false;
+				eofStdinButton.Enabled = false;
+				SetStatusText("已发送 EOF，等待程序结束...");
 			}
 		}
 
 		private void CancelActiveRun()
 		{
+			if (isStopping) return;
+			if (isRunning)
+			{
+				isStopping = true;
+				stopButton.Enabled = false;
+				stopButton.Text = "正在停止...";
+				sendStdinButton.Enabled = false;
+				eofStdinButton.Enabled = false;
+				SetStatusText("正在停止当前运行并回收进程...");
+			}
+
+			if (webBrowser != null && webBrowser.Visible)
+			{
+				try { webBrowser.Stop(); } catch { }
+			}
+
 			CancellationTokenSource cts = runCts;
 			if (cts != null)
 			{
@@ -401,93 +897,155 @@ namespace AiDesk
 			runner.StopCurrentProcess();
 		}
 
+		private void ReleaseRunSlotIfHeld()
+		{
+			long slotId = heldSlotRunId;
+			if (slotId > 0)
+			{
+				heldSlotRunId = 0;
+				if (releaseRunSlot != null)
+				{
+					try { releaseRunSlot(slotId); } catch { }
+				}
+			}
+		}
+
 		private async Task RunPreviewAsync()
 		{
+			if (isRunning || isStopping) return;
+
+			PreviewLanguage lang = GetSelectedLanguage();
 			string currentCode = codeEditor.Text ?? "";
+			PreviewRenderKind kind = CodePreviewRunner.DetectRenderKind(lang, currentCode);
+			PreviewInputMode inputMode = GetSelectedInputMode();
+			PreviewCapability cap = runner.ProbeCapability(lang, kind);
+
+			if (!CodePreviewRunner.CanStartPreview(policyAllowsRun, true, cap.CanRun, isRunning))
+			{
+				RefreshCapabilityUi();
+				return;
+			}
+
+			// 风险提示绑定到当前确切代码与模式快照
+			string snapshotKey = lang.ToString() + "|" + inputMode.ToString() + "|" + currentCode;
 			List<string> risks = CodePreviewRunner.FindRiskyPatterns(currentCode);
-			if (risks.Count > 0)
+			if (risks.Count > 0 && !string.Equals(authorizedRiskSnapshotKey, snapshotKey, StringComparison.Ordinal))
 			{
 				DialogResult dr = MessageBox.Show(
 					this,
-					"检测到待预览代码包含以下高危操作：\r\n\r\n- " + string.Join("\r\n- ", risks.ToArray()) + "\r\n\r\n是否仍要在沙箱中运行？",
-					"代码预览安全确认",
+					"检测到待运行代码包含以下风险操作：\r\n\r\n- " + string.Join("\r\n- ", risks.ToArray()) +
+					"\r\n\r\n注意：代码将以本机当前用户权限在临时工作目录中运行。\r\n是否确认运行本次代码快照？",
+					"代码运行风险确认",
 					MessageBoxButtons.YesNo,
 					MessageBoxIcon.Warning);
 				if (dr != DialogResult.Yes)
 				{
-					statusLabel.Text = "已取消运行（含高危操作）";
+					SetStatusText("已取消运行（未确认风险操作）");
 					return;
 				}
+				authorizedRiskSnapshotKey = snapshotKey;
 			}
 
-			CancelActiveRun();
+			long runId = CodePreviewRunner.AllocateRunId();
+			if (tryAcquireRunSlot != null && !tryAcquireRunSlot(runId))
+			{
+				SetStatusText("已有其他预览程序正在运行，请先停止后再试");
+				return;
+			}
+			heldSlotRunId = runId;
+			activeRunId = runId;
+			RunInvocationCountForTest++;
+
 			runCts = new CancellationTokenSource();
 			CancellationToken token = runCts.Token;
 
 			isRunning = true;
+			isStopping = false;
 			runButton.Enabled = false;
+			langCombo.Enabled = false;
+			inputModeCombo.Enabled = false;
+			stopButton.Text = "■ 停止";
 			stopButton.Enabled = true;
 			fixWithAiButton.Enabled = false;
+
+			lock (consoleQueueLock)
+			{
+				consoleQueue.Clear();
+				queuedConsoleChars = 0;
+				firstChunkFlushedForRun = false;
+			}
 			consoleBox.Clear();
 			DisposeCurrentBitmap();
 			previewImages.Clear();
+			imageErrorLabel.Visible = false;
+			expectedHtmlUri = null;
+			expectedWebRunId = 0;
 			webBrowser.Visible = false;
 			imagePanel.Visible = false;
-
-			PreviewLanguage lang = CodePreviewRunner.NormalizeLanguage(rawLanguage, currentCode);
-			PreviewRenderKind kind = CodePreviewRunner.DetectRenderKind(lang, currentCode);
-			langBadge.Text = CodePreviewRunner.GetLanguageDisplayName(lang, kind);
-			openBrowserButton.Visible = (lang == PreviewLanguage.Html);
-			LayoutTopBar();
-			statusLabel.Text = "正在沙箱中运行...";
+			if (isNarrowLayout)
+			{
+				narrowTabs.SelectedTab = narrowOutputPage;
+			}
 			if (kind != PreviewRenderKind.Web)
 			{
 				outputTabs.SelectedTab = consoleTab;
 			}
 
-			string presetStdin = stdinBox.Text;
-			if (!string.IsNullOrEmpty(presetStdin))
+			string initialStdin = (inputMode == PreviewInputMode.None) ? "" : (stdinBox.Text ?? "");
+			if (inputMode == PreviewInputMode.InteractiveLine && !string.IsNullOrEmpty(initialStdin))
 			{
 				stdinBox.Clear();
 			}
 
+			SetStatusText(lang == PreviewLanguage.Html ? "正在生成网页预览..." : ("正在运行 (" + cap.ToolSource + ")..."));
+			UpdateInputPanelVisibility();
+
 			CodePreviewRequest req = new CodePreviewRequest
 			{
+				RunId = runId,
 				RawLanguage = rawLanguage,
+				ExplicitLanguage = lang,
 				Code = currentCode,
-				StdinText = presetStdin,
-				ConsoleTimeoutMs = 15000
+				InputMode = inputMode,
+				InputModeExplicit = true,
+				StdinText = initialStdin,
+				ConsoleTimeoutMs = 15000,
+				CompileTimeoutMs = 20000,
+				InteractiveTimeoutMs = 300000,
+				PolicyAllowsRun = policyAllowsRun,
+				UserRequestedRun = true
 			};
 
 			try
 			{
+				// 交互模式下短暂延迟启用发送按钮（等待进程启动）
+				if (inputMode == PreviewInputMode.InteractiveLine && lang != PreviewLanguage.Html)
+				{
+					sendStdinButton.Enabled = true;
+					eofStdinButton.Enabled = true;
+				}
+
 				CodePreviewResult res = await runner.RunAsync(req, delegate(string chunk, bool isErr)
 				{
-					if (!IsDisposed && IsHandleCreated)
-					{
-						try
-						{
-							BeginInvoke(new Action(delegate
-							{
-								AppendConsoleText(chunk, isErr, Color.Empty);
-							}));
-						}
-						catch
-						{
-						}
-					}
+					EnqueueConsoleChunk(runId, chunk, isErr, Color.Empty);
 				}, token);
 
-				if (IsDisposed) return;
+				if (IsDisposed || activeRunId != runId) return;
+				FlushConsoleQueue();
 				lastResult = res;
 
-				if (res.RenderKind == PreviewRenderKind.Web && !string.IsNullOrEmpty(res.HtmlFilePath) && File.Exists(res.HtmlFilePath))
+				if (res.RenderKind == PreviewRenderKind.Web && res.Success && !string.IsNullOrEmpty(res.HtmlFilePath) && File.Exists(res.HtmlFilePath))
 				{
+					string fileUri = new Uri(res.HtmlFilePath).AbsoluteUri;
+					expectedHtmlUri = fileUri;
+					expectedWebRunId = runId;
 					webBrowser.Visible = true;
 					imagePanel.Visible = false;
-					webBrowser.Navigate(new Uri(res.HtmlFilePath).AbsoluteUri);
+					WebNavigationCountForTest++;
+					webBrowser.Navigate(fileUri);
 					outputTabs.SelectedTab = visualTab;
-					AppendConsoleText("已渲染 HTML/SVG 预览：" + res.HtmlFilePath + "\r\n", false, Color.Empty);
+					EnqueueConsoleChunk(runId, "已生成预览文件，正在载入网页控件：" + res.HtmlFilePath + "\r\n", false, Color.Empty);
+					FlushConsoleQueue();
 				}
 				else if (res.ImagePaths != null && res.ImagePaths.Count > 0)
 				{
@@ -497,51 +1055,163 @@ namespace AiDesk
 					imageNavBar.Visible = (previewImages.Count > 1);
 					ShowPreviewImage(0);
 					outputTabs.SelectedTab = visualTab;
-					AppendConsoleText(string.Format("\r\n[已捕获 {0} 张可视化图像，请查看右侧“图形 / 网页预览”标签页]\r\n", previewImages.Count), false, Color.Empty);
+					string imgMsg = string.Format("\r\n[已捕获 {0} 张图表，请在“图形 / 网页预览”页查看]", previewImages.Count);
+					if (res.SkippedImageCount > 0)
+					{
+						imgMsg += string.Format("（另跳过 {0} 张：{1}）", res.SkippedImageCount, res.ImageSkipReason ?? "超出限额");
+					}
+					EnqueueConsoleChunk(runId, imgMsg + "\r\n", false, Color.Empty);
+					FlushConsoleQueue();
 				}
 				else if (string.IsNullOrWhiteSpace(consoleBox.Text))
 				{
-					if (!string.IsNullOrWhiteSpace(res.Stdout)) AppendConsoleText(res.Stdout, false, Color.Empty);
-					if (!string.IsNullOrWhiteSpace(res.Stderr)) AppendConsoleText(res.Stderr, true, Color.Empty);
+					if (!string.IsNullOrWhiteSpace(res.Stdout)) EnqueueConsoleChunk(runId, res.Stdout, false, Color.Empty);
+					if (!string.IsNullOrWhiteSpace(res.Stderr)) EnqueueConsoleChunk(runId, res.Stderr, true, Color.Empty);
+					FlushConsoleQueue();
 					if (string.IsNullOrWhiteSpace(consoleBox.Text))
 					{
 						AppendConsoleText(res.Success ? "(程序已正常退出，无控制台输出)\r\n" : (res.Summary + "\r\n"), !res.Success, Color.Empty);
 					}
 				}
 
-				statusLabel.Text = string.Format("{0} · {1} ms", res.Summary, res.ElapsedMs);
-				fixWithAiButton.Enabled = (!res.Success && !res.Cancelled && onSendFixToAi != null);
+				string timing = (res.CompileElapsedMs > 0)
+					? string.Format("编译 {0} ms / 总计 {1} ms", res.CompileElapsedMs, res.ElapsedMs)
+					: string.Format("{0} ms", res.ElapsedMs);
+				SetStatusText(string.Format("{0} · {1}", res.Summary, timing));
+
+				// D: 仅编译失败或运行失败允许请 AI 分析，并绑定失败代码快照
+				bool canAskAi = (res.EndReason == PreviewEndReason.CompileError || res.EndReason == PreviewEndReason.RuntimeError) && onRequestAiFix != null;
+				if (canAskAi)
+				{
+					failedCodeSnapshot = currentCode;
+					failedRunId = runId;
+					codeModifiedAfterFail = false;
+				}
+				fixWithAiButton.Enabled = canAskAi;
 			}
 			catch (OperationCanceledException)
 			{
-				if (!IsDisposed)
+				if (!IsDisposed && activeRunId == runId)
 				{
-					statusLabel.Text = "已停止运行";
+					FlushConsoleQueue();
+					SetStatusText("已手动停止运行");
 					AppendConsoleText("\r\n[已手动停止运行]\r\n", true, Color.Empty);
 				}
 			}
 			catch (Exception ex)
 			{
-				if (!IsDisposed)
+				if (!IsDisposed && activeRunId == runId)
 				{
-					statusLabel.Text = "运行异常：" + ex.Message;
+					FlushConsoleQueue();
+					SetStatusText("运行异常：" + ex.Message);
 					AppendConsoleText("\r\n[异常] " + ex.Message + "\r\n", true, Color.Empty);
 				}
 			}
 			finally
 			{
+				ReleaseRunSlotIfHeld();
 				isRunning = false;
+				isStopping = false;
 				if (!IsDisposed)
 				{
-					runButton.Enabled = true;
+					stopButton.Text = "■ 停止";
 					stopButton.Enabled = false;
+					langCombo.Enabled = true;
+					inputModeCombo.Enabled = true;
+					sendStdinButton.Enabled = false;
+					eofStdinButton.Enabled = false;
+					runButton.Enabled = policyAllowsRun && runner.ProbeCapability(GetSelectedLanguage(), CodePreviewRunner.DetectRenderKind(GetSelectedLanguage(), codeEditor.Text)).CanRun;
 				}
+			}
+		}
+
+		private void EnqueueConsoleChunk(long runId, string text, bool isError, Color overrideColor)
+		{
+			if (IsDisposed || string.IsNullOrEmpty(text)) return;
+			bool triggerImmediate = false;
+			lock (consoleQueueLock)
+			{
+				if (runId != activeRunId) return;
+				if (queuedConsoleChars >= MaxPendingConsoleChars) return;
+				int allow = MaxPendingConsoleChars - queuedConsoleChars;
+				string slice = (text.Length > allow) ? text.Substring(0, allow) : text;
+				consoleQueue.Enqueue(new ConsoleChunk
+				{
+					RunId = runId,
+					Text = slice,
+					IsError = isError,
+					OverrideColor = overrideColor
+				});
+				queuedConsoleChars += slice.Length;
+				if (!firstChunkFlushedForRun)
+				{
+					firstChunkFlushedForRun = true;
+					triggerImmediate = true;
+				}
+			}
+			if (triggerImmediate && IsHandleCreated && !IsDisposed)
+			{
+				try { BeginInvoke(new Action(FlushConsoleQueue)); } catch { }
+			}
+		}
+
+		private void FlushConsoleQueue()
+		{
+			if (IsDisposed || consoleBox == null || consoleBox.IsDisposed) return;
+			List<ConsoleChunk> batch = null;
+			lock (consoleQueueLock)
+			{
+				if (consoleQueue.Count == 0) return;
+				batch = new List<ConsoleChunk>(consoleQueue.Count);
+				while (consoleQueue.Count > 0)
+				{
+					ConsoleChunk c = consoleQueue.Dequeue();
+					if (c.RunId == activeRunId)
+					{
+						batch.Add(c);
+					}
+				}
+				queuedConsoleChars = 0;
+			}
+			if (batch == null || batch.Count == 0) return;
+
+			bool stickToBottom = IsConsoleNearBottom();
+			for (int i = 0; i < batch.Count; i++)
+			{
+				AppendConsoleTextCore(batch[i].Text, batch[i].IsError, batch[i].OverrideColor, stickToBottom);
+			}
+		}
+
+		private bool IsConsoleNearBottom()
+		{
+			if (consoleBox == null || !consoleBox.IsHandleCreated) return true;
+			try
+			{
+				int minPos;
+				int maxPos;
+				if (!GetScrollRange(consoleBox.Handle, SB_VERT, out minPos, out maxPos)) return true;
+				int curPos = GetScrollPos(consoleBox.Handle, SB_VERT);
+				int visibleHeight = Math.Max(1, consoleBox.ClientSize.Height);
+				return (maxPos <= visibleHeight) || (curPos + visibleHeight + 40 >= maxPos);
+			}
+			catch
+			{
+				return true;
 			}
 		}
 
 		private void AppendConsoleText(string text, bool isError, Color overrideColor)
 		{
+			bool stick = IsConsoleNearBottom();
+			AppendConsoleTextCore(text, isError, overrideColor, stick);
+		}
+
+		private void AppendConsoleTextCore(string text, bool isError, Color overrideColor, bool scrollToEnd)
+		{
 			if (IsDisposed || consoleBox.IsDisposed || string.IsNullOrEmpty(text)) return;
+			int oldSelStart = consoleBox.SelectionStart;
+			int oldSelLen = consoleBox.SelectionLength;
+
 			consoleBox.SelectionStart = consoleBox.TextLength;
 			consoleBox.SelectionLength = 0;
 			if (!overrideColor.IsEmpty)
@@ -554,7 +1224,15 @@ namespace AiDesk
 			}
 			consoleBox.AppendText(text);
 			consoleBox.SelectionColor = consoleBox.ForeColor;
-			consoleBox.ScrollToCaret();
+			if (scrollToEnd)
+			{
+				consoleBox.ScrollToCaret();
+			}
+			else
+			{
+				consoleBox.SelectionStart = oldSelStart;
+				consoleBox.SelectionLength = oldSelLen;
+			}
 		}
 
 		private void ShowPreviewImage(int idx)
@@ -564,17 +1242,39 @@ namespace AiDesk
 			if (idx >= previewImages.Count) idx = previewImages.Count - 1;
 			currentImageIndex = idx;
 			DisposeCurrentBitmap();
+			imageErrorLabel.Visible = false;
+
 			try
 			{
-				byte[] bytes = File.ReadAllBytes(previewImages[idx]);
+				string imgPath = previewImages[idx];
+				FileInfo fi = new FileInfo(imgPath);
+				if (!fi.Exists || fi.Length <= 0)
+				{
+					throw new InvalidOperationException("图像文件不存在或为空");
+				}
+				if (fi.Length > 16L * 1024L * 1024L)
+				{
+					throw new InvalidOperationException("单张图像超过 16 MiB 限制，已跳过加载");
+				}
+				byte[] bytes = File.ReadAllBytes(imgPath);
 				using (MemoryStream ms = new MemoryStream(bytes))
 				{
-					currentBitmap = Image.FromStream(ms);
+					Image img = Image.FromStream(ms);
+					long pixels = (long)img.Width * (long)img.Height;
+					if (pixels > MaxDecodedImagePixels)
+					{
+						img.Dispose();
+						throw new InvalidOperationException(string.Format("图像分辨率过高（{0} 像素，上限 800 万像素），已拒绝解码以防低配机内存溢出", pixels));
+					}
+					currentBitmap = img;
 				}
 				pictureBox.Image = currentBitmap;
 			}
-			catch
+			catch (Exception ex)
 			{
+				pictureBox.Image = null;
+				imageErrorLabel.Text = "图像加载失败：" + ex.Message;
+				imageErrorLabel.Visible = true;
 			}
 			imgIndexLabel.Text = string.Format("{0} / {1}", currentImageIndex + 1, previewImages.Count);
 			prevImgBtn.Enabled = (currentImageIndex > 0);
@@ -591,24 +1291,53 @@ namespace AiDesk
 			}
 		}
 
-		private void OnFixWithAiClicked(object sender, EventArgs e)
+		private async Task OnFixWithAiClickedAsync()
 		{
-			if (onSendFixToAi == null || lastResult == null) return;
-			StringBuilder sb = new StringBuilder();
-			sb.AppendLine("以下代码在内置预览沙箱中运行报错，请定位出错行根因并给出修复后的完整可运行代码：");
-			sb.AppendLine();
-			sb.Append("```").AppendLine(string.IsNullOrWhiteSpace(rawLanguage) ? "" : rawLanguage);
-			sb.AppendLine((codeEditor.Text ?? "").TrimEnd());
-			sb.AppendLine("```");
-			sb.AppendLine();
-			sb.AppendLine("报错信息：");
-			sb.AppendLine("```text");
-			string errText = !string.IsNullOrWhiteSpace(lastResult.Stderr) ? lastResult.Stderr : lastResult.Summary;
-			if (errText.Length > 2000) errText = errText.Substring(0, 2000) + "\r\n...(已截断)";
-			sb.AppendLine(errText.Trim());
-			sb.AppendLine("```");
-			onSendFixToAi(sb.ToString());
-			Close();
+			if (onRequestAiFix == null || lastResult == null || failedRunId <= 0) return;
+			if (lastResult.EndReason != PreviewEndReason.CompileError && lastResult.EndReason != PreviewEndReason.RuntimeError)
+			{
+				SetStatusText("仅编译或运行报错可提交 AI 分析");
+				return;
+			}
+
+			string codeForFix = failedCodeSnapshot ?? (codeEditor.Text ?? "");
+			string excerpt = CodePreviewRunner.BuildErrorExcerpt(lastResult.Stderr, lastResult.Summary, 2000);
+			PreviewFixRequest req = new PreviewFixRequest
+			{
+				SourceConversationId = sourceConversationId,
+				FailedRunId = failedRunId,
+				Language = GetSelectedLanguage().ToString().ToLowerInvariant(),
+				FailedCode = codeForFix,
+				ErrorExcerpt = excerpt,
+				Summary = lastResult.Summary,
+				CodeModifiedAfterFail = codeModifiedAfterFail
+			};
+
+			fixWithAiButton.Enabled = false;
+			try
+			{
+				bool accepted = await onRequestAiFix(req);
+				if (!IsDisposed)
+				{
+					if (accepted)
+					{
+						SetStatusText("已将本次失败快照提交给本地 AI 分析（建议生效前请复跑验证）");
+					}
+					else
+					{
+						SetStatusText("未提交给主窗（可点击下方重试或复制报错信息）");
+						fixWithAiButton.Enabled = true;
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				if (!IsDisposed)
+				{
+					SetStatusText("提交分析失败：" + ex.Message);
+					fixWithAiButton.Enabled = true;
+				}
+			}
 		}
 	}
 }
