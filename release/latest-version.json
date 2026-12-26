@@ -1,5 +1,5 @@
 {
-  "version": "4.3.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.3.0/AiDesk.exe",
-  "notes": "AiDesk v4.3.0 内置多语言代码效果预览版：1.代码块右上角新增“运行预览”按钮，一键打开独立多模式预览窗(零全局状态、不破坏任何既有功能)；2.支持Python(控制台/matplotlib图表自动捕获/tkinter弹窗)、C#(控制台/WinForms桌面窗口，调用系统csc.exe离线直跑，支持dotnet回退)、Java(自动提取public class名并探测JDK/runtime\\java，支持控制台/Swing)、HTML/CSS/JS/SVG(内置渲染+默认浏览器兜底)与C/C++；3.内置可编辑微调代码区、stdin测试输入、256KB防刷屏+15s超时强杀+ProcessJob关窗零残留、高危语句弹窗确认及“报错一键发给AI修复”闭环；4.41/41全量回归门禁通过(GDI零泄漏)"
+  "version": "4.3.1",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.3.1/AiDesk.exe",
+  "notes": "AiDesk v4.3.1 交互式预览终端与高DPI排版修复：1.代码预览窗升级为实时字符流+交互式stdin终端(运行C#计算器/Python while True input()/Java Scanner时不再提前关闭输入流报空指针死循环，支持边看提示边回车连续输入)；2.不带换行的Console.Write/input()提示语1ms内实时显示；3.全面高DPI自适应布局(TextRenderer动态测宽+dpiScale)，彻底消除顶部按钮重叠与底部文字裁切；4.42/42全量回归门禁通过"
 }

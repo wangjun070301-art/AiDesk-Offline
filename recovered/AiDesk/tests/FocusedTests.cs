@@ -70,6 +70,7 @@ internal static class FocusedTests
             TestV42LiveReleaseRedirectParserAndSessionPreload();
             TestV43CodePreviewClassificationAndRiskGuard();
             TestV43CodePreviewRealSandboxRunPythonCSharpHtml();
+            TestV431InteractiveConsoleMultiTurnInput();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -1268,6 +1269,50 @@ internal static class FocusedTests
         // Dispose 后临时沙箱必须自动清理
         Assert(!Directory.Exists(sandboxPath), "Sandbox directory must be cleaned up on Dispose");
         Console.WriteLine("  [PASS] v4.3 CodePreview real sandbox run (Python+stdin, C# csc.exe, HTML) & zero-residue cleanup");
+    }
+
+    private static void TestV431InteractiveConsoleMultiTurnInput()
+    {
+        // 复现用户截图中的 C# while(true) + Console.ReadLine 交互式计算器场景：不得提前关闭 stdin 报 NullReferenceException
+        string csCalc =
+            "using System;\n" +
+            "class Calc {\n" +
+            "  static void Main() {\n" +
+            "    while (true) {\n" +
+            "      Console.Write(\"PROMPT:\");\n" +
+            "      string line = Console.ReadLine();\n" +
+            "      if (line.ToLower() == \"exit\") break;\n" +
+            "      Console.WriteLine(\"ECHO=\" + line);\n" +
+            "    }\n" +
+            "  }\n" +
+            "}";
+        Assert(CodePreviewRunner.IsInteractiveConsoleCode(PreviewLanguage.CSharp, csCalc), "Must detect interactive C# ReadLine");
+        using (CodePreviewRunner runner = new CodePreviewRunner(@"D:\Codex\本地部署模型\release\v4.0.0\Portable"))
+        {
+            int promptCount = 0;
+            System.Threading.Tasks.Task<CodePreviewResult> runTask = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "csharp",
+                Code = csCalc,
+                StdinText = "",
+                ConsoleTimeoutMs = 10000
+            }, delegate(string chunk, bool isErr)
+            {
+                if (!isErr && chunk != null && chunk.IndexOf("PROMPT:", StringComparison.Ordinal) >= 0)
+                {
+                    int c = System.Threading.Interlocked.Increment(ref promptCount);
+                    if (c == 1) runner.SendInputLine("1+2");
+                    else if (c == 2) runner.SendInputLine("exit");
+                }
+            }, System.Threading.CancellationToken.None);
+
+            Assert(runTask.Wait(15000), "Interactive C# calculator did not finish after exit command");
+            CodePreviewResult res = runTask.Result;
+            Assert(res.Success && res.ExitCode == 0, "Interactive C# failed: " + res.Stderr);
+            Assert(res.Stdout != null && res.Stdout.Contains("ECHO=1+2"), "Missing interactive echo output: " + res.Stdout);
+            Assert(string.IsNullOrEmpty(res.Stderr), "Must not throw NullReferenceException: " + res.Stderr);
+        }
+        Console.WriteLine("  [PASS] v4.3.1 Interactive console real-time char stream & multi-turn SendInputLine (zero NullRef)");
     }
 
     private static void Assert(bool condition, string message)

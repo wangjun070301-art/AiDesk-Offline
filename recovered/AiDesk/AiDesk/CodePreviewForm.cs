@@ -11,9 +11,11 @@ using System.Windows.Forms;
 namespace AiDesk
 {
 	/// <summary>
-	/// 内置多语言代码效果预览窗（v4.3.0）：
-	/// 左侧支持在线微调代码，右侧自动切换控制台实时输出 / Python 图表 / HTML 网页渲染，底部支持 stdin 测试输入，
-	/// 报错时可一键把代码与精确报错发回主窗让 AI 修复。完全实例级状态管理，关闭即清理进程树与沙箱。
+	/// 内置多语言代码效果预览窗（v4.3.1）：
+	/// - 全面高 DPI 自适应排版（TextRenderer 动态测宽 + dpiScale），杜绝任何按钮裁切或重叠；
+	/// - 支持实时交互式控制台输入（运行中敲内容按回车实时喂给 Console.ReadLine / input() / Scanner）；
+	/// - 左侧支持在线微调代码重新运行，右侧自动切换控制台输出 / Python 图表 / HTML 网页渲染；
+	/// - 报错支持一键发回主窗让 AI 修复；关闭即彻底回收进程树与沙箱目录。
 	/// </summary>
 	internal sealed class CodePreviewForm : Form
 	{
@@ -22,12 +24,15 @@ namespace AiDesk
 		private readonly Action<string> onSendFixToAi;
 		private readonly CodePreviewRunner runner;
 
+		private float dpiScale = 1f;
 		private CancellationTokenSource runCts;
+		private bool isRunning;
 		private CodePreviewResult lastResult;
 		private List<string> previewImages = new List<string>();
 		private int currentImageIndex;
 		private Image currentBitmap;
 
+		private Panel topBar;
 		private Label langBadge;
 		private Button runButton;
 		private Button stopButton;
@@ -47,7 +52,10 @@ namespace AiDesk
 		private Button prevImgBtn;
 		private Button nextImgBtn;
 		private Label imgIndexLabel;
+
+		private Label stdinTitle;
 		private TextBox stdinBox;
+		private Button sendStdinButton;
 
 		public CodePreviewForm(string appRoot, string language, string code, Action<string> onSendFixToAi)
 		{
@@ -56,17 +64,23 @@ namespace AiDesk
 			this.onSendFixToAi = onSendFixToAi;
 			this.runner = new CodePreviewRunner(this.appRoot);
 
+			using (Graphics g = CreateGraphics())
+			{
+				dpiScale = Math.Max(1f, g.DpiX / 96f);
+			}
+
 			PreviewLanguage lang = CodePreviewRunner.NormalizeLanguage(rawLanguage, code);
 			PreviewRenderKind kind = CodePreviewRunner.DetectRenderKind(lang, code);
 
 			Text = "代码效果预览 - " + CodePreviewRunner.GetLanguageDisplayName(lang, kind);
-			Size = new Size(1060, 680);
-			MinimumSize = new Size(760, 500);
+			Size = new Size(S(1040), S(680));
+			MinimumSize = new Size(S(760), S(500));
 			StartPosition = FormStartPosition.CenterParent;
 			BackColor = Color.FromArgb(245, 247, 249);
 			Font = new Font("Microsoft YaHei UI", 9f);
 
 			BuildUi(lang, kind, code ?? "");
+			LayoutTopBar();
 
 			FormClosing += delegate
 			{
@@ -76,34 +90,43 @@ namespace AiDesk
 			};
 			Shown += async delegate
 			{
+				LayoutTopBar();
 				await RunPreviewAsync();
 			};
 		}
 
+		private int S(int px)
+		{
+			return (int)Math.Round(px * dpiScale);
+		}
+
 		private void BuildUi(PreviewLanguage lang, PreviewRenderKind kind, string initialCode)
 		{
-			Panel topBar = new Panel
+			Font uiBtnFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+			Font uiPlainFont = new Font("Microsoft YaHei UI", 9f);
+			int btnH = Math.Max(S(30), TextRenderer.MeasureText("运行预览", uiBtnFont).Height + S(12));
+			int topH = btnH + S(16);
+
+			topBar = new Panel
 			{
 				Dock = DockStyle.Top,
-				Height = 46,
-				BackColor = Color.White,
-				Padding = new Padding(12, 7, 12, 7)
+				Height = topH,
+				BackColor = Color.White
 			};
 
 			langBadge = new Label
 			{
 				Text = CodePreviewRunner.GetLanguageDisplayName(lang, kind),
 				AutoSize = true,
-				Location = new Point(12, 13),
 				Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
 				ForeColor = Color.FromArgb(15, 118, 110)
 			};
 
-			runButton = MakeBtn("▶ 运行预览", 96, Color.FromArgb(15, 118, 110), Color.White, async delegate { await RunPreviewAsync(); });
-			stopButton = MakeBtn("■ 停止", 72, Color.FromArgb(220, 38, 38), Color.White, delegate { CancelActiveRun(); });
+			runButton = MakeAutoBtn("▶ 运行预览", btnH, uiBtnFont, Color.FromArgb(15, 118, 110), Color.White, async delegate { await RunPreviewAsync(); });
+			stopButton = MakeAutoBtn("■ 停止", btnH, uiBtnFont, Color.FromArgb(220, 38, 38), Color.White, delegate { CancelActiveRun(); });
 			stopButton.Enabled = false;
 
-			openBrowserButton = MakeBtn("默认浏览器打开", 112, Color.White, Color.FromArgb(40, 50, 55), delegate
+			openBrowserButton = MakeAutoBtn("默认浏览器打开", btnH, uiPlainFont, Color.White, Color.FromArgb(40, 50, 55), delegate
 			{
 				if (lastResult != null && !string.IsNullOrEmpty(lastResult.HtmlFilePath) && File.Exists(lastResult.HtmlFilePath))
 				{
@@ -112,7 +135,7 @@ namespace AiDesk
 			});
 			openBrowserButton.Visible = (lang == PreviewLanguage.Html);
 
-			fixWithAiButton = MakeBtn("🔧 报错发给 AI 修复", 136, Color.FromArgb(234, 88, 12), Color.White, OnFixWithAiClicked);
+			fixWithAiButton = MakeAutoBtn("报错发给 AI 修复", btnH, uiBtnFont, Color.FromArgb(234, 88, 12), Color.White, OnFixWithAiClicked);
 			fixWithAiButton.Enabled = false;
 			fixWithAiButton.Visible = (onSendFixToAi != null);
 
@@ -120,9 +143,11 @@ namespace AiDesk
 			{
 				Text = "准备运行...",
 				AutoSize = false,
-				Height = 28,
+				Height = btnH,
 				TextAlign = ContentAlignment.MiddleRight,
-				ForeColor = Color.FromArgb(90, 102, 110)
+				AutoEllipsis = true,
+				ForeColor = Color.FromArgb(90, 102, 110),
+				Font = uiPlainFont
 			};
 
 			topBar.Controls.Add(langBadge);
@@ -131,53 +156,54 @@ namespace AiDesk
 			topBar.Controls.Add(openBrowserButton);
 			topBar.Controls.Add(fixWithAiButton);
 			topBar.Controls.Add(statusLabel);
+			topBar.Resize += delegate { LayoutTopBar(); };
 
-			topBar.Resize += delegate
-			{
-				int x = langBadge.Right + 14;
-				runButton.Location = new Point(x, 8);
-				x = runButton.Right + 8;
-				stopButton.Location = new Point(x, 8);
-				x = stopButton.Right + 8;
-				if (openBrowserButton.Visible)
-				{
-					openBrowserButton.Location = new Point(x, 8);
-					x = openBrowserButton.Right + 8;
-				}
-				if (fixWithAiButton.Visible)
-				{
-					fixWithAiButton.Location = new Point(x, 8);
-					x = fixWithAiButton.Right + 8;
-				}
-				statusLabel.Location = new Point(x + 8, 9);
-				statusLabel.Width = Math.Max(120, topBar.ClientSize.Width - statusLabel.Left - 12);
-			};
-
-			// 底部测试输入区 (stdin)
+			// 底部实时交互终端输入区 (stdin)
+			int labelH = Math.Max(S(22), TextRenderer.MeasureText("交互输入", uiPlainFont).Height + S(4));
+			int inputRowH = Math.Max(S(34), TextRenderer.MeasureText("发送输入", uiBtnFont).Height + S(12));
 			Panel stdinPanel = new Panel
 			{
 				Dock = DockStyle.Bottom,
-				Height = 68,
+				Height = labelH + inputRowH + S(18),
 				BackColor = Color.White,
-				Padding = new Padding(12, 6, 12, 8)
+				Padding = new Padding(S(12), S(6), S(12), S(10))
 			};
-			Label stdinTitle = new Label
+			stdinTitle = new Label
 			{
-				Text = "测试输入 (stdin，选填，多行按顺序喂给 input() / Console.ReadLine() / Scanner，改完后点“运行预览”)：",
+				Text = "交互终端输入（运行中输入内容按回车实时发送给程序；未运行时填完点“运行预览”）：",
 				Dock = DockStyle.Top,
-				Height = 20,
-				ForeColor = Color.FromArgb(80, 92, 100),
+				Height = labelH,
+				AutoEllipsis = true,
+				ForeColor = Color.FromArgb(75, 88, 96),
 				Font = new Font("Microsoft YaHei UI", 8.5f)
 			};
+			Panel inputRow = new Panel
+			{
+				Dock = DockStyle.Fill,
+				Padding = new Padding(0, S(4), 0, 0)
+			};
+			sendStdinButton = MakeAutoBtn("发送输入 ↵", inputRowH - S(4), uiBtnFont, Color.FromArgb(37, 99, 235), Color.White, delegate { SubmitInteractiveStdin(); });
+			sendStdinButton.Dock = DockStyle.Right;
+			Panel inputGap = new Panel { Dock = DockStyle.Right, Width = S(8), BackColor = Color.Transparent };
 			stdinBox = new TextBox
 			{
 				Dock = DockStyle.Fill,
-				Multiline = true,
-				ScrollBars = ScrollBars.Vertical,
-				Font = new Font("Consolas", 9.5f),
+				Font = new Font("Consolas", 10f),
 				BorderStyle = BorderStyle.FixedSingle
 			};
-			stdinPanel.Controls.Add(stdinBox);
+			stdinBox.KeyDown += delegate(object sender, KeyEventArgs e)
+			{
+				if (e.KeyCode == Keys.Enter)
+				{
+					e.SuppressKeyPress = true;
+					SubmitInteractiveStdin();
+				}
+			};
+			inputRow.Controls.Add(stdinBox);
+			inputRow.Controls.Add(inputGap);
+			inputRow.Controls.Add(sendStdinButton);
+
+			stdinPanel.Controls.Add(inputRow);
 			stdinPanel.Controls.Add(stdinTitle);
 
 			// 中部左右分栏：左代码编辑，右效果预览
@@ -185,7 +211,7 @@ namespace AiDesk
 			{
 				Dock = DockStyle.Fill,
 				Orientation = Orientation.Vertical,
-				SplitterWidth = 6,
+				SplitterWidth = S(6),
 				BackColor = Color.FromArgb(228, 234, 238)
 			};
 
@@ -243,21 +269,22 @@ namespace AiDesk
 			imageNavBar = new Panel
 			{
 				Dock = DockStyle.Top,
-				Height = 36,
+				Height = btnH + S(10),
 				BackColor = Color.FromArgb(245, 247, 250),
 				Visible = false
 			};
-			prevImgBtn = MakeBtn("上一张", 68, Color.White, Color.FromArgb(40, 50, 55), delegate { ShowPreviewImage(currentImageIndex - 1); });
-			prevImgBtn.Location = new Point(8, 4);
+			prevImgBtn = MakeAutoBtn("上一张", btnH, uiPlainFont, Color.White, Color.FromArgb(40, 50, 55), delegate { ShowPreviewImage(currentImageIndex - 1); });
+			prevImgBtn.Location = new Point(S(8), S(5));
 			imgIndexLabel = new Label
 			{
 				Text = "1 / 1",
-				Location = new Point(82, 8),
-				Width = 70,
+				Location = new Point(prevImgBtn.Right + S(6), S(5)),
+				Width = S(64),
+				Height = btnH,
 				TextAlign = ContentAlignment.MiddleCenter
 			};
-			nextImgBtn = MakeBtn("下一张", 68, Color.White, Color.FromArgb(40, 50, 55), delegate { ShowPreviewImage(currentImageIndex + 1); });
-			nextImgBtn.Location = new Point(158, 4);
+			nextImgBtn = MakeAutoBtn("下一张", btnH, uiPlainFont, Color.White, Color.FromArgb(40, 50, 55), delegate { ShowPreviewImage(currentImageIndex + 1); });
+			nextImgBtn.Location = new Point(imgIndexLabel.Right + S(6), S(5));
 			imageNavBar.Controls.Add(prevImgBtn);
 			imageNavBar.Controls.Add(imgIndexLabel);
 			imageNavBar.Controls.Add(nextImgBtn);
@@ -286,7 +313,7 @@ namespace AiDesk
 			{
 				try
 				{
-					split.SplitterDistance = Math.Max(300, ClientSize.Width / 2 - 20);
+					split.SplitterDistance = Math.Max(S(280), ClientSize.Width / 2 - S(16));
 				}
 				catch
 				{
@@ -294,22 +321,74 @@ namespace AiDesk
 			};
 		}
 
-		private static Button MakeBtn(string text, int width, Color bg, Color fg, EventHandler onClick)
+		private void LayoutTopBar()
 		{
+			if (topBar == null || langBadge == null) return;
+			int yBtn = Math.Max(S(6), (topBar.ClientSize.Height - runButton.Height) / 2);
+			int yBadge = Math.Max(S(6), (topBar.ClientSize.Height - langBadge.Height) / 2);
+			int gap = S(8);
+			int x = S(12);
+
+			langBadge.Location = new Point(x, yBadge);
+			x = langBadge.Right + S(14);
+
+			runButton.Location = new Point(x, yBtn);
+			x = runButton.Right + gap;
+
+			stopButton.Location = new Point(x, yBtn);
+			x = stopButton.Right + gap;
+
+			if (openBrowserButton.Visible)
+			{
+				openBrowserButton.Location = new Point(x, yBtn);
+				x = openBrowserButton.Right + gap;
+			}
+			if (fixWithAiButton.Visible)
+			{
+				fixWithAiButton.Location = new Point(x, yBtn);
+				x = fixWithAiButton.Right + gap;
+			}
+			statusLabel.Location = new Point(x + S(4), yBtn);
+			statusLabel.Width = Math.Max(S(80), topBar.ClientSize.Width - statusLabel.Left - S(12));
+		}
+
+		private Button MakeAutoBtn(string text, int height, Font font, Color bg, Color fg, EventHandler onClick)
+		{
+			Size sz = TextRenderer.MeasureText(text, font);
+			int w = Math.Max(S(68), sz.Width + S(24));
 			Button b = new Button
 			{
 				Text = text,
-				Width = width,
-				Height = 30,
+				Width = w,
+				Height = height,
 				FlatStyle = FlatStyle.Flat,
 				BackColor = bg,
 				ForeColor = fg,
 				Cursor = Cursors.Hand,
-				Font = new Font("Microsoft YaHei UI", 8.5f, bg == Color.White ? FontStyle.Regular : FontStyle.Bold)
+				Font = font,
+				AutoSize = false
 			};
 			b.FlatAppearance.BorderColor = (bg == Color.White) ? Color.FromArgb(203, 213, 225) : bg;
 			b.Click += onClick;
 			return b;
+		}
+
+		private void SubmitInteractiveStdin()
+		{
+			string line = stdinBox.Text ?? "";
+			if (isRunning)
+			{
+				if (runner.SendInputLine(line))
+				{
+					AppendConsoleText(line + "\r\n", false, Color.FromArgb(96, 211, 148));
+					stdinBox.Clear();
+					stdinBox.Focus();
+				}
+			}
+			else if (!string.IsNullOrWhiteSpace(line))
+			{
+				Task unused = RunPreviewAsync();
+			}
 		}
 
 		private void CancelActiveRun()
@@ -345,6 +424,7 @@ namespace AiDesk
 			runCts = new CancellationTokenSource();
 			CancellationToken token = runCts.Token;
 
+			isRunning = true;
 			runButton.Enabled = false;
 			stopButton.Enabled = true;
 			fixWithAiButton.Enabled = false;
@@ -358,17 +438,24 @@ namespace AiDesk
 			PreviewRenderKind kind = CodePreviewRunner.DetectRenderKind(lang, currentCode);
 			langBadge.Text = CodePreviewRunner.GetLanguageDisplayName(lang, kind);
 			openBrowserButton.Visible = (lang == PreviewLanguage.Html);
+			LayoutTopBar();
 			statusLabel.Text = "正在沙箱中运行...";
 			if (kind != PreviewRenderKind.Web)
 			{
 				outputTabs.SelectedTab = consoleTab;
 			}
 
+			string presetStdin = stdinBox.Text;
+			if (!string.IsNullOrEmpty(presetStdin))
+			{
+				stdinBox.Clear();
+			}
+
 			CodePreviewRequest req = new CodePreviewRequest
 			{
 				RawLanguage = rawLanguage,
 				Code = currentCode,
-				StdinText = stdinBox.Text,
+				StdinText = presetStdin,
 				ConsoleTimeoutMs = 15000
 			};
 
@@ -382,7 +469,7 @@ namespace AiDesk
 						{
 							BeginInvoke(new Action(delegate
 							{
-								AppendConsoleText(chunk, isErr);
+								AppendConsoleText(chunk, isErr, Color.Empty);
 							}));
 						}
 						catch
@@ -400,7 +487,7 @@ namespace AiDesk
 					imagePanel.Visible = false;
 					webBrowser.Navigate(new Uri(res.HtmlFilePath).AbsoluteUri);
 					outputTabs.SelectedTab = visualTab;
-					AppendConsoleText("已渲染 HTML/SVG 预览：" + res.HtmlFilePath + "\r\n", false);
+					AppendConsoleText("已渲染 HTML/SVG 预览：" + res.HtmlFilePath + "\r\n", false, Color.Empty);
 				}
 				else if (res.ImagePaths != null && res.ImagePaths.Count > 0)
 				{
@@ -410,15 +497,15 @@ namespace AiDesk
 					imageNavBar.Visible = (previewImages.Count > 1);
 					ShowPreviewImage(0);
 					outputTabs.SelectedTab = visualTab;
-					AppendConsoleText(string.Format("\r\n[已捕获 {0} 张可视化图像，请查看右侧“图形 / 网页预览”标签页]\r\n", previewImages.Count), false);
+					AppendConsoleText(string.Format("\r\n[已捕获 {0} 张可视化图像，请查看右侧“图形 / 网页预览”标签页]\r\n", previewImages.Count), false, Color.Empty);
 				}
 				else if (string.IsNullOrWhiteSpace(consoleBox.Text))
 				{
-					if (!string.IsNullOrWhiteSpace(res.Stdout)) AppendConsoleText(res.Stdout, false);
-					if (!string.IsNullOrWhiteSpace(res.Stderr)) AppendConsoleText(res.Stderr, true);
+					if (!string.IsNullOrWhiteSpace(res.Stdout)) AppendConsoleText(res.Stdout, false, Color.Empty);
+					if (!string.IsNullOrWhiteSpace(res.Stderr)) AppendConsoleText(res.Stderr, true, Color.Empty);
 					if (string.IsNullOrWhiteSpace(consoleBox.Text))
 					{
-						AppendConsoleText(res.Success ? "(程序已正常退出，无控制台输出)\r\n" : (res.Summary + "\r\n"), !res.Success);
+						AppendConsoleText(res.Success ? "(程序已正常退出，无控制台输出)\r\n" : (res.Summary + "\r\n"), !res.Success, Color.Empty);
 					}
 				}
 
@@ -430,7 +517,7 @@ namespace AiDesk
 				if (!IsDisposed)
 				{
 					statusLabel.Text = "已停止运行";
-					AppendConsoleText("\r\n[已手动停止运行]\r\n", true);
+					AppendConsoleText("\r\n[已手动停止运行]\r\n", true, Color.Empty);
 				}
 			}
 			catch (Exception ex)
@@ -438,11 +525,12 @@ namespace AiDesk
 				if (!IsDisposed)
 				{
 					statusLabel.Text = "运行异常：" + ex.Message;
-					AppendConsoleText("\r\n[异常] " + ex.Message + "\r\n", true);
+					AppendConsoleText("\r\n[异常] " + ex.Message + "\r\n", true, Color.Empty);
 				}
 			}
 			finally
 			{
+				isRunning = false;
 				if (!IsDisposed)
 				{
 					runButton.Enabled = true;
@@ -451,12 +539,19 @@ namespace AiDesk
 			}
 		}
 
-		private void AppendConsoleText(string text, bool isError)
+		private void AppendConsoleText(string text, bool isError, Color overrideColor)
 		{
 			if (IsDisposed || consoleBox.IsDisposed || string.IsNullOrEmpty(text)) return;
 			consoleBox.SelectionStart = consoleBox.TextLength;
 			consoleBox.SelectionLength = 0;
-			consoleBox.SelectionColor = isError ? Color.FromArgb(248, 113, 113) : Color.FromArgb(226, 232, 240);
+			if (!overrideColor.IsEmpty)
+			{
+				consoleBox.SelectionColor = overrideColor;
+			}
+			else
+			{
+				consoleBox.SelectionColor = isError ? Color.FromArgb(248, 113, 113) : Color.FromArgb(226, 232, 240);
+			}
 			consoleBox.AppendText(text);
 			consoleBox.SelectionColor = consoleBox.ForeColor;
 			consoleBox.ScrollToCaret();

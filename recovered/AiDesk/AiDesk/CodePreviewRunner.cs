@@ -66,6 +66,7 @@ namespace AiDesk
 		private readonly string sandboxDir;
 		private ProcessJob activeJob;
 		private Process activeProcess;
+		private StreamWriter activeStdin;
 		private bool disposed;
 
 		public CodePreviewRunner(string appRoot)
@@ -232,10 +233,89 @@ namespace AiDesk
 				"</head><body>" + s + "</body></html>";
 		}
 
+		public static bool IsInteractiveConsoleCode(PreviewLanguage lang, string code)
+		{
+			string s = code ?? "";
+			if (lang == PreviewLanguage.CSharp)
+			{
+				return s.IndexOf("Console.ReadLine", StringComparison.Ordinal) >= 0 ||
+					s.IndexOf("Console.Read(", StringComparison.Ordinal) >= 0 ||
+					s.IndexOf("Console.ReadKey", StringComparison.Ordinal) >= 0;
+			}
+			if (lang == PreviewLanguage.Python)
+			{
+				return Regex.IsMatch(s, @"\binput\s*\(|sys\.stdin");
+			}
+			if (lang == PreviewLanguage.Java)
+			{
+				return s.IndexOf("Scanner", StringComparison.Ordinal) >= 0 ||
+					s.IndexOf("System.in", StringComparison.Ordinal) >= 0 ||
+					s.IndexOf("BufferedReader", StringComparison.Ordinal) >= 0;
+			}
+			if (lang == PreviewLanguage.C || lang == PreviewLanguage.Cpp)
+			{
+				return Regex.IsMatch(s, @"\b(scanf|gets|fgets|getline|cin)\b");
+			}
+			return false;
+		}
+
+		/// <summary>
+		/// 向正在运行的交互式控制台进程实时发送一行输入（不关闭 stdin，支持 while(true) 多轮连续交互）。
+		/// </summary>
+		public bool SendInputLine(string line)
+		{
+			lock (runLock)
+			{
+				if (activeStdin == null || activeProcess == null || activeProcess.HasExited)
+				{
+					return false;
+				}
+				try
+				{
+					activeStdin.WriteLine(line ?? "");
+					activeStdin.Flush();
+					return true;
+				}
+				catch
+				{
+					return false;
+				}
+			}
+		}
+
+		public void CloseInputStream()
+		{
+			lock (runLock)
+			{
+				try
+				{
+					if (activeStdin != null)
+					{
+						activeStdin.Close();
+						activeStdin = null;
+					}
+				}
+				catch
+				{
+				}
+			}
+		}
+
 		public void StopCurrentProcess()
 		{
 			lock (runLock)
 			{
+				try
+				{
+					if (activeStdin != null)
+					{
+						activeStdin.Close();
+						activeStdin = null;
+					}
+				}
+				catch
+				{
+				}
 				try
 				{
 					if (activeProcess != null && !activeProcess.HasExited)
@@ -424,8 +504,9 @@ namespace AiDesk
 				{ "PYTHONDONTWRITEBYTECODE", "1" }
 			};
 
-			int timeoutMs = (res.RenderKind == PreviewRenderKind.Gui) ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
-			ExecuteProcess(pyExe, "-B \"" + scriptPath + "\"", sandboxDir, env, request.StdinText, timeoutMs, res, onChunk, ct);
+			bool interactive = IsInteractiveConsoleCode(PreviewLanguage.Python, request.Code) && string.IsNullOrEmpty(request.StdinText);
+			int timeoutMs = (res.RenderKind == PreviewRenderKind.Gui || interactive) ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
+			ExecuteProcess(pyExe, "-u -B \"" + scriptPath + "\"", sandboxDir, env, request.StdinText, timeoutMs, interactive, res, onChunk, ct);
 
 			if (res.RenderKind == PreviewRenderKind.Chart && Directory.Exists(chartDir))
 			{
@@ -474,7 +555,7 @@ namespace AiDesk
 				target, exePath, csPath);
 
 			CodePreviewResult compileRes = new CodePreviewResult { Language = PreviewLanguage.CSharp, RenderKind = PreviewRenderKind.Console };
-			ExecuteProcess(csc, cscArgs, sandboxDir, null, null, 20000, compileRes, null, ct);
+			ExecuteProcess(csc, cscArgs, sandboxDir, null, null, 20000, false, compileRes, null, ct);
 
 			if (!compileRes.Success || !File.Exists(exePath))
 			{
@@ -495,12 +576,15 @@ namespace AiDesk
 				return;
 			}
 
+			bool interactive = !isGui && IsInteractiveConsoleCode(PreviewLanguage.CSharp, request.Code) && string.IsNullOrEmpty(request.StdinText);
 			if (onChunk != null)
 			{
-				onChunk(isGui ? "[编译成功] 正在启动 C# WinForms 桌面窗口（关闭窗口或点击“停止”结束）...\r\n" : "[编译成功] 开始运行程序...\r\n", false);
+				if (isGui) onChunk("[编译成功] 正在启动 C# WinForms 桌面窗口（关闭窗口或点击“停止”结束）...\r\n", false);
+				else if (interactive) onChunk("[编译成功] 交互模式已启动：请在下方输入框输入内容并按回车发送，点击“停止”可结束程序。\r\n", false);
+				else onChunk("[编译成功] 开始运行程序...\r\n", false);
 			}
-			int timeoutMs = isGui ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
-			ExecuteProcess(exePath, "", sandboxDir, null, request.StdinText, timeoutMs, res, onChunk, ct);
+			int timeoutMs = (isGui || interactive) ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
+			ExecuteProcess(exePath, "", sandboxDir, null, request.StdinText, timeoutMs, interactive, res, onChunk, ct);
 		}
 
 		private bool TryRunCSharpWithDotnet(string dotnetExe, CodePreviewRequest request, CodePreviewResult res, Action<string, bool> onChunk, CancellationToken ct)
@@ -515,8 +599,9 @@ namespace AiDesk
 					: "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>";
 				File.WriteAllText(Path.Combine(projDir, "Preview.csproj"), csproj, new UTF8Encoding(false));
 				File.WriteAllText(Path.Combine(projDir, "Program.cs"), request.Code ?? "", new UTF8Encoding(false));
-				int timeoutMs = isGui ? 0 : Math.Max(15000, request.ConsoleTimeoutMs + 10000);
-				ExecuteProcess(dotnetExe, "run --nologo", projDir, null, request.StdinText, timeoutMs, res, onChunk, ct);
+				bool interactive = !isGui && IsInteractiveConsoleCode(PreviewLanguage.CSharp, request.Code) && string.IsNullOrEmpty(request.StdinText);
+				int timeoutMs = (isGui || interactive) ? 0 : Math.Max(15000, request.ConsoleTimeoutMs + 10000);
+				ExecuteProcess(dotnetExe, "run --nologo", projDir, null, request.StdinText, timeoutMs, interactive, res, onChunk, ct);
 				return res.Success || !string.IsNullOrWhiteSpace(res.Stdout);
 			}
 			catch
@@ -543,7 +628,7 @@ namespace AiDesk
 			File.WriteAllText(javaFile, request.Code ?? "", new UTF8Encoding(false));
 
 			CodePreviewResult compileRes = new CodePreviewResult { Language = PreviewLanguage.Java, RenderKind = PreviewRenderKind.Console };
-			ExecuteProcess(javac, "-encoding UTF-8 \"" + javaFile + "\"", sandboxDir, null, null, 20000, compileRes, null, ct);
+			ExecuteProcess(javac, "-encoding UTF-8 \"" + javaFile + "\"", sandboxDir, null, null, 20000, false, compileRes, null, ct);
 			if (!compileRes.Success)
 			{
 				res.Success = false;
@@ -555,12 +640,15 @@ namespace AiDesk
 			}
 
 			bool isGui = (res.RenderKind == PreviewRenderKind.Gui);
+			bool interactive = !isGui && IsInteractiveConsoleCode(PreviewLanguage.Java, request.Code) && string.IsNullOrEmpty(request.StdinText);
 			if (onChunk != null)
 			{
-				onChunk(isGui ? "[编译成功] 正在启动 Java Swing/AWT 窗口...\r\n" : "[编译成功] 开始运行 " + className + "...\r\n", false);
+				if (isGui) onChunk("[编译成功] 正在启动 Java Swing/AWT 窗口...\r\n", false);
+				else if (interactive) onChunk("[编译成功] 交互模式已启动：请在下方输入框输入内容并按回车发送。\r\n", false);
+				else onChunk("[编译成功] 开始运行 " + className + "...\r\n", false);
 			}
-			int timeoutMs = isGui ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
-			ExecuteProcess(javaExe, "-Dfile.encoding=UTF-8 -cp \"" + sandboxDir + "\" " + className, sandboxDir, null, request.StdinText, timeoutMs, res, onChunk, ct);
+			int timeoutMs = (isGui || interactive) ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
+			ExecuteProcess(javaExe, "-Dfile.encoding=UTF-8 -cp \"" + sandboxDir + "\" " + className, sandboxDir, null, request.StdinText, timeoutMs, interactive, res, onChunk, ct);
 		}
 
 		private void RunCCpp(CodePreviewRequest request, CodePreviewResult res, Action<string, bool> onChunk, CancellationToken ct, bool isCpp)
@@ -580,7 +668,7 @@ namespace AiDesk
 			File.WriteAllText(srcPath, request.Code ?? "", new UTF8Encoding(false));
 
 			CodePreviewResult compileRes = new CodePreviewResult { Language = res.Language, RenderKind = PreviewRenderKind.Console };
-			ExecuteProcess(compiler, "\"" + srcPath + "\" -o \"" + exePath + "\"", sandboxDir, null, null, 20000, compileRes, null, ct);
+			ExecuteProcess(compiler, "\"" + srcPath + "\" -o \"" + exePath + "\"", sandboxDir, null, null, 20000, false, compileRes, null, ct);
 			if (!compileRes.Success || !File.Exists(exePath))
 			{
 				res.Success = false;
@@ -591,7 +679,9 @@ namespace AiDesk
 				return;
 			}
 
-			ExecuteProcess(exePath, "", sandboxDir, null, request.StdinText, Math.Max(3000, request.ConsoleTimeoutMs), res, onChunk, ct);
+			bool interactive = IsInteractiveConsoleCode(res.Language, request.Code) && string.IsNullOrEmpty(request.StdinText);
+			int timeoutMs = interactive ? 0 : Math.Max(3000, request.ConsoleTimeoutMs);
+			ExecuteProcess(exePath, "", sandboxDir, null, request.StdinText, timeoutMs, interactive, res, onChunk, ct);
 		}
 
 		private bool TryLocateJdk(out string javac, out string javaExe)
@@ -657,6 +747,7 @@ namespace AiDesk
 			Dictionary<string, string> envVars,
 			string stdinText,
 			int timeoutMs,
+			bool keepStdinOpen,
 			CodePreviewResult res,
 			Action<string, bool> onChunk,
 			CancellationToken ct)
@@ -693,46 +784,6 @@ namespace AiDesk
 			Process proc = new Process { StartInfo = psi };
 			ProcessJob job = new ProcessJob();
 
-			proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
-			{
-				if (e.Data == null) return;
-				string line = e.Data + "\r\n";
-				bool emit = false;
-				lock (outLock)
-				{
-					if (capturedBytes < MaxOutputBytes)
-					{
-						stdoutBuf.Append(line);
-						capturedBytes += line.Length * 2;
-						emit = true;
-					}
-					else if (!outputCapped)
-					{
-						outputCapped = true;
-						stdoutBuf.AppendLine("\r\n[输出已达 256KB 上限，为防止低配内存溢出已截断后续输出]");
-						emit = true;
-						line = "\r\n[输出已达 256KB 上限，已截断]\r\n";
-					}
-				}
-				if (emit && onChunk != null) onChunk(line, false);
-			};
-			proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
-			{
-				if (e.Data == null) return;
-				string line = e.Data + "\r\n";
-				bool emit = false;
-				lock (outLock)
-				{
-					if (capturedBytes < MaxOutputBytes)
-					{
-						stderrBuf.Append(line);
-						capturedBytes += line.Length * 2;
-						emit = true;
-					}
-				}
-				if (emit && onChunk != null) onChunk(line, true);
-			};
-
 			lock (runLock)
 			{
 				if (disposed) throw new ObjectDisposedException("CodePreviewRunner");
@@ -745,8 +796,57 @@ namespace AiDesk
 				proc.Start();
 				ComputeProfile profile = SystemGuard.DetectCurrentProfile(false);
 				SystemGuard.ApplyProcessGuard(proc, job, profile, true);
-				proc.BeginOutputReadLine();
-				proc.BeginErrorReadLine();
+
+				lock (runLock)
+				{
+					activeStdin = proc.StandardInput;
+				}
+
+				// 使用字符流分块实时读取（即使 Console.Write / input() 不带换行也能 1ms 内实时显示提示语！）
+				Action<StreamReader, StringBuilder, bool> pumpReader = delegate(StreamReader reader, StringBuilder buf, bool isErr)
+				{
+					char[] chunk = new char[512];
+					try
+					{
+						while (true)
+						{
+							int n = reader.Read(chunk, 0, chunk.Length);
+							if (n <= 0) break;
+							string s = new string(chunk, 0, n);
+							bool emit = false;
+							bool killSpam = false;
+							lock (outLock)
+							{
+								if (capturedBytes < MaxOutputBytes)
+								{
+									buf.Append(s);
+									capturedBytes += n * 2;
+									emit = true;
+								}
+								else if (!outputCapped)
+								{
+									outputCapped = true;
+									s = "\r\n[输出已达 256KB 上限，检测到疑似死循环刷屏，已自动终止]\r\n";
+									buf.Append(s);
+									emit = true;
+									killSpam = true;
+								}
+							}
+							if (emit && onChunk != null) onChunk(s, isErr);
+							if (killSpam)
+							{
+								StopCurrentProcess();
+								break;
+							}
+						}
+					}
+					catch
+					{
+					}
+				};
+
+				Task outPump = Task.Run(delegate { pumpReader(proc.StandardOutput, stdoutBuf, false); });
+				Task errPump = Task.Run(delegate { pumpReader(proc.StandardError, stderrBuf, true); });
 
 				try
 				{
@@ -757,8 +857,12 @@ namespace AiDesk
 						{
 							proc.StandardInput.WriteLine();
 						}
+						proc.StandardInput.Flush();
 					}
-					proc.StandardInput.Close();
+					if (!keepStdinOpen)
+					{
+						CloseInputStream();
+					}
 				}
 				catch
 				{
@@ -780,11 +884,7 @@ namespace AiDesk
 					exited = true;
 				}
 
-				if (exited)
-				{
-					// 确保异步 OutputDataReceived / ErrorDataReceived 全部刷完
-					try { proc.WaitForExit(); } catch { }
-				}
+				try { Task.WaitAll(new Task[] { outPump, errPump }, 1500); } catch { }
 
 				int exitCode = -1;
 				try { exitCode = proc.ExitCode; } catch { }
@@ -802,6 +902,12 @@ namespace AiDesk
 					res.Cancelled = true;
 					res.Success = false;
 					res.Summary = "已手动停止";
+				}
+				else if (outputCapped)
+				{
+					res.TimedOut = true;
+					res.Success = false;
+					res.Summary = "输出超 256KB 上限已自动熔断（疑似死循环）";
 				}
 				else if (res.TimedOut)
 				{
