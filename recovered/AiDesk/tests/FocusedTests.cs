@@ -81,6 +81,7 @@ internal static class FocusedTests
             TestV441DualWindowSlotAndLockedCleanup();
             TestV441ChartCapNaturalOrderAndCorruptImage();
             TestV442ModernCSharpTopLevelAndInterpolatedStrings();
+            TestV443UsbRealChatSnippets();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -1713,6 +1714,87 @@ internal static class FocusedTests
                 "Modern C# top-level + interpolation run failed: " + res.Summary + " | " + res.Stderr);
         }
         Console.WriteLine("  [PASS] v4.4.2 Modern C# top-level statements & $\"...\" interpolation (.NET SDK + C# 5.0 fallback)");
+    }
+
+    private static void TestV443UsbRealChatSnippets()
+    {
+        using (CodePreviewRunner runner = new CodePreviewRunner(ResolveTestAppRoot()))
+        {
+            // 1. 复现 U 盘聊天记录中的现代 C# Calculator（含 input?.ToLower() 与 $"结果: {result}"）
+            string calcCode =
+                "using System;\n" +
+                "class Calculator {\n" +
+                "  static void Main() {\n" +
+                "    while (true) {\n" +
+                "      Console.Write(\"CALC_PROMPT:\");\n" +
+                "      string input = Console.ReadLine();\n" +
+                "      if (input?.ToLower() == \"quit\") break;\n" +
+                "      Console.WriteLine($\"结果: {input}\");\n" +
+                "    }\n" +
+                "  }\n" +
+                "}";
+            StringBuilder acc = new StringBuilder();
+            int prompts = 0;
+            int scanned = 0;
+            System.Threading.Tasks.Task<CodePreviewResult> calcTask = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "csharp",
+                Code = calcCode,
+                InputMode = PreviewInputMode.InteractiveLine,
+                InputModeExplicit = true,
+                ConsoleTimeoutMs = 20000
+            }, delegate(string chunk, bool isErr)
+            {
+                if (!isErr && !string.IsNullOrEmpty(chunk))
+                {
+                    lock (acc)
+                    {
+                        acc.Append(chunk);
+                        string cur = acc.ToString();
+                        int idx = cur.IndexOf("CALC_PROMPT:", scanned, StringComparison.Ordinal);
+                        while (idx >= 0)
+                        {
+                            scanned = idx + "CALC_PROMPT:".Length;
+                            int c = System.Threading.Interlocked.Increment(ref prompts);
+                            if (c == 1) runner.SendInputLine("2+3");
+                            else if (c == 2) runner.SendInputLine("quit");
+                            idx = cur.IndexOf("CALC_PROMPT:", scanned, StringComparison.Ordinal);
+                        }
+                    }
+                }
+            }, System.Threading.CancellationToken.None);
+            Assert(calcTask.Wait(25000), "USB Calculator modern C# timed out");
+            Assert(calcTask.Result.Success && calcTask.Result.Stdout.Contains("结果: 2+3"), "USB Calculator failed: " + calcTask.Result.Stderr);
+
+            // 2. 复现 U 盘聊天记录中的 CSharpStageExamB.InheritanceExam（含 static void Test()、无 Main()、含 $"..."）
+            string examCode =
+                "namespace CSharpStageExamB {\n" +
+                "  abstract class Shape { protected string _name = \"\"; public abstract double Area(); public void Show() { System.Console.WriteLine($\"图形：{_name}\"); } }\n" +
+                "  class Circle : Shape { double _r; public Circle(double r) { _r = r; _name = \"圆\"; } public override double Area() { return 3.14 * _r * _r; } }\n" +
+                "  static class InheritanceExam { public static void Test() { Shape s = new Circle(2); s.Show(); System.Console.WriteLine(s.Area()); } }\n" +
+                "}";
+            CodePreviewResult examRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "csharp",
+                Code = examCode,
+                InputMode = PreviewInputMode.None,
+                InputModeExplicit = true,
+                ConsoleTimeoutMs = 20000
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(examRes.Success && examRes.Stdout.Contains("图形：圆") && examRes.Stdout.Contains("12.56"), "USB Exam Test() auto-harness failed: " + examRes.Stderr);
+
+            // 3. 复现 U 盘聊天记录中的局部方法片段（无 class/Main）必须给出清晰中文提示而非晦涩 CS1518
+            string partialMethod = "static double EvaluateSimpleExpression(string expr) { return 0; }";
+            CodePreviewResult partialRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "csharp",
+                Code = partialMethod,
+                InputMode = PreviewInputMode.None,
+                InputModeExplicit = true
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(!partialRes.Success && partialRes.EndReason == PreviewEndReason.CompileError && partialRes.Stderr.Contains("局部方法片段"), "Partial method snippet must give clear Chinese hint: " + partialRes.Stderr);
+        }
+        Console.WriteLine("  [PASS] v4.4.3 USB real chat snippets (modern C# Calculator, Test() auto-Main harness & partial-method hint)");
     }
 
     private static void Assert(bool condition, string message)

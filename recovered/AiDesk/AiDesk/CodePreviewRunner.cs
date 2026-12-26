@@ -1134,6 +1134,46 @@ namespace AiDesk
 			res.SkippedImageCount = skipped;
 		}
 
+		/// <summary>
+		/// 识别仅为局部方法片段的 C# 代码块（无 class/namespace/Main，且以方法声明开头），避免报晦涩的 CS1518。
+		/// </summary>
+		internal static bool IsStandaloneCSharpMethodSnippet(string code)
+		{
+			string s = (code ?? "").Trim();
+			if (string.IsNullOrEmpty(s)) return false;
+			if (Regex.IsMatch(s, @"\b(class|struct|namespace|interface|enum|record)\s+[A-Za-z_]", RegexOptions.Multiline)) return false;
+			if (Regex.IsMatch(s, @"\bstatic\s+(?:async\s+)?(?:void|int|Task(?:<int>)?)\s+Main\s*\(", RegexOptions.Multiline)) return false;
+			return Regex.IsMatch(s, @"^\s*(?://[^\n]*\n|\s)*(?:public|private|protected|internal|static)\s+(?:static\s+)?[A-Za-z0-9_<>\[\],\.\?]+\s+[A-Za-z_][A-Za-z0-9_]*\s*\(", RegexOptions.Multiline);
+		}
+
+		/// <summary>
+		/// 对包含类定义与 static void Test() 但缺少 Main() 的教学/机试 C# 代码块，自动追加 Main 入口调用 Test()。
+		/// </summary>
+		internal static bool TryInjectCSharpTestMainHarness(string code, out string wrapped, out string targetCall)
+		{
+			wrapped = code ?? "";
+			targetCall = null;
+			if (string.IsNullOrWhiteSpace(wrapped)) return false;
+			if (Regex.IsMatch(wrapped, @"\bstatic\s+(?:async\s+)?(?:void|int|Task(?:<int>)?)\s+Main\s*\(", RegexOptions.Multiline))
+			{
+				return false;
+			}
+			Match testMethod = Regex.Match(wrapped, @"\bpublic\s+static\s+void\s+Test\s*\(\s*\)", RegexOptions.Multiline);
+			if (!testMethod.Success) return false;
+
+			// 查找包含 Test() 的最后一个 class 名称与外层 namespace（如有）
+			string prefix = wrapped.Substring(0, testMethod.Index);
+			MatchCollection classes = Regex.Matches(prefix, @"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b");
+			if (classes.Count == 0) return false;
+			string className = classes[classes.Count - 1].Groups[1].Value;
+
+			Match nsMatch = Regex.Match(prefix, @"\bnamespace\s+([A-Za-z_][A-Za-z0-9_\.]*)\b");
+			string fullType = nsMatch.Success ? (nsMatch.Groups[1].Value + "." + className) : className;
+			targetCall = fullType + ".Test()";
+			wrapped = wrapped + "\r\n\r\ninternal static class _AiDeskPreviewEntry\r\n{\r\n    static void Main()\r\n    {\r\n        " + targetCall + ";\r\n    }\r\n}\r\n";
+			return true;
+		}
+
 		private void RunCSharp(
 			CodePreviewRequest request,
 			CodePreviewResult res,
@@ -1143,6 +1183,47 @@ namespace AiDesk
 			Action<string, bool> onChunk,
 			CancellationToken ct)
 		{
+			string effectiveCode = request.Code ?? "";
+			if (IsStandaloneCSharpMethodSnippet(effectiveCode))
+			{
+				res.Success = false;
+				res.EndReason = PreviewEndReason.CompileError;
+				res.ExitCode = 1;
+				res.Summary = "当前代码块仅为局部方法片段（缺少 class 与 Main 入口）";
+				res.Stderr = "当前代码块仅为局部方法片段（缺少 class 和 Main 入口），无法单独编译运行。\r\n建议：请点击包含完整 class 与 Main() 的代码块进行预览，或点击“请 AI 分析”让助手补全为完整可运行单文件程序。";
+				if (onChunk != null) onChunk(res.Stderr + "\r\n", true);
+				return;
+			}
+
+			string harnessedCode;
+			string harnessCall;
+			if (TryInjectCSharpTestMainHarness(effectiveCode, out harnessedCode, out harnessCall))
+			{
+				effectiveCode = harnessedCode;
+				if (onChunk != null)
+				{
+					onChunk("[自动入口] 检测到代码缺少 Main()，已自动生成入口调用 " + harnessCall + "\r\n", false);
+				}
+			}
+
+			CodePreviewRequest effectiveRequest = new CodePreviewRequest
+			{
+				RunId = request.RunId,
+				RawLanguage = request.RawLanguage,
+				ExplicitLanguage = request.ExplicitLanguage,
+				Code = effectiveCode,
+				InputMode = request.InputMode,
+				InputModeExplicit = request.InputModeExplicit,
+				StdinText = request.StdinText,
+				CompileTimeoutMs = request.CompileTimeoutMs,
+				ConsoleTimeoutMs = request.ConsoleTimeoutMs,
+				InteractiveTimeoutMs = request.InteractiveTimeoutMs,
+				PolicyAllowsRun = request.PolicyAllowsRun,
+				UserRequestedRun = request.UserRequestedRun,
+				RequireProcessGuard = request.RequireProcessGuard,
+				ProcessGuardHook = request.ProcessGuardHook
+			};
+
 			string csc = LocateFrameworkCsc();
 			string dotnetExe = FindExecutableInPath("dotnet.exe");
 
@@ -1150,7 +1231,7 @@ namespace AiDesk
 			{
 				if (!string.IsNullOrEmpty(dotnetExe) && HasDotnetSdkInstalled(dotnetExe))
 				{
-					TryRunCSharpWithDotnet(dotnetExe, request, res, runDir, inputMode, onChunk, ct);
+					TryRunCSharpWithDotnet(dotnetExe, effectiveRequest, res, runDir, inputMode, onChunk, ct);
 					return;
 				}
 				res.Success = false;
@@ -1162,7 +1243,7 @@ namespace AiDesk
 
 			string csPath = Path.Combine(runDir, "Program.cs");
 			string exePath = Path.Combine(runDir, "PreviewApp.exe");
-			File.WriteAllText(csPath, request.Code ?? "", new UTF8Encoding(false));
+			File.WriteAllText(csPath, effectiveCode, new UTF8Encoding(false));
 
 			bool isGui = (res.RenderKind == PreviewRenderKind.Gui);
 			string target = isGui ? "winexe" : "exe";
@@ -1172,7 +1253,7 @@ namespace AiDesk
 
 			Stopwatch compileSw = Stopwatch.StartNew();
 			CodePreviewResult compileRes = new CodePreviewResult { RunId = res.RunId, Language = PreviewLanguage.CSharp, RenderKind = PreviewRenderKind.Console };
-			ExecuteProcess(csc, cscArgs, runDir, null, request, PreviewInputMode.None, Math.Max(5000, request.CompileTimeoutMs), true, compileRes, null, ct);
+			ExecuteProcess(csc, cscArgs, runDir, null, effectiveRequest, PreviewInputMode.None, Math.Max(5000, effectiveRequest.CompileTimeoutMs), true, compileRes, null, ct);
 			compileSw.Stop();
 			res.CompileElapsedMs = compileSw.ElapsedMilliseconds;
 			res.GuardReport = compileRes.GuardReport;
@@ -1186,29 +1267,29 @@ namespace AiDesk
 			if (!compileRes.Success || !File.Exists(exePath))
 			{
 				string cscErr = string.IsNullOrWhiteSpace(compileRes.Stderr) ? compileRes.Stdout : compileRes.Stderr;
-				// 1. 疑似现代 C# 语法（$"..." / 顶层语句 / record 等）且本机装有 .NET SDK 时，优先用本地 .NET SDK 离线构建运行
-				if (!string.IsNullOrEmpty(dotnetExe) && LooksLikeModernCSharpError(request.Code, cscErr) && HasDotnetSdkInstalled(dotnetExe))
+				// 1. 疑似现代 C# 语法（$"..." / ?. / 顶层语句 / record 等）且本机装有 .NET SDK 时，优先用本地 .NET SDK 离线构建运行
+				if (!string.IsNullOrEmpty(dotnetExe) && LooksLikeModernCSharpError(effectiveCode, cscErr) && HasDotnetSdkInstalled(dotnetExe))
 				{
-					if (TryRunCSharpWithDotnet(dotnetExe, request, res, runDir, inputMode, onChunk, ct))
+					if (TryRunCSharpWithDotnet(dotnetExe, effectiveRequest, res, runDir, inputMode, onChunk, ct))
 					{
 						return;
 					}
 				}
 				// 2. 无 .NET SDK 时，尝试对常见现代 C# 教学语法（$"..." 插值与顶层语句）做确定性 C# 5.0 兼容适配后重编
 				string adaptedCode;
-				if (LooksLikeModernCSharpError(request.Code, cscErr) && TryAdaptModernCSharpForFrameworkCsc(request.Code, out adaptedCode))
+				if (LooksLikeModernCSharpError(effectiveCode, cscErr) && TryAdaptModernCSharpForFrameworkCsc(effectiveCode, out adaptedCode))
 				{
 					File.WriteAllText(csPath, adaptedCode, new UTF8Encoding(false));
 					CodePreviewResult retryCompile = new CodePreviewResult { RunId = res.RunId, Language = PreviewLanguage.CSharp, RenderKind = PreviewRenderKind.Console };
-					ExecuteProcess(csc, cscArgs, runDir, null, request, PreviewInputMode.None, Math.Max(5000, request.CompileTimeoutMs), true, retryCompile, null, ct);
+					ExecuteProcess(csc, cscArgs, runDir, null, effectiveRequest, PreviewInputMode.None, Math.Max(5000, effectiveRequest.CompileTimeoutMs), true, retryCompile, null, ct);
 					if (retryCompile.Success && File.Exists(exePath))
 					{
 						if (onChunk != null)
 						{
 							onChunk("[兼容适配] 已将现代 C# 语法（插值字符串 / 顶层语句）自动适配为系统 csc.exe (C# 5.0) 运行...\r\n", false);
 						}
-						int adaptedTimeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
-						ExecuteProcess(exePath, "", runDir, null, request, inputMode, adaptedTimeoutMs, false, res, onChunk, ct);
+						int adaptedTimeoutMs = ComputeExecutionTimeoutMs(effectiveRequest, res.RenderKind, inputMode);
+						ExecuteProcess(exePath, "", runDir, null, effectiveRequest, inputMode, adaptedTimeoutMs, false, res, onChunk, ct);
 						return;
 					}
 				}
@@ -1227,8 +1308,8 @@ namespace AiDesk
 				else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 逐行交互模式已启动：请在下方输入内容并按回车发送。\r\n", false);
 				else onChunk("[编译成功] 开始运行程序...\r\n", false);
 			}
-			int timeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
-			ExecuteProcess(exePath, "", runDir, null, request, inputMode, timeoutMs, false, res, onChunk, ct);
+			int timeoutMs = ComputeExecutionTimeoutMs(effectiveRequest, res.RenderKind, inputMode);
+			ExecuteProcess(exePath, "", runDir, null, effectiveRequest, inputMode, timeoutMs, false, res, onChunk, ct);
 		}
 
 		private static bool LooksLikeModernCSharpError(string code, string compilerErr)

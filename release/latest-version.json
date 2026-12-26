@@ -1,5 +1,5 @@
 {
-  "version": "4.4.2",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.2/AiDesk.exe",
-  "notes": "AiDesk v4.4.2 现代 C# 预览兼容性修复：1.修复 TryRunCSharpWithDotnet 在新建临时工程误传 --no-restore 导致 NETSDK1004 失败的问题，自动探测本机 .NET SDK 版本(net6/net8/net9)离线构建运行；2.识别 CS1518/CS1022 顶层语句错误，并为未装 .NET SDK 的纯 Windows 机房新增 $\"...\" 插值字符串与顶层语句的 C# 5.0 自动兼容适配；3.52/52 全量回归通过且 V29 补丁清单校验一致"
+  "version": "4.4.3",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.3/AiDesk.exe",
+  "notes": "AiDesk v4.4.3 真实 U 盘聊天记录 C# 预览问题根治：1.现代 C#（含 input?.ToLower() 与 $\"...\" 插值）通过 .NET SDK 离线构建正常交互运行；2.对教学/机试中含 public static void Test() 但缺少 Main() 的类（如 InheritanceExam/MatrixSumExam）自动生成 Main 入口直接运行；3.对仅有局部方法片段的代码块给出明确中文提示而非晦涩 CS1518；4.升级请 AI 分析指令要求返回完整可运行单文件代码；5.53/53 全量回归通过"
 }

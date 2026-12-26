@@ -2632,7 +2632,7 @@ namespace AiDesk
 		{
 			if (req == null) return "";
 			StringBuilder sb = new StringBuilder();
-			sb.AppendLine("以下代码在本地预览运行报错，请仅基于下方失败代码快照与错误摘要分析出错原因并给出修复建议（不执行任何文件修改或工具调用）：");
+			sb.AppendLine("以下代码在本地预览运行报错，请仅基于下方失败代码快照与错误摘要分析出错原因，并输出**完整可运行的单文件代码**（C# 请务必包含完整 using、class 与 Main 入口，不要只输出单个方法片段；不执行任何文件修改或工具调用）：");
 			sb.AppendLine();
 			sb.Append("```").AppendLine(string.IsNullOrWhiteSpace(req.Language) ? "" : req.Language);
 			sb.AppendLine((req.FailedCode ?? "").TrimEnd());
