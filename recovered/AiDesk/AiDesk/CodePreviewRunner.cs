@@ -1455,6 +1455,38 @@ namespace AiDesk
 			return -1;
 		}
 
+		private static string ExtractConciseDotnetCompilerErrors(string rawOutput)
+		{
+			if (string.IsNullOrWhiteSpace(rawOutput)) return "";
+			string[] lines = rawOutput.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+			List<string> errLines = new List<string>();
+			HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+			for (int i = 0; i < lines.Length; i++)
+			{
+				string line = lines[i].Trim();
+				if (string.IsNullOrEmpty(line)) continue;
+				if (line.IndexOf(": error ", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					// 精简路径与尾部 [xxx.csproj] 噪声，保留 Program.cs(line,col): error CSxxxx: ...
+					int projIdx = line.LastIndexOf(" [", StringComparison.Ordinal);
+					if (projIdx > 0 && line.EndsWith(".csproj]", StringComparison.OrdinalIgnoreCase))
+					{
+						line = line.Substring(0, projIdx).TrimEnd();
+					}
+					line = Regex.Replace(line, @"^.*?(Program\.cs\(\d+,\d+\):)", "$1", RegexOptions.IgnoreCase);
+					if (seen.Add(line))
+					{
+						errLines.Add(line);
+					}
+				}
+			}
+			if (errLines.Count > 0)
+			{
+				return string.Join("\r\n", errLines.ToArray());
+			}
+			return rawOutput.Trim();
+		}
+
 		private static string DetectInstalledDotnetTfm(string dotnetExe)
 		{
 			try
@@ -1526,12 +1558,21 @@ namespace AiDesk
 
 				if (!buildRes.Success)
 				{
+					string rawErr = string.IsNullOrWhiteSpace(buildRes.Stderr) ? buildRes.Stdout : (buildRes.Stderr + "\r\n" + buildRes.Stdout);
+					// 若为 SDK 缺失/环境异常（NETSDK1045 等），返回 false 允许回退；否则为真实代码编译错误，必须直接透传给用户与 AI，绝不可被旧 csc.exe 的 CS1056 覆盖！
+					if (rawErr.IndexOf("NETSDK1045", StringComparison.OrdinalIgnoreCase) >= 0 ||
+						rawErr.IndexOf("NETSDK1004", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						return false;
+					}
+					string cleanErr = ExtractConciseDotnetCompilerErrors(rawErr);
 					res.Success = false;
 					res.EndReason = PreviewEndReason.CompileError;
 					res.ExitCode = buildRes.ExitCode;
-					res.Stderr = string.IsNullOrWhiteSpace(buildRes.Stderr) ? buildRes.Stdout : buildRes.Stderr;
-					res.Summary = ".NET SDK 离线构建失败";
-					return false;
+					res.Stderr = cleanErr;
+					res.Summary = "C# 编译失败 (" + res.ToolSource + ")";
+					if (onChunk != null && !string.IsNullOrEmpty(res.Stderr)) onChunk(res.Stderr + "\r\n", true);
+					return true;
 				}
 
 				if (onChunk != null)

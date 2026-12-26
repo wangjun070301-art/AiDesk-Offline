@@ -82,6 +82,7 @@ internal static class FocusedTests
             TestV441ChartCapNaturalOrderAndCorruptImage();
             TestV442ModernCSharpTopLevelAndInterpolatedStrings();
             TestV443UsbRealChatSnippets();
+            TestV444DotnetBuildErrorPreservedOverStaleCscError();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -1795,6 +1796,35 @@ internal static class FocusedTests
             Assert(!partialRes.Success && partialRes.EndReason == PreviewEndReason.CompileError && partialRes.Stderr.Contains("局部方法片段"), "Partial method snippet must give clear Chinese hint: " + partialRes.Stderr);
         }
         Console.WriteLine("  [PASS] v4.4.3 USB real chat snippets (modern C# Calculator, Test() auto-Main harness & partial-method hint)");
+    }
+
+    private static void TestV444DotnetBuildErrorPreservedOverStaleCscError()
+    {
+        // 复现 U 盘真实故障：代码同时含现代 C# $"..." 和真实逻辑错 token.IsNumber()，.NET SDK 必须透传真实 CS1061 而绝不可被旧 csc.exe 的 CS1056 覆盖
+        string brokenModernCs =
+            "using System;\n" +
+            "class CalcDemo {\n" +
+            "  static void Main() {\n" +
+            "    string token = \"12\";\n" +
+            "    if (token.IsNumber()) Console.WriteLine($\"OK={token}\");\n" +
+            "  }\n" +
+            "}";
+        using (CodePreviewRunner runner = new CodePreviewRunner(ResolveTestAppRoot()))
+        {
+            CodePreviewResult res = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "csharp",
+                Code = brokenModernCs,
+                InputMode = PreviewInputMode.None,
+                InputModeExplicit = true,
+                ConsoleTimeoutMs = 20000
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(!res.Success && res.EndReason == PreviewEndReason.CompileError, "Broken modern C# must report CompileError");
+            Assert(res.Stderr != null && res.Stderr.Contains("CS1061") && res.Stderr.Contains("IsNumber"),
+                "Must surface real .NET SDK CS1061 error, got: " + res.Stderr);
+            Assert(!res.Stderr.Contains("CS1056"), "Must NOT overwrite .NET SDK error with stale csc.exe CS1056 error: " + res.Stderr);
+        }
+        Console.WriteLine("  [PASS] v4.4.4 .NET SDK real compile errors preserved cleanly (never overwritten by stale csc CS1056)");
     }
 
     private static void Assert(bool condition, string message)

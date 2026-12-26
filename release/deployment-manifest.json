@@ -24,11 +24,11 @@
   },
   "patch": {
     "file": "aidesk-update.zip",
-    "sha256": "60a7e24e6c8122051e2afd5b51d31ef4fc2636bb2b9e974eff62b53f937da75e",
+    "sha256": "0ec76701b9fe8abb2cb3fac3f00a181b15771f64acf82ed8e01b5661dbc26882",
     "files": [
       {
         "path": "AiDesk.exe",
-        "sha256": "00921cda35e3ca68e37fed4aa054e0392be69715ea0be8ff0651e82572990ed2"
+        "sha256": "3bc2f821188a89712d26373f88f67a8914ffeb19032051c94dcb70fc313df99d"
       },
       {
         "path": "config.json",

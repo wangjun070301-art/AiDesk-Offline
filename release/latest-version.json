@@ -1,5 +1,5 @@
 {
-  "version": "4.4.3",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.3/AiDesk.exe",
-  "notes": "AiDesk v4.4.3 真实 U 盘聊天记录 C# 预览问题根治：1.现代 C#（含 input?.ToLower() 与 $\"...\" 插值）通过 .NET SDK 离线构建正常交互运行；2.对教学/机试中含 public static void Test() 但缺少 Main() 的类（如 InheritanceExam/MatrixSumExam）自动生成 Main 入口直接运行；3.对仅有局部方法片段的代码块给出明确中文提示而非晦涩 CS1518；4.升级请 AI 分析指令要求返回完整可运行单文件代码；5.53/53 全量回归通过"
+  "version": "4.4.4",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.4/AiDesk.exe",
+  "notes": "AiDesk v4.4.4 现代 C# 真实报错透传修复：修复 TryRunCSharpWithDotnet 编译失败时返回 false 导致真实 .NET SDK 报错（如 CS1061 缺少 IsNumber、CS1503 类型不匹配）被旧版 csc.exe 的 CS1056 意外字符 $ 覆盖的缺陷；自动去重精简 MSBuild 噪声并把准确行号和报错直接展示给用户及请 AI 分析，54/54 全量回归通过"
 }
