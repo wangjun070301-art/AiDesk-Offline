@@ -36,8 +36,29 @@ namespace AiDesk
 		}
 	}
 
+	internal sealed class ImeSafeRichTextBox : RichTextBox
+	{
+		private const int WM_IME_STARTCOMPOSITION = 0x010D;
+		private const int WM_IME_ENDCOMPOSITION = 0x010E;
+
+		public bool IsImeComposing { get; private set; }
+
+		protected override void WndProc(ref Message m)
+		{
+			if (m.Msg == WM_IME_STARTCOMPOSITION)
+			{
+				IsImeComposing = true;
+			}
+			else if (m.Msg == WM_IME_ENDCOMPOSITION)
+			{
+				IsImeComposing = false;
+			}
+			base.WndProc(ref m);
+		}
+	}
+
 	/// <summary>
-	/// 内置多语言代码效果预览窗（v4.4.0）：
+	/// 内置多语言代码效果预览窗（v4.4.7）：
 	/// - 分离“查看源码”与“允许运行”：打开窗口不自动执行任何代码或网页；
 	/// - 显式语言切换、显式输入模式（无需输入 / 预置后 EOF / 逐行交互）、独立 EOF 与停止按钮；
 	/// - 运行中 50ms 批量节流刷屏 + 智能跟随滚动（上滚看旧日志时不抢滚动条）+ IME 防回车误发；
@@ -120,7 +141,8 @@ namespace AiDesk
 		private TabControl outputTabs;
 		private TabPage consoleTab;
 		private TabPage visualTab;
-		private RichTextBox consoleBox;
+		private ImeSafeRichTextBox consoleBox;
+		private int consoleInputStartIndex;
 		private WebBrowser webBrowser;
 		private Panel imagePanel;
 		private PictureBox pictureBox;
@@ -473,7 +495,7 @@ namespace AiDesk
 			consoleTab = new TabPage("控制台输出");
 			visualTab = new TabPage("图形 / 网页预览");
 
-			consoleBox = new RichTextBox
+			consoleBox = new ImeSafeRichTextBox
 			{
 				Dock = DockStyle.Fill,
 				ReadOnly = true,
@@ -483,6 +505,8 @@ namespace AiDesk
 				Font = new Font("Consolas", 10f),
 				WordWrap = true
 			};
+			consoleBox.KeyDown += OnConsoleKeyDown;
+			consoleBox.KeyPress += OnConsoleKeyPress;
 			consoleTab.Controls.Add(consoleBox);
 
 			webBrowser = new WebBrowser
@@ -693,36 +717,22 @@ namespace AiDesk
 			if (stdinPanel == null) return;
 			PreviewLanguage lang = GetSelectedLanguage();
 			PreviewInputMode mode = GetSelectedInputMode();
-			if (lang == PreviewLanguage.Unknown || lang == PreviewLanguage.Html || mode == PreviewInputMode.None)
+			// 仅在“预置输入”模式展示底部多行输入框；逐行交互直接在黑色控制台内敲字回车，界面零多余控件
+			if (lang == PreviewLanguage.Unknown || lang == PreviewLanguage.Html || mode != PreviewInputMode.PresetThenEof)
 			{
 				stdinPanel.Visible = false;
 				return;
 			}
 
 			stdinPanel.Visible = true;
-			if (mode == PreviewInputMode.PresetThenEof)
-			{
-				stdinTitle.Visible = true;
-				stdinTitle.Text = "预置输入（每行一条）：";
-				stdinBox.Multiline = true;
-				stdinBox.ScrollBars = ScrollBars.Vertical;
-				stdinBox.AcceptsReturn = true;
-				sendStdinButton.Visible = false;
-				eofStdinButton.Visible = false;
-				stdinPanel.Height = S(84);
-			}
-			else
-			{
-				stdinTitle.Visible = false;
-				stdinBox.Multiline = false;
-				stdinBox.ScrollBars = ScrollBars.None;
-				stdinBox.AcceptsReturn = false;
-				sendStdinButton.Visible = true;
-				eofStdinButton.Visible = false;
-				sendStdinButton.Enabled = isRunning && runner.IsInputStreamOpen;
-				int rowH = Math.Max(S(30), sendStdinButton.Height + S(2));
-				stdinPanel.Height = rowH + S(12);
-			}
+			stdinTitle.Visible = true;
+			stdinTitle.Text = "预置输入（每行一条）：";
+			stdinBox.Multiline = true;
+			stdinBox.ScrollBars = ScrollBars.Vertical;
+			stdinBox.AcceptsReturn = true;
+			sendStdinButton.Visible = false;
+			eofStdinButton.Visible = false;
+			stdinPanel.Height = S(84);
 		}
 
 		private void RefreshCapabilityUi()
@@ -846,6 +856,99 @@ namespace AiDesk
 			{
 				statusLabel.Text = text ?? "";
 			}
+		}
+
+		private void OnConsoleKeyDown(object sender, KeyEventArgs e)
+		{
+			if (consoleBox == null || consoleBox.ReadOnly || !isRunning || isStopping)
+			{
+				return;
+			}
+			if (GetSelectedInputMode() != PreviewInputMode.InteractiveLine)
+			{
+				return;
+			}
+			// 允许在任意位置 Ctrl+C 复制
+			if (e.Control && e.KeyCode == Keys.C)
+			{
+				return;
+			}
+			// Ctrl+D 发送输入结束信号 EOF
+			if (e.Control && e.KeyCode == Keys.D)
+			{
+				e.SuppressKeyPress = true;
+				OnSendEofClicked();
+				return;
+			}
+			if (e.KeyCode == Keys.Home)
+			{
+				e.SuppressKeyPress = true;
+				consoleBox.SelectionStart = Math.Min(consoleInputStartIndex, consoleBox.TextLength);
+				consoleBox.SelectionLength = 0;
+				return;
+			}
+			if (e.KeyCode == Keys.Back)
+			{
+				if (consoleBox.SelectionStart <= consoleInputStartIndex && consoleBox.SelectionLength == 0)
+				{
+					e.SuppressKeyPress = true;
+					return;
+				}
+				if (consoleBox.SelectionStart < consoleInputStartIndex)
+				{
+					e.SuppressKeyPress = true;
+					return;
+				}
+			}
+			if (e.KeyCode == Keys.Delete && consoleBox.SelectionStart < consoleInputStartIndex)
+			{
+				e.SuppressKeyPress = true;
+				return;
+			}
+			if (e.KeyCode == Keys.Left && consoleBox.SelectionStart <= consoleInputStartIndex && consoleBox.SelectionLength == 0)
+			{
+				e.SuppressKeyPress = true;
+				return;
+			}
+			if (e.KeyCode == Keys.Enter)
+			{
+				if (consoleBox.IsImeComposing) return;
+				e.SuppressKeyPress = true;
+				int start = Math.Max(0, Math.Min(consoleInputStartIndex, consoleBox.TextLength));
+				string typed = consoleBox.Text.Substring(start).Replace("\r", "").Replace("\n", "");
+				consoleBox.SelectionStart = consoleBox.TextLength;
+				consoleBox.SelectionLength = 0;
+				consoleBox.AppendText("\r\n");
+				consoleInputStartIndex = consoleBox.TextLength;
+				consoleBox.ScrollToCaret();
+
+				if (runner.IsInputStreamOpen)
+				{
+					if (!runner.SendInputLine(typed))
+					{
+						SetStatusText("输入发送失败（程序可能已退出或关闭输入）");
+					}
+				}
+				return;
+			}
+		}
+
+		private void OnConsoleKeyPress(object sender, KeyPressEventArgs e)
+		{
+			if (consoleBox == null || consoleBox.ReadOnly || !isRunning || isStopping)
+			{
+				return;
+			}
+			if (char.IsControl(e.KeyChar))
+			{
+				return;
+			}
+			if (consoleBox.SelectionStart < consoleInputStartIndex)
+			{
+				consoleBox.SelectionStart = consoleBox.TextLength;
+				consoleBox.SelectionLength = 0;
+			}
+			consoleBox.SelectionColor = Color.FromArgb(96, 211, 148);
 		}
 
 		private void SubmitInteractiveStdin()
@@ -989,6 +1092,8 @@ namespace AiDesk
 				firstChunkFlushedForRun = false;
 			}
 			consoleBox.Clear();
+			consoleInputStartIndex = 0;
+			consoleBox.ReadOnly = !(inputMode == PreviewInputMode.InteractiveLine && lang != PreviewLanguage.Html);
 			DisposeCurrentBitmap();
 			previewImages.Clear();
 			imageErrorLabel.Visible = false;
@@ -1032,11 +1137,12 @@ namespace AiDesk
 
 			try
 			{
-				// 交互模式下短暂延迟启用发送按钮（等待进程启动）
+				// 交互模式下直接聚焦黑色控制台，支持直接敲字回车输入
 				if (inputMode == PreviewInputMode.InteractiveLine && lang != PreviewLanguage.Html)
 				{
-					sendStdinButton.Enabled = true;
-					eofStdinButton.Enabled = true;
+					consoleBox.ReadOnly = false;
+					consoleBox.Focus();
+					consoleBox.SelectionStart = consoleBox.TextLength;
 				}
 
 				CodePreviewResult res = await runner.RunAsync(req, delegate(string chunk, bool isErr)
@@ -1130,6 +1236,7 @@ namespace AiDesk
 				{
 					stopButton.Text = "■ 停止";
 					stopButton.Enabled = false;
+					consoleBox.ReadOnly = true;
 					langCombo.Enabled = true;
 					inputModeCombo.Enabled = true;
 					sendStdinButton.Enabled = false;
@@ -1238,8 +1345,11 @@ namespace AiDesk
 			}
 			consoleBox.AppendText(text);
 			consoleBox.SelectionColor = consoleBox.ForeColor;
+			consoleInputStartIndex = consoleBox.TextLength;
 			if (scrollToEnd)
 			{
+				consoleBox.SelectionStart = consoleBox.TextLength;
+				consoleBox.SelectionLength = 0;
 				consoleBox.ScrollToCaret();
 			}
 			else

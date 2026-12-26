@@ -1346,7 +1346,7 @@ namespace AiDesk
 			if (onChunk != null)
 			{
 				if (isGui) onChunk("[编译成功] 正在启动 C# WinForms 桌面窗口（关闭窗口或点击“停止”结束）...\r\n", false);
-				else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 逐行交互模式已启动：请在下方输入内容并按回车发送。\r\n", false);
+				else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 交互模式已启动，可直接在控制台输入并按回车：\r\n", false);
 				else onChunk("[编译成功] 开始运行程序...\r\n", false);
 			}
 			int timeoutMs = ComputeExecutionTimeoutMs(effectiveRequest, res.RenderKind, inputMode);
@@ -1619,7 +1619,7 @@ namespace AiDesk
 				if (onChunk != null)
 				{
 					if (isGui) onChunk("[编译成功] 正在启动 .NET WinForms 窗口...\r\n", false);
-					else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 逐行交互模式已启动：请在下方输入内容并按回车发送。\r\n", false);
+					else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 交互模式已启动，可直接在控制台输入并按回车：\r\n", false);
 					else onChunk("[编译成功] 开始运行程序...\r\n", false);
 				}
 				int timeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
@@ -1689,7 +1689,7 @@ namespace AiDesk
 			if (onChunk != null)
 			{
 				if (isGui) onChunk("[编译成功] 正在启动 Java Swing/AWT 窗口...\r\n", false);
-				else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 逐行交互模式已启动：请在下方输入内容并按回车发送。\r\n", false);
+				else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 交互模式已启动，可直接在控制台输入并按回车：\r\n", false);
 				else onChunk("[编译成功] 开始运行 " + fullClassName + "...\r\n", false);
 			}
 			int timeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);

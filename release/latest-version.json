@@ -1,5 +1,5 @@
 {
-  "version": "4.4.6",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.6/AiDesk.exe",
-  "notes": "AiDesk v4.4.6 预览窗底部输入栏极简瘦身：移除逐行交互模式下冗长的提示文字行与多余的独立 EOF 按钮，改为单行极简输入框（内嵌浅灰提示文案 + Ctrl+D 快捷键发 EOF）+ 简洁“发送”按钮，释放更多代码与输出可视空间；55/55 全量回归通过"
+  "version": "4.4.7",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.7/AiDesk.exe",
+  "notes": "AiDesk v4.4.7 控制台直接交互输入（彻底移除底部多余输入框）：逐行交互模式下彻底隐藏底部输入栏，运行后自动聚焦黑色控制台，像真实终端一样直接敲字按回车发送给程序（自动保护历史输出不可误删、支持中文 IME 选词防误发与 Ctrl+D 结束输入）；55/55 全量回归通过"
 }
