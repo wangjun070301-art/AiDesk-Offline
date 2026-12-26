@@ -1,5 +1,5 @@
 {
-  "version": "4.4.1",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.1/AiDesk.exe",
-  "notes": "AiDesk v4.4.1 补丁引导脚本一致化与 S4/V04/V08/S6 边界验收加固：1.Build-Patch.ps1 优先打包源码最新 offline_bootstrap.py（懒加载OCR版）并同步更新 deployment-manifest.json；2.Build-Offline.ps1 支持 -SourceRoot 灵活指定便携包基线并通过完整离线分卷正反试装（V30）；3.FocusedTests 消除预览测试硬编码路径，新增 S4 双流 262143/262144/262145 UTF-8 精确边界、V04 双窗运行槽互斥、V08 文件占用待清理与 S6 13张图表上限自然排序验收，51/51 全量回归通过"
+  "version": "4.4.2",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.4.2/AiDesk.exe",
+  "notes": "AiDesk v4.4.2 现代 C# 预览兼容性修复：1.修复 TryRunCSharpWithDotnet 在新建临时工程误传 --no-restore 导致 NETSDK1004 失败的问题，自动探测本机 .NET SDK 版本(net6/net8/net9)离线构建运行；2.识别 CS1518/CS1022 顶层语句错误，并为未装 .NET SDK 的纯 Windows 机房新增 $\"...\" 插值字符串与顶层语句的 C# 5.0 自动兼容适配；3.52/52 全量回归通过且 V29 补丁清单校验一致"
 }

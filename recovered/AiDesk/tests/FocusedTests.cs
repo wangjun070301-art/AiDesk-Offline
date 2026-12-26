@@ -80,6 +80,7 @@ internal static class FocusedTests
             TestV441DualStreamExactUtf8Boundary();
             TestV441DualWindowSlotAndLockedCleanup();
             TestV441ChartCapNaturalOrderAndCorruptImage();
+            TestV442ModernCSharpTopLevelAndInterpolatedStrings();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -1687,6 +1688,31 @@ internal static class FocusedTests
             try { Directory.Delete(tmpDir, true); } catch { }
         }
         Console.WriteLine("  [PASS] v4.4.1 S6 13-chart cap (12 kept, 1 skipped) & natural numeric order");
+    }
+
+    private static void TestV442ModernCSharpTopLevelAndInterpolatedStrings()
+    {
+        // 1. 验证 C# 5.0 语法适配纯函数（无 .NET SDK 机房回退路径）
+        string modernCode = "int a = 6;\nint b = 7;\nConsole.WriteLine($\"SUM={a + b}, PI={3.14159:F2}\");";
+        string adapted;
+        Assert(CodePreviewRunner.TryAdaptModernCSharpForFrameworkCsc(modernCode, out adapted), "Must adapt top-level + interpolated C#");
+        Assert(adapted.Contains("class PreviewProgram") && adapted.Contains("static void Main") && adapted.Contains("string.Format("), "Adapted C# must wrap Main and convert interpolation: " + adapted);
+
+        // 2. 真实运行现代 C#（顶层语句 + $"..." 插值字符串），必须编译成功并输出 SUM=13
+        using (CodePreviewRunner runner = new CodePreviewRunner(ResolveTestAppRoot()))
+        {
+            CodePreviewResult res = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "csharp",
+                Code = modernCode,
+                InputMode = PreviewInputMode.None,
+                InputModeExplicit = true,
+                ConsoleTimeoutMs = 20000
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(res.Success && res.ExitCode == 0 && res.Stdout != null && res.Stdout.Contains("SUM=13, PI=3.14"),
+                "Modern C# top-level + interpolation run failed: " + res.Summary + " | " + res.Stderr);
+        }
+        Console.WriteLine("  [PASS] v4.4.2 Modern C# top-level statements & $\"...\" interpolation (.NET SDK + C# 5.0 fallback)");
     }
 
     private static void Assert(bool condition, string message)

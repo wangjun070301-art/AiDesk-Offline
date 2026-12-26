@@ -1186,11 +1186,29 @@ namespace AiDesk
 			if (!compileRes.Success || !File.Exists(exePath))
 			{
 				string cscErr = string.IsNullOrWhiteSpace(compileRes.Stderr) ? compileRes.Stdout : compileRes.Stderr;
-				// 仅在疑似现代 C# 语法且本机确有 .NET SDK 时才回退 dotnet，避免普通语法错误重复慢构建
+				// 1. 疑似现代 C# 语法（$"..." / 顶层语句 / record 等）且本机装有 .NET SDK 时，优先用本地 .NET SDK 离线构建运行
 				if (!string.IsNullOrEmpty(dotnetExe) && LooksLikeModernCSharpError(request.Code, cscErr) && HasDotnetSdkInstalled(dotnetExe))
 				{
 					if (TryRunCSharpWithDotnet(dotnetExe, request, res, runDir, inputMode, onChunk, ct))
 					{
+						return;
+					}
+				}
+				// 2. 无 .NET SDK 时，尝试对常见现代 C# 教学语法（$"..." 插值与顶层语句）做确定性 C# 5.0 兼容适配后重编
+				string adaptedCode;
+				if (LooksLikeModernCSharpError(request.Code, cscErr) && TryAdaptModernCSharpForFrameworkCsc(request.Code, out adaptedCode))
+				{
+					File.WriteAllText(csPath, adaptedCode, new UTF8Encoding(false));
+					CodePreviewResult retryCompile = new CodePreviewResult { RunId = res.RunId, Language = PreviewLanguage.CSharp, RenderKind = PreviewRenderKind.Console };
+					ExecuteProcess(csc, cscArgs, runDir, null, request, PreviewInputMode.None, Math.Max(5000, request.CompileTimeoutMs), true, retryCompile, null, ct);
+					if (retryCompile.Success && File.Exists(exePath))
+					{
+						if (onChunk != null)
+						{
+							onChunk("[兼容适配] 已将现代 C# 语法（插值字符串 / 顶层语句）自动适配为系统 csc.exe (C# 5.0) 运行...\r\n", false);
+						}
+						int adaptedTimeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
+						ExecuteProcess(exePath, "", runDir, null, request, inputMode, adaptedTimeoutMs, false, res, onChunk, ct);
 						return;
 					}
 				}
@@ -1219,7 +1237,9 @@ namespace AiDesk
 			string e = compilerErr ?? "";
 			if (e.IndexOf("CS8", StringComparison.OrdinalIgnoreCase) >= 0 ||
 				e.IndexOf("CS1056", StringComparison.OrdinalIgnoreCase) >= 0 ||
-				e.IndexOf("CS1525", StringComparison.OrdinalIgnoreCase) >= 0)
+				e.IndexOf("CS1518", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				e.IndexOf("CS1525", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				e.IndexOf("CS1022", StringComparison.OrdinalIgnoreCase) >= 0)
 			{
 				return true;
 			}
@@ -1231,6 +1251,163 @@ namespace AiDesk
 				return e.IndexOf("CS", StringComparison.OrdinalIgnoreCase) >= 0;
 			}
 			return false;
+		}
+
+		/// <summary>
+		/// 将教学高频现代 C# 语法（$"..." 插值字符串与顶层语句）确定性适配为 C# 5.0，供无 .NET SDK 的纯 Windows 机房回退运行。
+		/// </summary>
+		internal static bool TryAdaptModernCSharpForFrameworkCsc(string code, out string adapted)
+		{
+			adapted = code ?? "";
+			if (string.IsNullOrWhiteSpace(adapted)) return false;
+			bool changed = false;
+
+			// 1. 适配简单的 $"...{expr}..." 插值字符串为 string.Format("...{0}...", expr)
+			string converted = Regex.Replace(adapted, @"\$""((?:[^""\\]|\\.)*)""", delegate(Match m)
+			{
+				string body = m.Groups[1].Value;
+				if (body.IndexOf('{') < 0)
+				{
+					changed = true;
+					return "\"" + body + "\"";
+				}
+				List<string> args = new List<string>();
+				StringBuilder fmt = new StringBuilder();
+				int idx = 0;
+				while (idx < body.Length)
+				{
+					if (body[idx] == '{')
+					{
+						if (idx + 1 < body.Length && body[idx + 1] == '{')
+						{
+							fmt.Append("{{");
+							idx += 2;
+							continue;
+						}
+						int depth = 1;
+						int start = idx + 1;
+						int cur = start;
+						while (cur < body.Length && depth > 0)
+						{
+							if (body[cur] == '{') depth++;
+							else if (body[cur] == '}') depth--;
+							cur++;
+						}
+						if (depth != 0)
+						{
+							return m.Value;
+						}
+						string inner = body.Substring(start, cur - start - 1);
+						string expr = inner;
+						string formatSpec = "";
+						int colonIdx = FindTopLevelFormatColon(inner);
+						if (colonIdx > 0)
+						{
+							expr = inner.Substring(0, colonIdx).Trim();
+							formatSpec = inner.Substring(colonIdx);
+						}
+						int argIndex = args.Count;
+						args.Add(expr);
+						fmt.Append("{").Append(argIndex).Append(formatSpec).Append("}");
+						idx = cur;
+					}
+					else
+					{
+						fmt.Append(body[idx]);
+						idx++;
+					}
+				}
+				if (args.Count == 0) return m.Value;
+				changed = true;
+				return "string.Format(\"" + fmt.ToString() + "\", " + string.Join(", ", args.ToArray()) + ")";
+			});
+			adapted = converted;
+
+			// 2. 若无 namespace/class/struct/enum/interface 声明，视为 C# 9+ 顶层语句并包裹 Main 方法
+			if (!Regex.IsMatch(adapted, @"\b(class|struct|namespace|interface|enum)\s+[A-Za-z_]", RegexOptions.Multiline))
+			{
+				string[] lines = adapted.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+				StringBuilder usings = new StringBuilder();
+				StringBuilder bodyLines = new StringBuilder();
+				bool hasSystemUsing = false;
+				for (int i = 0; i < lines.Length; i++)
+				{
+					string trimmed = lines[i].Trim();
+					if (trimmed.StartsWith("using ", StringComparison.Ordinal) && trimmed.EndsWith(";", StringComparison.Ordinal) && !trimmed.Contains("("))
+					{
+						usings.AppendLine(lines[i]);
+						if (trimmed == "using System;") hasSystemUsing = true;
+					}
+					else
+					{
+						bodyLines.Append("        ").AppendLine(lines[i]);
+					}
+				}
+				if (!hasSystemUsing) usings.Insert(0, "using System;\r\n");
+				adapted = usings.ToString() +
+					"class PreviewProgram\r\n{\r\n    static void Main(string[] args)\r\n    {\r\n" +
+					bodyLines.ToString() +
+					"    }\r\n}\r\n";
+				changed = true;
+			}
+			return changed;
+		}
+
+		private static int FindTopLevelFormatColon(string inner)
+		{
+			int paren = 0;
+			int bracket = 0;
+			for (int i = 0; i < inner.Length; i++)
+			{
+				char ch = inner[i];
+				if (ch == '(') paren++;
+				else if (ch == ')' && paren > 0) paren--;
+				else if (ch == '[') bracket++;
+				else if (ch == ']' && bracket > 0) bracket--;
+				else if (ch == ':' && paren == 0 && bracket == 0)
+				{
+					// 跳过三元运算符 ?:
+					if (inner.IndexOf('?') >= 0 && inner.IndexOf('?') < i) continue;
+					return i;
+				}
+			}
+			return -1;
+		}
+
+		private static string DetectInstalledDotnetTfm(string dotnetExe)
+		{
+			try
+			{
+				ProcessStartInfo psi = new ProcessStartInfo
+				{
+					FileName = dotnetExe,
+					Arguments = "--list-sdks",
+					UseShellExecute = false,
+					CreateNoWindow = true,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true
+				};
+				using (Process p = Process.Start(psi))
+				{
+					string output = p.StandardOutput.ReadToEnd();
+					p.WaitForExit(4000);
+					MatchCollection matches = Regex.Matches(output ?? "", @"(?m)^(\d+)\.\d+");
+					int bestMajor = 0;
+					foreach (Match m in matches)
+					{
+						int major;
+						if (int.TryParse(m.Groups[1].Value, out major) && major >= 6 && major > bestMajor)
+						{
+							bestMajor = major;
+						}
+					}
+					if (bestMajor >= 6) return "net" + bestMajor.ToString() + ".0";
+				}
+			}
+			catch
+			{
+			}
+			return "net8.0";
 		}
 
 		private bool TryRunCSharpWithDotnet(
@@ -1247,18 +1424,24 @@ namespace AiDesk
 				string projDir = Path.Combine(runDir, "_dotnet");
 				Directory.CreateDirectory(projDir);
 				bool isGui = (res.RenderKind == PreviewRenderKind.Gui);
+				string tfm = DetectInstalledDotnetTfm(dotnetExe);
 				string csproj = isGui
-					? "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net8.0-windows</TargetFramework><UseWindowsForms>true</UseWindowsForms><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>"
-					: "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>";
+					? "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>" + tfm + "-windows</TargetFramework><UseWindowsForms>true</UseWindowsForms><ImplicitUsings>enable</ImplicitUsings><Nullable>disable</Nullable></PropertyGroup></Project>"
+					: "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>" + tfm + "</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>disable</Nullable></PropertyGroup></Project>";
 				File.WriteAllText(Path.Combine(projDir, "Preview.csproj"), csproj, new UTF8Encoding(false));
 				File.WriteAllText(Path.Combine(projDir, "Program.cs"), request.Code ?? "", new UTF8Encoding(false));
 
+				if (onChunk != null)
+				{
+					onChunk("[现代 C#] 检测到现代 C# 语法，正在使用系统 .NET SDK (" + tfm + ") 离线构建...\r\n", false);
+				}
+
 				Stopwatch buildSw = Stopwatch.StartNew();
 				CodePreviewResult buildRes = new CodePreviewResult { RunId = res.RunId, Language = PreviewLanguage.CSharp, RenderKind = PreviewRenderKind.Console };
-				ExecuteProcess(dotnetExe, "build --nologo --no-restore -c Release", projDir, null, request, PreviewInputMode.None, Math.Max(15000, request.CompileTimeoutMs), true, buildRes, null, ct);
+				ExecuteProcess(dotnetExe, "build --nologo -c Release -p:RestoreIgnoreFailedSources=true -p:NuGetAudit=false", projDir, null, request, PreviewInputMode.None, Math.Max(20000, request.CompileTimeoutMs), true, buildRes, null, ct);
 				buildSw.Stop();
 				res.CompileElapsedMs += buildSw.ElapsedMilliseconds;
-				res.ToolSource = "系统 .NET SDK";
+				res.ToolSource = "系统 .NET SDK (" + tfm + ")";
 
 				if (!buildRes.Success)
 				{
@@ -1270,6 +1453,12 @@ namespace AiDesk
 					return false;
 				}
 
+				if (onChunk != null)
+				{
+					if (isGui) onChunk("[编译成功] 正在启动 .NET WinForms 窗口...\r\n", false);
+					else if (inputMode == PreviewInputMode.InteractiveLine) onChunk("[编译成功] 逐行交互模式已启动：请在下方输入内容并按回车发送。\r\n", false);
+					else onChunk("[编译成功] 开始运行程序...\r\n", false);
+				}
 				int timeoutMs = ComputeExecutionTimeoutMs(request, res.RenderKind, inputMode);
 				ExecuteProcess(dotnetExe, "run --no-build -c Release", projDir, null, request, inputMode, timeoutMs, false, res, onChunk, ct);
 				return true;
