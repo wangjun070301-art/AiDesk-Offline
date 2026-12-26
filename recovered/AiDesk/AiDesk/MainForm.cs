@@ -1213,6 +1213,7 @@ namespace AiDesk
 			int num = ComputeBubbleWidth();
 			ChatMessageView chatMessageView = new ChatMessageView(message.Role == "assistant", message.Content ?? "", num, chatFontSize);
 			chatMessageView.CopySucceeded += SetStatus;
+			chatMessageView.RunCodeRequested += OnRunCodePreviewRequested;
 			chatMessageView.HeightChanged += OnBubbleHeightChanged;
 			messageList.Controls.Add(chatMessageView);
 			if (layoutNow)
@@ -2615,10 +2616,42 @@ namespace AiDesk
 			return true;
 		}
 
+		private void OnRunCodePreviewRequested(string language, string code)
+		{
+			if (IsDisposed || string.IsNullOrWhiteSpace(code))
+			{
+				return;
+			}
+			CodePreviewForm previewForm = new CodePreviewForm(root, language, code, delegate(string fixPrompt)
+			{
+				if (IsDisposed || string.IsNullOrWhiteSpace(fixPrompt))
+				{
+					return;
+				}
+				BeginInvoke(new Action(async delegate
+				{
+					if (IsDisposed) return;
+					input.Text = fixPrompt;
+					input.Focus();
+					input.SelectionStart = input.TextLength;
+					if (!busy)
+					{
+						await SendAsync();
+					}
+					else
+					{
+						SetStatus("报错内容已填入输入框，待当前回答结束后可发送修复");
+					}
+				}));
+			});
+			previewForm.Show(this);
+		}
+
 		private ChatMessageView AddStreamingBubble()
 		{
 			ChatMessageView chatMessageView = new ChatMessageView(true, "思考中...", ComputeBubbleWidth(), chatFontSize);
 			chatMessageView.CopySucceeded += SetStatus;
+			chatMessageView.RunCodeRequested += OnRunCodePreviewRequested;
 			chatMessageView.HeightChanged += OnBubbleHeightChanged;
 			chatMessageView.SetStreamingText("思考中...");
 			messageList.Controls.Add(chatMessageView);

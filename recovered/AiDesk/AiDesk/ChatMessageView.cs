@@ -162,6 +162,8 @@ namespace AiDesk
 
 		public event Action<string> CopySucceeded;
 
+		public event Action<string, string> RunCodeRequested;
+
 		public event EventHandler HeightChanged;
 
 		public ChatMessageView(bool assistant, string content, int width)
@@ -1056,6 +1058,40 @@ namespace AiDesk
 			};
 			bar.Controls.Add(langLabel);
 			bar.Controls.Add(copy);
+			if (CodePreviewRunner.IsPreviewSupported(segment.Language, code))
+			{
+				Panel spacer = new Panel
+				{
+					Dock = DockStyle.Right,
+					Width = 6,
+					BackColor = Color.Transparent
+				};
+				Size runSz = TextRenderer.MeasureText("运行预览", SmallUiFont);
+				int runW = Math.Max(82, runSz.Width + 24);
+				string capturedLang = segment.Language ?? "";
+				Button runBtn = new Button
+				{
+					Text = "运行预览",
+					Dock = DockStyle.Right,
+					Width = runW,
+					FlatStyle = FlatStyle.Flat,
+					BackColor = Color.FromArgb(15, 118, 110),
+					Cursor = Cursors.Hand,
+					ForeColor = Color.White,
+					Font = SmallUiFont
+				};
+				runBtn.FlatAppearance.BorderColor = Color.FromArgb(15, 118, 110);
+				runBtn.Click += delegate
+				{
+					Action<string, string> handler = RunCodeRequested;
+					if (handler != null)
+					{
+						handler(capturedLang, code);
+					}
+				};
+				bar.Controls.Add(spacer);
+				bar.Controls.Add(runBtn);
+			}
 			card.Controls.Add(codeBox);
 			card.Controls.Add(bar);
 			return card;

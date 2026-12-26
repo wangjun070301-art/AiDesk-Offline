@@ -68,6 +68,8 @@ internal static class FocusedTests
             TestV42ShortBudgetAndPrewarmAdmission();
             TestV42RepeatedMediaDedupAndOrderPreservation();
             TestV42LiveReleaseRedirectParserAndSessionPreload();
+            TestV43CodePreviewClassificationAndRiskGuard();
+            TestV43CodePreviewRealSandboxRunPythonCSharpHtml();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -1200,6 +1202,72 @@ internal static class FocusedTests
         StoredConversation picked = ConversationStore.Load(Path.Combine(Path.GetTempPath(), "nonexistent-aidesk"), "code", preloaded);
         Assert(picked != null && picked.Id == "s1", "Preloaded session list must be reused without rescanning");
         Console.WriteLine("  [PASS] v4.2 Live release redirect parser & single-scan session preload");
+    }
+
+    private static void TestV43CodePreviewClassificationAndRiskGuard()
+    {
+        Assert(CodePreviewRunner.NormalizeLanguage("py", "") == PreviewLanguage.Python, "py must map to Python");
+        Assert(CodePreviewRunner.NormalizeLanguage("csharp", "") == PreviewLanguage.CSharp, "csharp must map to CSharp");
+        Assert(CodePreviewRunner.NormalizeLanguage("java", "") == PreviewLanguage.Java, "java must map to Java");
+        Assert(CodePreviewRunner.NormalizeLanguage("svg", "<svg/>") == PreviewLanguage.Html, "svg must map to Html");
+        Assert(CodePreviewRunner.NormalizeLanguage("", "using System;\nclass Demo { }") == PreviewLanguage.CSharp, "Unlabelled C# snippet must be inferred");
+
+        Assert(CodePreviewRunner.DetectRenderKind(PreviewLanguage.Python, "import matplotlib.pyplot as plt\nplt.plot([1,2])\nplt.show()") == PreviewRenderKind.Chart, "matplotlib must detect Chart");
+        Assert(CodePreviewRunner.DetectRenderKind(PreviewLanguage.Python, "import tkinter as tk\nroot = tk.Tk()") == PreviewRenderKind.Gui, "tkinter must detect Gui");
+        Assert(CodePreviewRunner.DetectRenderKind(PreviewLanguage.CSharp, "using System.Windows.Forms;\nclass F : Form {}") == PreviewRenderKind.Gui, "WinForms must detect Gui");
+        Assert(CodePreviewRunner.DetectRenderKind(PreviewLanguage.Java, "import javax.swing.*;\npublic class App {}") == PreviewRenderKind.Gui, "Swing must detect Gui");
+
+        Assert(CodePreviewRunner.ExtractJavaPublicClassName("public class CalculatorApp { public static void main(String[] a){} }") == "CalculatorApp", "Java public class name extraction failed");
+        Assert(CodePreviewRunner.FindRiskyPatterns("import shutil\nshutil.rmtree('C:/test')").Count > 0, "shutil.rmtree must be flagged risky");
+        Assert(CodePreviewRunner.FindRiskyPatterns("print(1 + 2)").Count == 0, "Safe print must have zero risk hits");
+
+        string wrappedHtml = CodePreviewRunner.BuildHtmlPreviewDocument("<svg><circle r='10'/></svg>", true);
+        Assert(wrappedHtml.Contains("X-UA-Compatible") && wrappedHtml.Contains("<svg>"), "SVG wrapper must include IE11 compat meta");
+        Console.WriteLine("  [PASS] v4.3 CodePreview language/mode detection, Java class extractor & risk guard");
+    }
+
+    private static void TestV43CodePreviewRealSandboxRunPythonCSharpHtml()
+    {
+        string appRoot = @"D:\Codex\本地部署模型\release\AiDesk-MinerU-Compact";
+        if (!File.Exists(Path.Combine(appRoot, @"runtime\mineru\python\python.exe")))
+        {
+            appRoot = @"D:\Codex\本地部署模型\release\v4.0.0\Portable";
+        }
+        string sandboxPath;
+        using (CodePreviewRunner runner = new CodePreviewRunner(appRoot))
+        {
+            sandboxPath = runner.SandboxDir;
+
+            // 1. 真实 Python + stdin 沙箱运行
+            CodePreviewResult pyRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "python",
+                Code = "x = int(input())\nprint('PY_OK_' + str(x * 7))",
+                StdinText = "6",
+                ConsoleTimeoutMs = 10000
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(pyRes.Success && pyRes.ExitCode == 0 && pyRes.Stdout != null && pyRes.Stdout.Contains("PY_OK_42"), "Python sandbox preview failed: " + pyRes.Stderr);
+
+            // 2. 真实 C# csc.exe 编译运行
+            CodePreviewResult csRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "csharp",
+                Code = "using System;\nclass Program { static void Main() { Console.WriteLine(\"CS_OK_\" + (19 + 23)); } }",
+                ConsoleTimeoutMs = 10000
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(csRes.Success && csRes.ExitCode == 0 && csRes.Stdout != null && csRes.Stdout.Contains("CS_OK_42"), "C# sandbox preview failed: " + csRes.Stderr);
+
+            // 3. HTML 沙箱生成
+            CodePreviewResult htmlRes = runner.RunAsync(new CodePreviewRequest
+            {
+                RawLanguage = "html",
+                Code = "<h1>Hello Preview</h1>"
+            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            Assert(htmlRes.Success && htmlRes.RenderKind == PreviewRenderKind.Web && File.Exists(htmlRes.HtmlFilePath), "HTML sandbox preview failed");
+        }
+        // Dispose 后临时沙箱必须自动清理
+        Assert(!Directory.Exists(sandboxPath), "Sandbox directory must be cleaned up on Dispose");
+        Console.WriteLine("  [PASS] v4.3 CodePreview real sandbox run (Python+stdin, C# csc.exe, HTML) & zero-residue cleanup");
     }
 
     private static void Assert(bool condition, string message)

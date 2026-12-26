@@ -1,5 +1,5 @@
 {
-  "version": "4.2.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.2.0/AiDesk.exe",
-  "notes": "AiDesk v4.2.0 纯CPU十项高收益精简重构：1.截断保护(补齐SSE结束帧解析与CanApplyActions唯一门禁，6处流式调用全部绑定状态，杜绝半截回复误改文件)；2.本地计算防误判(新增万元/千元倍率换算+Excel否定句/多区域保护)；3.启动即用(打开软件不锁输入框，模型未就绪即可输入并秒答本地题)+首字零等待直显+前台提问取消延迟预热；4.历史加速(启动单次读盘+恢复60条历史批量一次排版)；5.纯文字PDF免加载OCR模型(V42懒加载)+Word/PPT重复插图哈希去重只识别一次；6.更新检测增加releases/latest零缓存探测"
+  "version": "4.3.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.3.0/AiDesk.exe",
+  "notes": "AiDesk v4.3.0 内置多语言代码效果预览版：1.代码块右上角新增“运行预览”按钮，一键打开独立多模式预览窗(零全局状态、不破坏任何既有功能)；2.支持Python(控制台/matplotlib图表自动捕获/tkinter弹窗)、C#(控制台/WinForms桌面窗口，调用系统csc.exe离线直跑，支持dotnet回退)、Java(自动提取public class名并探测JDK/runtime\\java，支持控制台/Swing)、HTML/CSS/JS/SVG(内置渲染+默认浏览器兜底)与C/C++；3.内置可编辑微调代码区、stdin测试输入、256KB防刷屏+15s超时强杀+ProcessJob关窗零残留、高危语句弹窗确认及“报错一键发给AI修复”闭环；4.41/41全量回归门禁通过(GDI零泄漏)"
 }
