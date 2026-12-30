@@ -368,6 +368,32 @@ namespace AiDesk
 			return true;
 		}
 
+		private static bool TryGetScalarAsString(Dictionary<string, object> dict, string key, out string value, out string error)
+		{
+			value = "";
+			error = "";
+			object raw;
+			if (!dict.TryGetValue(key, out raw) || raw == null) return true;
+			if (raw is string) { value = (string)raw; return true; }
+			if (raw is decimal) { value = ((decimal)raw).ToString(CultureInfo.InvariantCulture); return true; }
+			if (raw is bool) { value = ((bool)raw) ? "true" : "false"; return true; }
+			error = "ERR_TYPE_SCALAR: 字段 '" + key + "' 必须是字符串或数字";
+			return false;
+		}
+
+		private static bool TryGetOptionalRefString(Dictionary<string, object> dict, string key, out string value, out string error)
+		{
+			value = "";
+			error = "";
+			object raw;
+			if (!dict.TryGetValue(key, out raw) || raw == null) return true;
+			if (raw is string) { value = (string)raw; return true; }
+			// 兼容小模型对无引用字段输出 false/null 的习惯
+			if (raw is bool && !(bool)raw) { value = ""; return true; }
+			error = "ERR_TYPE_STRING: 字段 '" + key + "' 必须是控件 ID 字符串";
+			return false;
+		}
+
 		private static bool TryGetDecimal(Dictionary<string, object> dict, string key, out bool present, out decimal value, out string error)
 		{
 			present = false;
@@ -472,7 +498,7 @@ namespace AiDesk
 			if (!TryGetString(cd, "kind", true, out kind, out error)) return false;
 			if (!TryGetString(cd, "text", false, out text, out error)) return false;
 			if (!TryGetString(cd, "placeholder", false, out ph, out error)) return false;
-			if (!TryGetString(cd, "defaultValue", false, out defVal, out error)) return false;
+			if (!TryGetScalarAsString(cd, "defaultValue", out defVal, out error)) return false;
 			if (!TryGetString(cd, "page", false, out page, out error)) return false;
 			if (!TryGetString(cd, "dataSourceId", false, out dsId, out error)) return false;
 			if (!TryGetString(cd, "labelColumn", false, out lblCol, out error)) return false;
@@ -584,11 +610,11 @@ namespace AiDesk
 			if (!TryGetString(ad, "id", true, out id, out error)) return false;
 			if (!TryGetString(ad, "source", true, out src, out error)) return false;
 			if (!TryGetString(ad, "op", true, out op, out error)) return false;
-			if (!TryGetString(ad, "target", false, out target, out error)) return false;
-			if (!TryGetString(ad, "counter", false, out counter, out error)) return false;
-			if (!TryGetString(ad, "inputId", false, out inputId, out error)) return false;
-			if (!TryGetString(ad, "columnId", false, out colId, out error)) return false;
-			if (!TryGetString(ad, "hostActionId", false, out hostId, out error)) return false;
+			if (!TryGetOptionalRefString(ad, "target", out target, out error)) return false;
+			if (!TryGetOptionalRefString(ad, "counter", out counter, out error)) return false;
+			if (!TryGetOptionalRefString(ad, "inputId", out inputId, out error)) return false;
+			if (!TryGetOptionalRefString(ad, "columnId", out colId, out error)) return false;
+			if (!TryGetOptionalRefString(ad, "hostActionId", out hostId, out error)) return false;
 
 			bool desc = false;
 			object rawDesc;
@@ -1316,8 +1342,11 @@ namespace AiDesk
 			sb.AppendLine("\t\t\tForm win = new Form();");
 			sb.AppendLine("\t\t\twin.Text = " + CSharpString(spec.Title) + ";");
 			sb.AppendLine("\t\t\twin.StartPosition = FormStartPosition.CenterScreen;");
-			sb.AppendLine("\t\t\twin.ClientSize = new Size(760, 580);");
-			sb.AppendLine("\t\t\twin.MinimumSize = new Size(460, 380);");
+			sb.AppendLine("\t\t\tfloat dpiScale = 1f;");
+			sb.AppendLine("\t\t\ttry { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) { dpiScale = Math.Max(1f, g.DpiX / 96f); } } catch { }");
+			sb.AppendLine("\t\t\tRectangle wa = Screen.PrimaryScreen.WorkingArea;");
+			sb.AppendLine("\t\t\twin.ClientSize = new Size(Math.Min(wa.Width - 60, (int)(780 * dpiScale)), Math.Min(wa.Height - 60, (int)(620 * dpiScale)));");
+			sb.AppendLine("\t\t\twin.MinimumSize = new Size(Math.Min(wa.Width - 40, (int)(480 * dpiScale)), Math.Min(wa.Height - 40, (int)(380 * dpiScale)));");
 			sb.AppendLine("\t\t\tAction<string> localHostCallback = delegate(string payload)");
 			sb.AppendLine("\t\t\t{");
 			sb.AppendLine("\t\t\t\tstring[] parts = (payload ?? \"\").Split('|');");
@@ -1469,8 +1498,10 @@ namespace AiDesk
 			return
 				"你是 AiDesk 窗体规格设计助手。仅输出一个合法的 JSON 对象，不要输出其他解释或动作标签（严禁 <tool_call>、<code_action>、<office_action>）。\r\n" +
 				"顶层字段仅允许：v(必须1), title(1-60字), layout(stack|split|tabs), theme(light|dark|system), controls(数组<=40), actions(数组<=32)。\r\n" +
-				"controls 每项字段：id(字母开头仅字母数字下划线), kind(numberLabel|label|button|text|number|choice|check|grid|bar), text, defaultValue, min, max, decimals, options, columns, dataSourceId, labelColumn, valueColumn。\r\n" +
-				"actions 每项字段：id, source(必须是button的id), op(increment|decrement|clearPair|addRow|deleteSelectedRow|filterGrid|clearFilter|sortGrid|calcExpr|exportTable|timerStart|timerStop|timerReset), target, counter, inputId, columnId, descending, fieldIds。";
+				"controls 每项字段：id(字母开头仅字母数字下划线), kind(numberLabel|label|button|text|number|choice|check|grid|bar), text, defaultValue(字符串如\"0\"), min, max, decimals, options, columns, dataSourceId, labelColumn, valueColumn。\r\n" +
+				"actions 每项字段：id, source(必须是button的id), op(increment|decrement|clearPair|addRow|deleteSelectedRow|filterGrid|clearFilter|sortGrid|calcExpr|exportTable|timerStart|timerStop|timerReset), target(控件id字符串), counter(计数控件id字符串，无需则省略), inputId, columnId, descending, fieldIds。\r\n" +
+				"标准示例：\r\n" +
+				"{\"v\":1,\"title\":\"在馆人数统计\",\"layout\":\"stack\",\"theme\":\"light\",\"controls\":[{\"id\":\"cur\",\"kind\":\"numberLabel\",\"text\":\"当前在馆人数\",\"defaultValue\":\"0\"},{\"id\":\"total\",\"kind\":\"numberLabel\",\"text\":\"累计人次\",\"defaultValue\":\"0\"},{\"id\":\"btnIn\",\"kind\":\"button\",\"text\":\"入馆加一\"},{\"id\":\"btnOut\",\"kind\":\"button\",\"text\":\"离馆减一\"},{\"id\":\"btnClr\",\"kind\":\"button\",\"text\":\"清零\"}],\"actions\":[{\"id\":\"aIn\",\"source\":\"btnIn\",\"op\":\"increment\",\"target\":\"cur\",\"counter\":\"total\"},{\"id\":\"aOut\",\"source\":\"btnOut\",\"op\":\"decrement\",\"target\":\"cur\",\"counter\":\"total\"},{\"id\":\"aClr\",\"source\":\"btnClr\",\"op\":\"clearPair\",\"target\":\"cur\",\"counter\":\"total\"}]}";
 		}
 
 		internal static string BuildPatchSystemPrompt()

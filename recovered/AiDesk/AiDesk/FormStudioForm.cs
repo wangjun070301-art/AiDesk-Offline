@@ -22,6 +22,7 @@ namespace AiDesk
 		private readonly Func<long, bool> tryAcquireBuildSlot;
 		private readonly Action<long> releaseBuildSlot;
 		private readonly bool policyAllowsCompile;
+		private readonly float dpiScale;
 
 		private FormProject project;
 		private long activeRequestId;
@@ -55,6 +56,16 @@ namespace AiDesk
 			this.releaseBuildSlot = releaseBuildSlot;
 			this.policyAllowsCompile = policyAllowsCompile;
 			this.project = new FormProject();
+			float sc = 1f;
+			try
+			{
+				using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+				{
+					sc = Math.Max(1f, g.DpiX / 96f);
+				}
+			}
+			catch { }
+			this.dpiScale = sc;
 
 			Text = "AiDesk 小工具工作区（C# 图形界面生成 · 源码与独立 EXE 导出）";
 			StartPosition = FormStartPosition.CenterParent;
@@ -62,34 +73,63 @@ namespace AiDesk
 			BackColor = Color.FromArgb(245, 247, 250);
 
 			Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
-			Width = Math.Min(1140, Math.Max(780, wa.Width - 60));
-			Height = Math.Min(760, Math.Max(540, wa.Height - 60));
-			MinimumSize = new Size(Math.Min(680, wa.Width - 20), Math.Min(480, wa.Height - 20));
+			Width = Math.Min(wa.Width - 40, Math.Max(S(880), Math.Min(S(1180), wa.Width - 40)));
+			Height = Math.Min(wa.Height - 40, Math.Max(S(580), Math.Min(S(780), wa.Height - 40)));
+			MinimumSize = new Size(Math.Min(S(700), wa.Width - 20), Math.Min(S(480), wa.Height - 20));
 
 			BuildUi();
+			Shown += delegate { ApplySplitRatio(); };
+			SizeChanged += delegate { ApplySplitRatio(); };
 			MountLiveView();
 			RefreshSourcePreview();
 			AppendLog("已就绪：可先选预置模板秒开，或输入需求点击「生成界面」；支持多轮「对话调整」并保留数据，完成后点击「导出源码与 EXE」。");
 		}
 
+		private int S(int px)
+		{
+			return (int)Math.Round(px * dpiScale);
+		}
+
+		private void ApplySplitRatio()
+		{
+			if (split == null || split.IsDisposed || split.Width < S(400)) return;
+			int desired = Math.Max(S(260), Math.Min(S(400), (int)(split.Width * 0.34)));
+			int maxAllowed = Math.Max(S(200), split.Width - S(320));
+			if (desired > maxAllowed) desired = maxAllowed;
+			try { split.SplitterDistance = desired; } catch { }
+		}
+
 		private void BuildUi()
 		{
-			Panel topBar = new Panel
+			TableLayoutPanel topBar = new TableLayoutPanel
 			{
 				Dock = DockStyle.Top,
-				Height = 88,
-				Padding = new Padding(12, 8, 12, 6),
+				AutoSize = true,
+				AutoSizeMode = AutoSizeMode.GrowAndShrink,
+				ColumnCount = 1,
+				RowCount = 2,
+				Padding = new Padding(S(12), S(8), S(12), S(6)),
 				BackColor = Color.White
 			};
+			topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
 
-			Panel row1 = new Panel { Dock = DockStyle.Top, Height = 34 };
+			TableLayoutPanel row1 = new TableLayoutPanel
+			{
+				Dock = DockStyle.Top,
+				AutoSize = true,
+				AutoSizeMode = AutoSizeMode.GrowAndShrink,
+				ColumnCount = 2,
+				Margin = new Padding(0, 0, 0, S(6))
+			};
+			row1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+			row1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+
 			Label lbl = new Label
 			{
 				Text = "需求 / 调整：",
 				AutoSize = true,
-				Dock = DockStyle.Left,
-				TextAlign = ContentAlignment.MiddleLeft,
-				Padding = new Padding(0, 7, 6, 0)
+				Anchor = AnchorStyles.Left,
+				Margin = new Padding(0, S(5), S(6), S(4))
 			};
 			goalBox = new TextBox
 			{
@@ -97,23 +137,24 @@ namespace AiDesk
 				Font = new Font("Microsoft YaHei UI", 9.5f),
 				Text = "做一个成绩管理窗口，支持增删、搜索、按平均分降序和导出 CSV"
 			};
-			row1.Controls.Add(goalBox);
-			row1.Controls.Add(lbl);
+			row1.Controls.Add(lbl, 0, 0);
+			row1.Controls.Add(goalBox, 1, 0);
 
 			FlowLayoutPanel row2 = new FlowLayoutPanel
 			{
-				Dock = DockStyle.Bottom,
-				Height = 36,
+				Dock = DockStyle.Top,
+				AutoSize = true,
+				AutoSizeMode = AutoSizeMode.GrowAndShrink,
 				FlowDirection = FlowDirection.LeftToRight,
-				WrapContents = false,
-				Padding = new Padding(0, 4, 0, 0)
+				WrapContents = true,
+				Margin = new Padding(0)
 			};
 
 			templatePicker = new ComboBox
 			{
 				DropDownStyle = ComboBoxStyle.DropDownList,
-				Width = 136,
-				Margin = new Padding(0, 2, 8, 0)
+				Width = S(136),
+				Margin = new Padding(0, S(2), S(8), S(4))
 			};
 			templatePicker.Items.AddRange(new object[] { "快速模板...", "课堂计数器", "学生成绩管理", "四则计算器", "专注倒计时" });
 			templatePicker.SelectedIndex = 0;
@@ -159,24 +200,24 @@ namespace AiDesk
 			row2.Controls.Add(saveProjBtn);
 			row2.Controls.Add(exportBtn);
 
-			topBar.Controls.Add(row2);
-			topBar.Controls.Add(row1);
+			topBar.Controls.Add(row1, 0, 0);
+			topBar.Controls.Add(row2, 0, 1);
 
 			statusLabel = new Label
 			{
 				Dock = DockStyle.Bottom,
-				Height = 26,
+				Height = S(28),
 				BackColor = Color.FromArgb(238, 242, 247),
 				ForeColor = Color.FromArgb(51, 65, 85),
 				TextAlign = ContentAlignment.MiddleLeft,
-				Padding = new Padding(10, 0, 10, 0),
+				Padding = new Padding(S(10), 0, S(10), 0),
 				Text = "项目 " + project.ProjectId + " · 修订 #1"
 			};
 
 			split = new SplitContainer
 			{
 				Dock = DockStyle.Fill,
-				SplitterDistance = 380,
+				SplitterDistance = S(320),
 				BackColor = Color.FromArgb(226, 232, 240)
 			};
 
@@ -227,15 +268,15 @@ namespace AiDesk
 			};
 		}
 
-		private static Button MakeButton(string text, Color bg, Color fg)
+		private Button MakeButton(string text, Color bg, Color fg)
 		{
 			Button b = new Button
 			{
 				Text = text,
 				AutoSize = true,
-				MinimumSize = new Size(76, 28),
-				Padding = new Padding(8, 2, 8, 2),
-				Margin = new Padding(0, 0, 6, 0),
+				MinimumSize = new Size(S(78), S(30)),
+				Padding = new Padding(S(8), S(2), S(8), S(2)),
+				Margin = new Padding(0, 0, S(6), S(4)),
 				FlatStyle = FlatStyle.Flat,
 				BackColor = bg,
 				ForeColor = fg,

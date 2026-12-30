@@ -937,7 +937,7 @@ namespace AiDesk
 		}
 
 		/// <summary>
-		/// 根据 FormSpec + FormState 构建现代扁平化 WinForms 可交互视图。
+		/// 根据 FormSpec + FormState 构建现代扁平化 WinForms 可交互视图（v4.6.1 全量高 DPI 缩放 + 紧凑多列网格 + 零文字裁切）。
 		/// 事件仅按 ID 绑定一次；数值与表格变更只刷新控件显示，不重建控件也不重复绑定事件。
 		/// </summary>
 		internal static Control BuildView(FormSpec spec, FormState state, Action<string> requestHostAction)
@@ -946,18 +946,29 @@ namespace AiDesk
 			if (state == null) state = FormState.CreateInitial(spec);
 			Palette pal = GetPalette(spec.Theme);
 
+			float dpiScale = 1f;
+			try
+			{
+				using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+				{
+					dpiScale = Math.Max(1f, g.DpiX / 96f);
+				}
+			}
+			catch { }
+			Func<int, int> S = delegate(int px) { return (int)Math.Round(px * dpiScale); };
+
 			Panel root = new Panel
 			{
 				Dock = DockStyle.Fill,
 				BackColor = pal.Bg,
-				Padding = new Padding(14),
+				Padding = new Padding(S(14), S(10), S(14), S(10)),
 				AutoScroll = true
 			};
 
 			Font titleFont = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold);
 			Font bodyFont = new Font("Microsoft YaHei UI", 9.5f);
 			Font boldFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
-			Font numFont = new Font("Microsoft YaHei UI", 22f, FontStyle.Bold);
+			Font numFont = new Font("Microsoft YaHei UI", 20f, FontStyle.Bold);
 			Font smallFont = new Font("Microsoft YaHei UI", 8.5f);
 
 			Dictionary<string, Label> numberLabels = new Dictionary<string, Label>(StringComparer.OrdinalIgnoreCase);
@@ -974,7 +985,7 @@ namespace AiDesk
 				ForeColor = pal.SubText,
 				Font = smallFont,
 				Dock = DockStyle.Bottom,
-				Height = 24,
+				Height = S(26),
 				TextAlign = ContentAlignment.MiddleLeft
 			};
 
@@ -1069,18 +1080,16 @@ namespace AiDesk
 				}
 			};
 
-			// 标题栏
 			Label header = new Label
 			{
 				Text = string.IsNullOrWhiteSpace(spec.Title) ? "自定义小工具" : spec.Title,
 				Font = titleFont,
 				ForeColor = pal.Text,
 				Dock = DockStyle.Top,
-				Height = 36,
-				TextAlign = ContentAlignment.MiddleLeft
+				AutoSize = true,
+				Padding = new Padding(0, S(2), 0, S(8))
 			};
 
-			// 动作映射表（每个按钮只绑定一次事件）
 			Dictionary<string, ActionSpec> actionByButton = new Dictionary<string, ActionSpec>(StringComparer.OrdinalIgnoreCase);
 			for (int i = 0; i < spec.Actions.Count; i++)
 			{
@@ -1091,7 +1100,6 @@ namespace AiDesk
 				}
 			}
 
-			// 内置秒表/倒计时（仅当规格包含 timer 动作时创建，并在 root 销毁时释放）
 			Timer uiTimer = null;
 			bool hasTimerAction = false;
 			for (int i = 0; i < spec.Actions.Count; i++)
@@ -1133,7 +1141,6 @@ namespace AiDesk
 				uiTimer.Start();
 			}
 
-			// 控件区域构建器
 			TableLayoutPanel contentPanel = new TableLayoutPanel
 			{
 				Dock = DockStyle.Top,
@@ -1141,11 +1148,14 @@ namespace AiDesk
 				AutoSizeMode = AutoSizeMode.GrowAndShrink,
 				ColumnCount = 1,
 				BackColor = pal.Bg,
-				Padding = new Padding(0, 4, 0, 8)
+				Padding = new Padding(0, S(2), 0, S(8))
 			};
 			contentPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
 
 			FlowLayoutPanel buttonBar = null;
+			List<Control> pendingInputCards = new List<Control>();
+			List<Control> pendingKpiCards = new List<Control>();
+
 			Action flushButtonBar = delegate
 			{
 				if (buttonBar != null)
@@ -1153,6 +1163,69 @@ namespace AiDesk
 					contentPanel.Controls.Add(buttonBar);
 					buttonBar = null;
 				}
+			};
+
+			Action flushInputCards = delegate
+			{
+				if (pendingInputCards.Count == 0) return;
+				int cols = pendingInputCards.Count == 1 ? 1 : (pendingInputCards.Count == 2 ? 2 : 3);
+				TableLayoutPanel grid = new TableLayoutPanel
+				{
+					Dock = DockStyle.Top,
+					AutoSize = true,
+					AutoSizeMode = AutoSizeMode.GrowAndShrink,
+					ColumnCount = cols,
+					BackColor = Color.Transparent,
+					Margin = new Padding(0, S(2), 0, S(4))
+				};
+				for (int cIdx = 0; cIdx < cols; cIdx++)
+				{
+					grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / cols));
+				}
+				for (int k = 0; k < pendingInputCards.Count; k++)
+				{
+					Control card = pendingInputCards[k];
+					card.Dock = DockStyle.Fill;
+					card.Margin = new Padding(0, S(2), (k % cols == cols - 1) ? 0 : S(10), S(4));
+					grid.Controls.Add(card, k % cols, k / cols);
+				}
+				contentPanel.Controls.Add(grid);
+				pendingInputCards.Clear();
+			};
+
+			Action flushKpiCards = delegate
+			{
+				if (pendingKpiCards.Count == 0) return;
+				int cols = Math.Min(3, pendingKpiCards.Count);
+				TableLayoutPanel kpiGrid = new TableLayoutPanel
+				{
+					Dock = DockStyle.Top,
+					AutoSize = true,
+					AutoSizeMode = AutoSizeMode.GrowAndShrink,
+					ColumnCount = cols,
+					BackColor = Color.Transparent,
+					Margin = new Padding(0, S(4), 0, S(6))
+				};
+				for (int cIdx = 0; cIdx < cols; cIdx++)
+				{
+					kpiGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / cols));
+				}
+				for (int k = 0; k < pendingKpiCards.Count; k++)
+				{
+					Control card = pendingKpiCards[k];
+					card.Dock = DockStyle.Fill;
+					card.Margin = new Padding(0, 0, (k % cols == cols - 1) ? 0 : S(10), S(4));
+					kpiGrid.Controls.Add(card, k % cols, k / cols);
+				}
+				contentPanel.Controls.Add(kpiGrid);
+				pendingKpiCards.Clear();
+			};
+
+			Action flushAllGroups = delegate
+			{
+				flushButtonBar();
+				flushInputCards();
+				flushKpiCards();
 			};
 
 			for (int i = 0; i < spec.Controls.Count; i++)
@@ -1163,6 +1236,8 @@ namespace AiDesk
 
 				if (kind == "button")
 				{
+					flushInputCards();
+					flushKpiCards();
 					if (buttonBar == null)
 					{
 						buttonBar = new FlowLayoutPanel
@@ -1171,7 +1246,7 @@ namespace AiDesk
 							AutoSizeMode = AutoSizeMode.GrowAndShrink,
 							FlowDirection = FlowDirection.LeftToRight,
 							WrapContents = true,
-							Margin = new Padding(0, 6, 0, 6),
+							Margin = new Padding(0, S(4), 0, S(6)),
 							BackColor = Color.Transparent
 						};
 					}
@@ -1186,9 +1261,9 @@ namespace AiDesk
 						Text = string.IsNullOrEmpty(c.Text) ? c.Id : c.Text,
 						Font = boldFont,
 						AutoSize = true,
-						MinimumSize = new Size(92, 34),
-						Padding = new Padding(12, 4, 12, 4),
-						Margin = new Padding(0, 0, 8, 6),
+						MinimumSize = new Size(S(88), S(34)),
+						Padding = new Padding(S(12), S(4), S(12), S(4)),
+						Margin = new Padding(0, 0, S(8), S(6)),
 						FlatStyle = FlatStyle.Flat,
 						BackColor = primaryStyle ? pal.Accent : pal.SecondaryBtn,
 						ForeColor = primaryStyle ? pal.AccentText : pal.Text,
@@ -1232,40 +1307,150 @@ namespace AiDesk
 					continue;
 				}
 
-				flushButtonBar();
-
 				if (kind == "numberlabel")
 				{
-					Panel card = new Panel
+					flushButtonBar();
+					flushInputCards();
+					TableLayoutPanel card = new TableLayoutPanel
 					{
 						BackColor = pal.Card,
-						Padding = new Padding(14, 10, 14, 10),
-						Height = 82,
-						Dock = DockStyle.Top,
-						Margin = new Padding(0, 4, 0, 6)
+						Padding = new Padding(S(14), S(10), S(14), S(10)),
+						AutoSize = true,
+						AutoSizeMode = AutoSizeMode.GrowAndShrink,
+						ColumnCount = 1,
+						RowCount = 2
 					};
+					card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+					card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+					card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
 					Label cap = new Label
 					{
 						Text = c.Text ?? c.Id,
 						Font = smallFont,
 						ForeColor = pal.SubText,
-						Dock = DockStyle.Top,
-						Height = 20
+						AutoSize = true,
+						Margin = new Padding(0, 0, 0, S(4))
 					};
 					Label valLbl = new Label
 					{
 						Text = "0",
 						Font = numFont,
 						ForeColor = pal.Accent,
-						Dock = DockStyle.Fill,
-						TextAlign = ContentAlignment.MiddleLeft
+						AutoSize = true,
+						Margin = new Padding(0, 0, 0, S(2))
 					};
-					card.Controls.Add(valLbl);
-					card.Controls.Add(cap);
+					card.Controls.Add(cap, 0, 0);
+					card.Controls.Add(valLbl, 0, 1);
 					numberLabels[c.Id] = valLbl;
-					contentPanel.Controls.Add(card);
+					pendingKpiCards.Add(card);
+					continue;
 				}
-				else if (kind == "label")
+
+				if (kind == "text" || kind == "number" || kind == "choice" || kind == "check")
+				{
+					flushButtonBar();
+					flushKpiCards();
+					TableLayoutPanel fieldBox = new TableLayoutPanel
+					{
+						AutoSize = true,
+						AutoSizeMode = AutoSizeMode.GrowAndShrink,
+						ColumnCount = 1,
+						BackColor = Color.Transparent,
+						Padding = new Padding(0)
+					};
+					fieldBox.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+
+					if (kind == "check")
+					{
+						CheckBox chk = new CheckBox
+						{
+							Text = c.Text ?? c.Id,
+							Font = bodyFont,
+							ForeColor = pal.Text,
+							AutoSize = true,
+							Margin = new Padding(0, S(14), 0, S(4))
+						};
+						string capturedId = c.Id;
+						chk.CheckedChanged += delegate
+						{
+							if (syncingUi) return;
+							state.Checks[capturedId] = chk.Checked;
+						};
+						checkBoxes[c.Id] = chk;
+						fieldBox.Controls.Add(chk, 0, 0);
+					}
+					else
+					{
+						Label lbl = new Label
+						{
+							Text = string.IsNullOrEmpty(c.Text) ? c.Id : c.Text,
+							Font = smallFont,
+							ForeColor = pal.SubText,
+							AutoSize = true,
+							Margin = new Padding(0, 0, 0, S(3))
+						};
+						fieldBox.Controls.Add(lbl, 0, 0);
+						if (kind == "choice")
+						{
+							ComboBox cb = new ComboBox
+							{
+								DropDownStyle = ComboBoxStyle.DropDownList,
+								Font = bodyFont,
+								BackColor = pal.InputBg,
+								ForeColor = pal.Text,
+								Dock = DockStyle.Fill,
+								Margin = new Padding(0)
+							};
+							for (int k = 0; k < c.Options.Count; k++) cb.Items.Add(c.Options[k]);
+							if (cb.Items.Count > 0) cb.SelectedIndex = 0;
+							string capturedId = c.Id;
+							cb.SelectedIndexChanged += delegate
+							{
+								if (syncingUi) return;
+								state.Texts[capturedId] = cb.SelectedItem != null ? cb.SelectedItem.ToString() : "";
+							};
+							comboBoxes[c.Id] = cb;
+							fieldBox.Controls.Add(cb, 0, 1);
+						}
+						else
+						{
+							TextBox tb = new TextBox
+							{
+								Font = bodyFont,
+								BackColor = pal.InputBg,
+								ForeColor = pal.Text,
+								BorderStyle = BorderStyle.FixedSingle,
+								Dock = DockStyle.Fill,
+								Margin = new Padding(0)
+							};
+							Label errLbl = new Label
+							{
+								Font = smallFont,
+								ForeColor = pal.Danger,
+								AutoSize = true,
+								Visible = false,
+								Margin = new Padding(0, S(2), 0, 0)
+							};
+							string capturedId = c.Id;
+							tb.TextChanged += delegate
+							{
+								if (syncingUi) return;
+								state.Texts[capturedId] = tb.Text ?? "";
+							};
+							textBoxes[c.Id] = tb;
+							errorLabels[c.Id] = errLbl;
+							fieldBox.Controls.Add(tb, 0, 1);
+							fieldBox.Controls.Add(errLbl, 0, 2);
+						}
+					}
+					pendingInputCards.Add(fieldBox);
+					continue;
+				}
+
+				flushAllGroups();
+
+				if (kind == "label")
 				{
 					Label lbl = new Label
 					{
@@ -1273,132 +1458,44 @@ namespace AiDesk
 						Font = bodyFont,
 						ForeColor = pal.Text,
 						AutoSize = true,
-						Margin = new Padding(0, 4, 0, 4)
+						Margin = new Padding(0, S(4), 0, S(4))
 					};
 					contentPanel.Controls.Add(lbl);
 				}
-				else if (kind == "text" || kind == "number")
-				{
-					Panel row = new Panel
-					{
-						AutoSize = true,
-						AutoSizeMode = AutoSizeMode.GrowAndShrink,
-						Dock = DockStyle.Top,
-						Margin = new Padding(0, 3, 0, 4),
-						BackColor = Color.Transparent
-					};
-					Label lbl = new Label
-					{
-						Text = string.IsNullOrEmpty(c.Text) ? c.Id : c.Text,
-						Font = bodyFont,
-						ForeColor = pal.Text,
-						Dock = DockStyle.Top,
-						Height = 22
-					};
-					TextBox tb = new TextBox
-					{
-						Font = bodyFont,
-						BackColor = pal.InputBg,
-						ForeColor = pal.Text,
-						BorderStyle = BorderStyle.FixedSingle,
-						Dock = DockStyle.Top,
-						Height = 28
-					};
-					Label errLbl = new Label
-					{
-						Font = smallFont,
-						ForeColor = pal.Danger,
-						Dock = DockStyle.Top,
-						Height = 18,
-						Visible = false
-					};
-					string capturedId = c.Id;
-					tb.TextChanged += delegate
-					{
-						if (syncingUi) return;
-						state.Texts[capturedId] = tb.Text ?? "";
-					};
-					row.Controls.Add(errLbl);
-					row.Controls.Add(tb);
-					row.Controls.Add(lbl);
-					textBoxes[c.Id] = tb;
-					errorLabels[c.Id] = errLbl;
-					contentPanel.Controls.Add(row);
-				}
-				else if (kind == "choice")
-				{
-					Panel row = new Panel
-					{
-						AutoSize = true,
-						AutoSizeMode = AutoSizeMode.GrowAndShrink,
-						Dock = DockStyle.Top,
-						Margin = new Padding(0, 3, 0, 4)
-					};
-					Label lbl = new Label { Text = c.Text ?? c.Id, Font = bodyFont, ForeColor = pal.Text, Dock = DockStyle.Top, Height = 22 };
-					ComboBox cb = new ComboBox
-					{
-						DropDownStyle = ComboBoxStyle.DropDownList,
-						Font = bodyFont,
-						BackColor = pal.InputBg,
-						ForeColor = pal.Text,
-						Dock = DockStyle.Top
-					};
-					for (int k = 0; k < c.Options.Count; k++) cb.Items.Add(c.Options[k]);
-					if (cb.Items.Count > 0) cb.SelectedIndex = 0;
-					string capturedId = c.Id;
-					cb.SelectedIndexChanged += delegate
-					{
-						if (syncingUi) return;
-						state.Texts[capturedId] = cb.SelectedItem != null ? cb.SelectedItem.ToString() : "";
-					};
-					row.Controls.Add(cb);
-					row.Controls.Add(lbl);
-					comboBoxes[c.Id] = cb;
-					contentPanel.Controls.Add(row);
-				}
-				else if (kind == "check")
-				{
-					CheckBox chk = new CheckBox
-					{
-						Text = c.Text ?? c.Id,
-						Font = bodyFont,
-						ForeColor = pal.Text,
-						AutoSize = true,
-						Margin = new Padding(0, 4, 0, 4)
-					};
-					string capturedId = c.Id;
-					chk.CheckedChanged += delegate
-					{
-						if (syncingUi) return;
-						state.Checks[capturedId] = chk.Checked;
-					};
-					checkBoxes[c.Id] = chk;
-					contentPanel.Controls.Add(chk);
-				}
 				else if (kind == "grid")
 				{
-					Label lbl = new Label { Text = string.IsNullOrEmpty(c.Text) ? "数据表" : c.Text, Font = boldFont, ForeColor = pal.Text, AutoSize = true, Margin = new Padding(0, 6, 0, 4) };
+					Label lbl = new Label
+					{
+						Text = string.IsNullOrEmpty(c.Text) ? "数据表" : c.Text,
+						Font = boldFont,
+						ForeColor = pal.Text,
+						AutoSize = true,
+						Margin = new Padding(0, S(6), 0, S(4))
+					};
 					contentPanel.Controls.Add(lbl);
 
 					DataGridView dgv = new DataGridView
 					{
 						Dock = DockStyle.Top,
-						Height = 220,
+						Height = S(210),
 						AllowUserToAddRows = false,
 						AllowUserToDeleteRows = false,
 						SelectionMode = DataGridViewSelectionMode.FullRowSelect,
 						MultiSelect = false,
 						RowHeadersVisible = false,
 						AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+						ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize,
 						BackgroundColor = pal.Card,
 						BorderStyle = BorderStyle.FixedSingle,
 						EnableHeadersVisualStyles = false,
 						Font = bodyFont,
 						GridColor = pal.Border
 					};
+					dgv.RowTemplate.Height = S(28);
 					dgv.ColumnHeadersDefaultCellStyle.BackColor = pal.SecondaryBtn;
 					dgv.ColumnHeadersDefaultCellStyle.ForeColor = pal.Text;
 					dgv.ColumnHeadersDefaultCellStyle.Font = boldFont;
+					dgv.ColumnHeadersDefaultCellStyle.Padding = new Padding(S(4), S(4), S(4), S(4));
 					dgv.DefaultCellStyle.BackColor = pal.Card;
 					dgv.DefaultCellStyle.ForeColor = pal.Text;
 					dgv.AlternatingRowsDefaultCellStyle.BackColor = pal.GridAlt;
@@ -1470,9 +1567,9 @@ namespace AiDesk
 					Panel chart = new Panel
 					{
 						Dock = DockStyle.Top,
-						Height = 160,
+						Height = S(150),
 						BackColor = pal.Card,
-						Margin = new Padding(0, 6, 0, 6)
+						Margin = new Padding(0, S(6), 0, S(6))
 					};
 					ControlSpec capturedBar = c;
 					chart.Paint += delegate(object sender, PaintEventArgs e)
@@ -1486,7 +1583,7 @@ namespace AiDesk
 						{
 							using (Brush b = new SolidBrush(pal.SubText))
 							{
-								g.DrawString("暂无图表数据", smallFont, b, 12, 12);
+								g.DrawString("暂无图表数据", smallFont, b, S(12), S(12));
 							}
 							return;
 						}
@@ -1511,11 +1608,11 @@ namespace AiDesk
 							}
 						}
 						if (pts.Count == 0) return;
-						int padL = 16, padR = 16, padT = 22, padB = 26;
+						int padL = S(16), padR = S(16), padT = S(24), padB = S(28);
 						int w = Math.Max(40, chart.ClientSize.Width - padL - padR);
 						int h = Math.Max(40, chart.ClientSize.Height - padT - padB);
-						int barSlot = Math.Max(20, w / pts.Count);
-						int barW = Math.Max(10, Math.Min(42, barSlot - 10));
+						int barSlot = Math.Max(S(24), w / pts.Count);
+						int barW = Math.Max(S(14), Math.Min(S(46), barSlot - S(12)));
 						using (Brush barBrush = new SolidBrush(pal.Accent))
 						using (Brush txtBrush = new SolidBrush(pal.Text))
 						{
@@ -1526,8 +1623,8 @@ namespace AiDesk
 								int x = padL + p * barSlot + (barSlot - barW) / 2;
 								int y = padT + (h - bh);
 								g.FillRectangle(barBrush, x, y, barW, bh);
-								g.DrawString(pts[p].Value.ToString("0.#", CultureInfo.InvariantCulture), smallFont, txtBrush, x, Math.Max(2, y - 16));
-								g.DrawString(pts[p].Key, smallFont, txtBrush, x, padT + h + 4);
+								g.DrawString(pts[p].Value.ToString("0.#", CultureInfo.InvariantCulture), smallFont, txtBrush, x, Math.Max(2, y - S(18)));
+								g.DrawString(pts[p].Key, smallFont, txtBrush, x, padT + h + S(4));
 							}
 						}
 					};
@@ -1536,7 +1633,7 @@ namespace AiDesk
 					contentPanel.Controls.Add(chart);
 				}
 			}
-			flushButtonBar();
+			flushAllGroups();
 
 			root.Controls.Add(contentPanel);
 			root.Controls.Add(header);

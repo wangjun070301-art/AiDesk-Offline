@@ -1,5 +1,5 @@
 {
-  "version": "4.6.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.6.0/AiDesk.exe",
-  "notes": "AiDesk v4.6.0 第一期：C# 自定义图形界面生成 + 完整可读 C# 源码与独立 EXE 导出（零影响原有全部功能）：1.模板下拉新增「生成小工具」入口，打开现代扁平化 FormStudioForm 工作区，支持课堂计数器/学生成绩管理/四则计算器/专注倒计时秒开与自由描述 AI 生成；2.支持多轮对话增量修改（如加物理列、切深色主题、改按钮名）保留已有输入与表格数据，支持修订号护栏、撤销与 .aiform.json 项目保存重开；3.一键导出完整 C# 源码(src\\Program.cs + src\\FormRuntime.cs)与脱离 AiDesk 独立运行的高 DPI 清晰 EXE(仅编译不自动启动，附 files.json 清单与复编说明)；4.64/64 全量回归+独立复编与实机启动通过"
+  "version": "4.6.1",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.6.1/AiDesk.exe",
+  "notes": "AiDesk v4.6.1 高 DPI 清晰布局重构与 4B 自由生成增强：1.FormRuntime 与 FormStudioForm 全量接入高 DPI 缩放 S(px) + AutoSize，彻底消除 150%-175% 缩放下数字腰斩、标签被输入框遮挡、工具栏按钮截断问题；2.工作区分栏主次对调（右侧实时预览占 66% 主体，左侧日志/源码占 34%）；3.成绩表等表单输入改为紧凑 3 列网格 + 并排 KPI 卡片，打开窗口一屏直接完整展示表单、明细表与柱状图；4.安全归一化 4B 模型自由生成 JSON 的字面量类型习惯并附标准范例，自由描述一次生成直接通过并可导出独立 EXE；5.64/64 回归+五题实机看图验零裁切通过"
 }
