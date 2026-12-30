@@ -1,5 +1,5 @@
 {
-  "version": "4.5.1",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.5.1/AiDesk.exe",
-  "notes": "AiDesk v4.5.1 根治上下文失忆与报错分析复读问题：1.重构多轮预算分配（历史对话优先于 RAG，短追问跳过无关 RAG）与 BuildMessages 头尾保真压缩，纯 CPU 3072 字符预算下追问“告诉我报错原因”100% 记住上一轮报错与代码；2.重构预览报错分析协议，强制三段式输出（报错原因→修改要点→修复方案与完整代码），自动注入离线沙箱环境画像与缺包预判提示（CS1069/ModuleNotFoundError等）并禁止原样复读报错代码；3.纯文本/日志代码块自动隐藏多余“预览”按钮；4.59/59 回归+实机录屏验证通过"
+  "version": "4.6.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.6.0/AiDesk.exe",
+  "notes": "AiDesk v4.6.0 第一期：C# 自定义图形界面生成 + 完整可读 C# 源码与独立 EXE 导出（零影响原有全部功能）：1.模板下拉新增「生成小工具」入口，打开现代扁平化 FormStudioForm 工作区，支持课堂计数器/学生成绩管理/四则计算器/专注倒计时秒开与自由描述 AI 生成；2.支持多轮对话增量修改（如加物理列、切深色主题、改按钮名）保留已有输入与表格数据，支持修订号护栏、撤销与 .aiform.json 项目保存重开；3.一键导出完整 C# 源码(src\\Program.cs + src\\FormRuntime.cs)与脱离 AiDesk 独立运行的高 DPI 清晰 EXE(仅编译不自动启动，附 files.json 清单与复编说明)；4.64/64 全量回归+独立复编与实机启动通过"
 }

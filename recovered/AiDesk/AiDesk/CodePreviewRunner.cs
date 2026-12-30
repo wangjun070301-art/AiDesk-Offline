@@ -2067,6 +2067,15 @@ namespace AiDesk
 
 			using (ct.Register(delegate { StopCurrentProcess(); }))
 			{
+				// .NET 4.0 Process.Start() 内部设置 StandardInput.AutoFlush=true 时，若 Console.InputEncoding 带 BOM 会往管道首部写入 \ufeff
+				try
+				{
+					if (Console.InputEncoding != null && Console.InputEncoding.GetPreamble().Length > 0)
+					{
+						Console.InputEncoding = new UTF8Encoding(false);
+					}
+				}
+				catch { }
 				proc.Start();
 				ComputeProfile profile = SystemGuard.DetectCurrentProfile(false);
 				ProcessGuardReport guardReport = (request.ProcessGuardHook != null)
@@ -2092,7 +2101,7 @@ namespace AiDesk
 
 				lock (runLock)
 				{
-					activeStdin = proc.StandardInput;
+					activeStdin = new StreamWriter(proc.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
 				}
 
 				Action<StreamReader, StringBuilder, bool> pumpReader = delegate(StreamReader reader, StringBuilder buf, bool isErr)
@@ -2284,6 +2293,140 @@ namespace AiDesk
 			{
 			}
 			return !HasPendingCleanup;
+		}
+
+		internal sealed class CompileRequest
+		{
+			public string OutputExePath;
+			public List<string> SourceFiles = new List<string>();
+			public List<string> References = new List<string>();
+			public bool WinExe = true;
+			public int TimeoutMs = 25000;
+		}
+
+		internal sealed class CompileResult
+		{
+			public bool Success;
+			public int ExitCode;
+			public long ElapsedMs;
+			public string CompilerPath;
+			public string OutputExePath;
+			public string Diagnostics;
+		}
+
+		/// <summary>
+		/// 仅编译受控 C# 源码为独立 EXE（固定 UTF-8 代码页 /codepage:65001），严禁启动或执行生成的用户程序。
+		/// </summary>
+		internal static CompileResult CompileCSharpOnly(CompileRequest request, CancellationToken token)
+		{
+			CompileResult res = new CompileResult();
+			if (request == null || string.IsNullOrWhiteSpace(request.OutputExePath) || request.SourceFiles == null || request.SourceFiles.Count == 0)
+			{
+				res.Diagnostics = "编译参数不完整：缺少源码列表或输出路径";
+				return res;
+			}
+			string csc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
+			if (!File.Exists(csc))
+			{
+				csc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework\v4.0.30319\csc.exe");
+			}
+			if (!File.Exists(csc))
+			{
+				res.Diagnostics = "未找到系统内置 .NET Framework 4.0 csc.exe，无法编译独立 EXE（仍可导出完整 C# 源码）";
+				return res;
+			}
+			res.CompilerPath = csc;
+			res.OutputExePath = request.OutputExePath;
+
+			string outDir = Path.GetDirectoryName(Path.GetFullPath(request.OutputExePath));
+			if (!string.IsNullOrEmpty(outDir) && !Directory.Exists(outDir))
+			{
+				Directory.CreateDirectory(outDir);
+			}
+			if (File.Exists(request.OutputExePath))
+			{
+				try { File.Delete(request.OutputExePath); } catch { }
+			}
+
+			StringBuilder args = new StringBuilder();
+			args.Append("/nologo /utf8output /codepage:65001 /platform:anycpu /optimize+ ");
+			args.Append(request.WinExe ? "/target:winexe " : "/target:exe ");
+			args.Append("\"/out:").Append(request.OutputExePath).Append("\" ");
+			List<string> refs = (request.References != null && request.References.Count > 0)
+				? request.References
+				: new List<string> { "System.dll", "System.Core.dll", "System.Drawing.dll", "System.Windows.Forms.dll", "System.Data.dll", "System.Xml.dll" };
+			for (int i = 0; i < refs.Count; i++)
+			{
+				args.Append("\"/reference:").Append(refs[i]).Append("\" ");
+			}
+			for (int i = 0; i < request.SourceFiles.Count; i++)
+			{
+				args.Append("\"").Append(request.SourceFiles[i]).Append("\" ");
+			}
+
+			Stopwatch sw = Stopwatch.StartNew();
+			StringBuilder outputBuf = new StringBuilder();
+			try
+			{
+				ProcessStartInfo psi = new ProcessStartInfo
+				{
+					FileName = csc,
+					Arguments = args.ToString().Trim(),
+					UseShellExecute = false,
+					CreateNoWindow = true,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true,
+					StandardOutputEncoding = Encoding.UTF8,
+					StandardErrorEncoding = Encoding.UTF8
+				};
+				using (Process p = new Process { StartInfo = psi })
+				{
+					p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+					{
+						if (e.Data != null) lock (outputBuf) outputBuf.AppendLine(e.Data);
+					};
+					p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+					{
+						if (e.Data != null) lock (outputBuf) outputBuf.AppendLine(e.Data);
+					};
+					p.Start();
+					p.BeginOutputReadLine();
+					p.BeginErrorReadLine();
+
+					int waited = 0;
+					int timeout = Math.Max(5000, request.TimeoutMs);
+					while (!p.HasExited)
+					{
+						if (token.IsCancellationRequested || waited >= timeout)
+						{
+							try { p.Kill(); } catch { }
+							res.Success = false;
+							res.ElapsedMs = sw.ElapsedMilliseconds;
+							res.Diagnostics = token.IsCancellationRequested ? "编译已取消" : "编译超时";
+							try { if (File.Exists(request.OutputExePath)) File.Delete(request.OutputExePath); } catch { }
+							return res;
+						}
+						Thread.Sleep(50);
+						waited += 50;
+					}
+					p.WaitForExit();
+					res.ExitCode = p.ExitCode;
+					res.ElapsedMs = sw.ElapsedMilliseconds;
+					lock (outputBuf) res.Diagnostics = outputBuf.ToString().Trim();
+					res.Success = (p.ExitCode == 0 && File.Exists(request.OutputExePath));
+					if (!res.Success)
+					{
+						try { if (File.Exists(request.OutputExePath)) File.Delete(request.OutputExePath); } catch { }
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				res.Success = false;
+				res.ElapsedMs = sw.ElapsedMilliseconds;
+				res.Diagnostics = "编译异常：" + ex.Message;
+			}
+			return res;
 		}
 
 		public void Dispose()

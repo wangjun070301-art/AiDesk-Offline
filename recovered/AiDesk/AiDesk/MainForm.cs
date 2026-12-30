@@ -133,7 +133,7 @@ namespace AiDesk
 
 		private ChatMessageView streamBubble;
 
-		private readonly string[] templates = new string[8] { "直接提问", "生成/改Office", "编写爬虫", "生成代码", "修复 Bug", "解释代码", "分析报错", "代码审查" };
+		private readonly string[] templates = new string[9] { "直接提问", "生成/改Office", "编写爬虫", "生成代码", "修复 Bug", "解释代码", "分析报错", "代码审查", "生成小工具" };
 
 		private CancellationTokenSource requestCancellation;
 
@@ -2106,6 +2106,10 @@ namespace AiDesk
 			case 7:
 				text = "请审查下面的代码，优先指出可复现的错误和边界问题，并给出最小修改：\r\n";
 				break;
+			case 8:
+				promptTemplate.SelectedIndex = 0;
+				OpenFormStudio();
+				return;
 			}
 			if (text.Length > 0)
 			{
@@ -2682,6 +2686,45 @@ namespace AiDesk
 		{
 			if (runId <= 0) return;
 			Interlocked.CompareExchange(ref activePreviewRunId, 0, runId);
+		}
+
+		private void OpenFormStudio()
+		{
+			if (IsDisposed) return;
+			bool policyAllowsCompile = !string.Equals(Environment.GetEnvironmentVariable("AIDESK_PREVIEW_READONLY"), "1", StringComparison.Ordinal);
+			FormStudioForm studio = new FormStudioForm(
+				RequestFormDesignAsync,
+				TryAcquirePreviewRunSlot,
+				ReleasePreviewRunSlot,
+				policyAllowsCompile);
+			studio.Show(this);
+		}
+
+		/// <summary>
+		/// 封闭式窗体规格生成/增量修改推理通道：复用本地模型服务，绝不进入主聊天工具分发、知识库或文件写入流程。
+		/// </summary>
+		private async Task<string> RequestFormDesignAsync(string systemPrompt, string userPrompt, CancellationToken token)
+		{
+			if (busy)
+			{
+				throw new InvalidOperationException("主窗口当前正在生成回答，请稍候再试。");
+			}
+			await llama.EnsureRunningAsync("code", token);
+			int effectiveCtx;
+			int effectiveMaxOut;
+			int budget = GetEffectiveBudget(out effectiveCtx, out effectiveMaxOut);
+			List<Dictionary<string, object>> messages = PromptComposer.BuildMessages(
+				Enumerable.Empty<StoredMessage>(),
+				userPrompt ?? "",
+				budget,
+				systemPrompt ?? "");
+			StringBuilder sb = new StringBuilder();
+			int maxOut = Math.Min(effectiveMaxOut, llama.IsCpuMode ? 1280 : 2048);
+			await chat.StreamAsync(messages, null, 0.15, delegate(string chunk)
+			{
+				if (!string.IsNullOrEmpty(chunk)) sb.Append(chunk);
+			}, null, token, maxOut);
+			return sb.ToString();
 		}
 
 		private void OnRunCodePreviewRequested(string language, string code)

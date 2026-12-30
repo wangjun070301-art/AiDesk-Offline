@@ -88,6 +88,11 @@ internal static class FocusedTests
             TestV451CpuBudgetPreservesErrorContextOnFollowUp();
             TestV451DiagnosticPromptStructureAndEnvHint();
             TestV451ExtremeLongHistoryPairCompactsInsteadOfDropping();
+            TestV460FormSpecCounterAndStrictJsonRejection();
+            TestV460GradeManagerAddColumnPatchUndoAndPreserveData();
+            TestV460FormProjectSaveLoadRoundTrip();
+            TestV460EmitSourcesCompileOnlyAndZeroLaunch();
+            TestV460SafeArithmeticAndTimerActions();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -2059,6 +2064,185 @@ internal static class FocusedTests
         string keptUser = Convert.ToString(msgs[1]["content"] ?? "");
         Assert(keptUser.Contains("CS1069") && keptUser.Contains("历史较长已压缩"), "Compacted history user message must preserve tail CS1069 error");
         Console.WriteLine("  [PASS] v4.5.1 Extreme long history pair compacts head+tail instead of dropping to zero context");
+    }
+
+    private static void TestV460FormSpecCounterAndStrictJsonRejection()
+    {
+        // 1. 输入甲：固定计数器规格与三步事件（加一x2、减一x1 => 1 与 3；清零 => 0 与 0）
+        string counterJson =
+            "```json\n" +
+            "{\n" +
+            "  \"v\": 1,\n" +
+            "  \"title\": \"课堂计数器\",\n" +
+            "  \"layout\": \"stack\",\n" +
+            "  \"theme\": \"system\",\n" +
+            "  \"controls\": [\n" +
+            "    {\"id\":\"value\",\"kind\":\"numberLabel\",\"text\":\"当前值\"},\n" +
+            "    {\"id\":\"plus\",\"kind\":\"button\",\"text\":\"加一\"},\n" +
+            "    {\"id\":\"minus\",\"kind\":\"button\",\"text\":\"减一\"},\n" +
+            "    {\"id\":\"reset\",\"kind\":\"button\",\"text\":\"清零\"},\n" +
+            "    {\"id\":\"count\",\"kind\":\"numberLabel\",\"text\":\"操作次数\"}\n" +
+            "  ],\n" +
+            "  \"actions\": [\n" +
+            "    {\"id\":\"inc\",\"source\":\"plus\",\"op\":\"increment\",\"target\":\"value\",\"counter\":\"count\"},\n" +
+            "    {\"id\":\"dec\",\"source\":\"minus\",\"op\":\"decrement\",\"target\":\"value\",\"counter\":\"count\"},\n" +
+            "    {\"id\":\"clear\",\"source\":\"reset\",\"op\":\"clearPair\",\"target\":\"value\",\"counter\":\"count\"}\n" +
+            "  ]\n" +
+            "}\n```";
+        FormSpec spec;
+        string err;
+        Assert(FormProject.TryReadSpec(counterJson, out spec, out err), "Valid counter JSON must parse: " + err);
+        FormState st = FormState.CreateInitial(spec);
+        Assert(FormRuntime.TryApplyAction(spec, st, "inc", out err), err);
+        Assert(FormRuntime.TryApplyAction(spec, st, "inc", out err), err);
+        Assert(FormRuntime.TryApplyAction(spec, st, "dec", out err), err);
+        Assert(st.Numbers["value"] == 1m && st.Numbers["count"] == 3m, "Counter must be 1 and 3");
+        Assert(FormRuntime.TryApplyAction(spec, st, "clear", out err), err);
+        Assert(st.Numbers["value"] == 0m && st.Numbers["count"] == 0m, "Counter clear must reset both to 0");
+        Assert(!FormRuntime.TryApplyAction(spec, st, "unknown_act", out err) && err.Contains("ERR_UNKNOWN_ACTION"), "Unknown action must fail");
+
+        // 2. 严格 JSON 反例：重复键、未知字段、越权标签、双对象、超 40 控件
+        FormSpec bad;
+        Assert(!FormProject.TryReadSpec("{\"v\":1,\"v\":1,\"title\":\"a\",\"controls\":[{\"id\":\"a\",\"kind\":\"label\"}]}", out bad, out err) && err.Contains("ERR_DUPLICATE_KEY"), "Duplicate key must reject");
+        Assert(!FormProject.TryReadSpec("{\"v\":1,\"title\":\"a\",\"extra\":1,\"controls\":[{\"id\":\"a\",\"kind\":\"label\"}]}", out bad, out err) && err.Contains("ERR_UNKNOWN_FIELD"), "Unknown field must reject");
+        Assert(!FormProject.TryReadSpec("{\"v\":1,\"title\":\"<tool_call>\",\"controls\":[{\"id\":\"a\",\"kind\":\"label\"}]}", out bad, out err) && err.Contains("ERR_FORBIDDEN_TAG"), "Forbidden tag must reject");
+        Assert(!FormProject.TryReadSpec("{\"v\":1,\"title\":\"a\",\"controls\":[{\"id\":\"a\",\"kind\":\"label\"}]}{\"v\":1}", out bad, out err), "Trailing second object must reject");
+
+        FormSpec over40 = new FormSpec { Version = 1, Title = "超限", Layout = "stack", Theme = "light" };
+        for (int i = 0; i < 41; i++) over40.Controls.Add(new ControlSpec { Id = "c" + i, Kind = "label", Text = "t" });
+        Assert(!FormProject.ValidateSpec(over40, out err) && err.Contains("ERR_CONTROL_COUNT"), "41 controls must reject");
+        Console.WriteLine("  [PASS] v4.6.0 FormSpec counter runtime & strict JSON rejection (duplicate keys, unknown fields, forbidden tags, 40-control cap)");
+    }
+
+    private static void TestV460GradeManagerAddColumnPatchUndoAndPreserveData()
+    {
+        FormProject proj = new FormProject();
+        proj.CommitNewSpec(FormProject.CreateGradeManagerTemplate(), "载入成绩表", false);
+        string err;
+        // 录入输入乙两行：001,甲,92,86,90 和 002,乙,88,95,91
+        proj.State.Texts["in_id"] = "001"; proj.State.Texts["in_name"] = "甲";
+        proj.State.Texts["in_chinese"] = "92"; proj.State.Texts["in_math"] = "86"; proj.State.Texts["in_english"] = "90";
+        Assert(FormRuntime.TryApplyAction(proj.Spec, proj.State, "actAdd", out err), err);
+
+        proj.State.Texts["in_id"] = "002"; proj.State.Texts["in_name"] = "乙";
+        proj.State.Texts["in_chinese"] = "88"; proj.State.Texts["in_math"] = "95"; proj.State.Texts["in_english"] = "91";
+        Assert(FormRuntime.TryApplyAction(proj.Spec, proj.State, "actAdd", out err), err);
+
+        // 降序排列并核对 89.3 / 91.3
+        Assert(FormRuntime.TryApplyAction(proj.Spec, proj.State, "actSort", out err), err);
+        ControlSpec grid = FormRuntime.FindControl(proj.Spec, "grades");
+        List<GridRow> vis = FormRuntime.GetVisibleGridRows(grid, proj.State);
+        Assert(vis.Count == 2 && vis[0].Cells["name"] == "乙" && vis[1].Cells["name"] == "甲", "Descending average sort must put 乙 first");
+        ColumnSpec avgCol = grid.Columns[grid.Columns.Count - 1];
+        Assert(FormRuntime.FormatColumnDisplay(avgCol, vis[0]) == "91.3", "乙 avg must be 91.3");
+        Assert(FormRuntime.FormatColumnDisplay(avgCol, vis[1]) == "89.3", "甲 avg must be 89.3");
+
+        // 半错补丁必须原子回滚
+        FormSpec badNext; string sum;
+        Assert(!FormProject.TryApplyPatch(proj.Spec, "{\"changes\":[{\"op\":\"setTitle\",\"value\":\"新标题\"},{\"op\":\"setTheme\",\"value\":\"neon_invalid\"}]}", out badNext, out sum, out err), "Partial invalid patch must fail atomically");
+        Assert(proj.Spec.Title == "学生成绩管理", "Original title must remain untouched");
+
+        // 增量补丁：新增物理列 + 深色主题，保留原 2 行数据
+        string patchJson = "{\"changes\":[{\"op\":\"addColumn\",\"gridId\":\"grades\",\"id\":\"physics\",\"text\":\"物理\",\"kind\":\"number\",\"min\":0,\"max\":100,\"includeInAverage\":true},{\"op\":\"setTheme\",\"value\":\"dark\"}]}";
+        FormSpec nextSpec;
+        Assert(FormProject.TryApplyPatch(proj.Spec, patchJson, out nextSpec, out sum, out err), "addColumn patch failed: " + err);
+        long revBefore = proj.Revision;
+        proj.CommitNewSpec(nextSpec, sum, true);
+        Assert(proj.Revision == revBefore + 1 && proj.Spec.Theme == "dark", "Revision & theme must advance");
+
+        grid = FormRuntime.FindControl(proj.Spec, "grades");
+        avgCol = grid.Columns[grid.Columns.Count - 1];
+        vis = FormRuntime.GetVisibleGridRows(grid, proj.State);
+        Assert(vis.Count == 2 && FormRuntime.FormatColumnDisplay(avgCol, vis[0]) == "待补", "Missing physics must display 待补 instead of 0");
+
+        // 给甲补 90、乙补 86 => 四科平均应为 89.5、90.0
+        for (int i = 0; i < proj.State.Grids["grades"].Count; i++)
+        {
+            GridRow r = proj.State.Grids["grades"][i];
+            if (r.Cells["name"] == "甲") r.Cells["physics"] = "90";
+            if (r.Cells["name"] == "乙") r.Cells["physics"] = "86";
+        }
+        vis = FormRuntime.GetVisibleGridRows(grid, proj.State);
+        Assert(vis[0].Cells["name"] == "乙" && FormRuntime.FormatColumnDisplay(avgCol, vis[0]) == "90.0", "乙 4-subject avg must be 90.0");
+        Assert(vis[1].Cells["name"] == "甲" && FormRuntime.FormatColumnDisplay(avgCol, vis[1]) == "89.5", "甲 4-subject avg must be 89.5");
+
+        // 撤销设计修改：修订号继续递增，主题回退为 light
+        long revAfterPatch = proj.Revision;
+        Assert(proj.TryUndoDesign(out err) && proj.Revision == revAfterPatch + 1 && proj.Spec.Theme == "light", "Undo must restore light theme with new revision");
+        Console.WriteLine("  [PASS] v4.6.0 GradeManager addColumn patch, decimal rounding (89.3/91.3 -> 89.5/90.0), atomic rollback & revision undo");
+    }
+
+    private static void TestV460FormProjectSaveLoadRoundTrip()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "AiDesk 窗体测试 " + Guid.NewGuid().ToString("N").Substring(0, 6));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string fileA = Path.Combine(dir, "成绩 工具.aiform.json");
+            FormProject p = new FormProject();
+            p.CommitNewSpec(FormProject.CreateGradeManagerTemplate(), "init", false);
+            FormProject.SaveProject(fileA, p);
+            Assert(File.Exists(fileA), "Project file must exist");
+
+            FormProject loaded = FormProject.LoadProject(fileA);
+            Assert(loaded.ProjectId == p.ProjectId && loaded.Revision == p.Revision && loaded.Spec.Title == "学生成绩管理", "Round-trip project fields must match");
+
+            string badFile = Path.Combine(dir, "bad.aiform.json");
+            File.WriteAllText(badFile, "{\"formatVersion\":99,\"projectId\":\"x\",\"revision\":1,\"spec\":{}}", Encoding.UTF8);
+            bool threw = false;
+            try { FormProject.LoadProject(badFile); } catch { threw = true; }
+            Assert(threw, "Unsupported formatVersion must fail cleanly");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+        Console.WriteLine("  [PASS] v4.6.0 FormProject save/load round-trip (Chinese/space path & bad format rejection)");
+    }
+
+    private static void TestV460EmitSourcesCompileOnlyAndZeroLaunch()
+    {
+        string exportRoot = Path.Combine(Path.GetTempPath(), "AiDeskExportV460_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+        Directory.CreateDirectory(exportRoot);
+        try
+        {
+            FormProject p = new FormProject();
+            FormSpec spec = FormProject.CreateCounterTemplate();
+            spec.Title = "计数器 \"测试\" \\ {A}";
+            p.CommitNewSpec(spec, "special chars", false);
+
+            // 1. 源码生成与字面量安全转义
+            IDictionary<string, string> srcs = FormProject.EmitSources(p.Spec);
+            Assert(srcs.ContainsKey("Program.cs") && srcs.ContainsKey("FormRuntime.cs"), "Must emit both Program.cs and FormRuntime.cs");
+            Assert(srcs["Program.cs"].Contains("EnableHighDpi()") && srcs["Program.cs"].Contains("\\\"测试\\\""), "Program.cs must enable HighDPI and escape title safely");
+
+            // 2. 导出完整源码 + 只编译独立 EXE（不启动用户程序）
+            string exePath;
+            string manifestPath = FormStudioForm.ExportPackageToDirectory(p, exportRoot, true, System.Threading.CancellationToken.None, out exePath);
+            Assert(File.Exists(exePath) && new FileInfo(exePath).Length > 8192, "Compiled standalone EXE must exist: " + exePath);
+            Assert(File.Exists(manifestPath) && File.ReadAllText(manifestPath, Encoding.UTF8).Contains("Program.cs"), "files.json manifest must list sources & exe");
+            Assert(File.Exists(Path.Combine(exportRoot, "src", "Program.cs")) && File.Exists(Path.Combine(exportRoot, "src", "FormRuntime.cs")), "src files must exist");
+        }
+        finally
+        {
+            try { Directory.Delete(exportRoot, true); } catch { }
+        }
+        Console.WriteLine("  [PASS] v4.6.0 Deterministic C# EmitSources, CompileCSharpOnly standalone EXE & files.json manifest");
+    }
+
+    private static void TestV460SafeArithmeticAndTimerActions()
+    {
+        decimal val; string err;
+        Assert(FormRuntime.TryEvaluateSafeArithmetic("(12 + 8) * 3.5", out val, out err) && val == 70m, "Arithmetic eval failed: " + err);
+        Assert(!FormRuntime.TryEvaluateSafeArithmetic("10 / 0", out val, out err) && err.Contains("0"), "Divide by zero must fail cleanly");
+        Assert(!FormRuntime.TryEvaluateSafeArithmetic("System.Diagnostics.Process.Start", out val, out err), "Arbitrary code must be rejected");
+
+        FormSpec timerSpec = FormProject.CreateTimerTemplate();
+        FormState st = FormState.CreateInitial(timerSpec);
+        Assert(st.Numbers["remain"] == 1500m, "Timer default must be 1500");
+        Assert(FormRuntime.TryApplyAction(timerSpec, st, "actStart", out err) && st.TimerRunning["remain"], "Timer start failed");
+        Assert(FormRuntime.TryApplyAction(timerSpec, st, "actStop", out err) && !st.TimerRunning["remain"], "Timer stop failed");
+        Console.WriteLine("  [PASS] v4.6.0 Safe whitelist arithmetic calculator & built-in countdown timer actions");
     }
 
     private static void Assert(bool condition, string message)
