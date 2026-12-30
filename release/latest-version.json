@@ -1,5 +1,5 @@
 {
-  "version": "4.6.1",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.6.1/AiDesk.exe",
-  "notes": "AiDesk v4.6.1 高 DPI 清晰布局重构与 4B 自由生成增强：1.FormRuntime 与 FormStudioForm 全量接入高 DPI 缩放 S(px) + AutoSize，彻底消除 150%-175% 缩放下数字腰斩、标签被输入框遮挡、工具栏按钮截断问题；2.工作区分栏主次对调（右侧实时预览占 66% 主体，左侧日志/源码占 34%）；3.成绩表等表单输入改为紧凑 3 列网格 + 并排 KPI 卡片，打开窗口一屏直接完整展示表单、明细表与柱状图；4.安全归一化 4B 模型自由生成 JSON 的字面量类型习惯并附标准范例，自由描述一次生成直接通过并可导出独立 EXE；5.64/64 回归+五题实机看图验零裁切通过"
+  "version": "4.7.0",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.7.0/AiDesk.exe",
+  "notes": "AiDesk v4.7.0 双轨升级：新增「自由 C# WinForms 源码模式 + 自动编译自愈闭环」：1.不限题材，支持用自然语言直接生成简易画板、带数字键盘的图形计算器、BMI 体重评估器、随机强密码生成器、井字棋小游戏等任意 C# WinForms 桌面程序；2.后台自动用 csc.exe 静默编译校验，报错自动回喂本地模型修复最多 2 轮直至 0 错误通过；3.支持在工作区一键试运行独立窗口、多轮对话增量修改源码、并一键导出完整可读 src\\Program.cs 与脱离 AiDesk 独立运行的高 DPI .exe 程序；4.原有 64 项功能零回归（66/66 PASS），5 道不同题材真题全部由本地 Qwen3-4B 从零生成、编译、导出并实机录屏看图验收通过"
 }

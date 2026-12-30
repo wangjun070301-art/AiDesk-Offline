@@ -2719,7 +2719,7 @@ namespace AiDesk
 				budget,
 				systemPrompt ?? "");
 			StringBuilder sb = new StringBuilder();
-			int maxOut = Math.Min(effectiveMaxOut, llama.IsCpuMode ? 1280 : 2048);
+			int maxOut = Math.Min(effectiveMaxOut, llama.IsCpuMode ? 2560 : 4096);
 			await chat.StreamAsync(messages, null, 0.15, delegate(string chunk)
 			{
 				if (!string.IsNullOrEmpty(chunk)) sb.Append(chunk);

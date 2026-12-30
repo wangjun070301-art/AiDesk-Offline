@@ -9,8 +9,18 @@ using System.Text.RegularExpressions;
 
 namespace AiDesk
 {
+	internal sealed class CustomCodeGenResult
+	{
+		public bool Success;
+		public string Title;
+		public string SourceCode;
+		public string Diagnostics;
+		public string Error;
+		public int CompileAttempts;
+	}
+
 	/// <summary>
-	/// 窗体规格严格解析、增量修改、版本撤销、项目存取与可读 C# 源码生成器（v4.6.0）。
+	/// 窗体规格严格解析、增量修改、版本撤销、项目存取与可读 C# 源码生成器（v4.7.0）。
 	/// </summary>
 	internal sealed class FormProject
 	{
@@ -42,6 +52,9 @@ namespace AiDesk
 		private sealed class UndoSnapshot
 		{
 			public FormSpec Spec;
+			public bool IsCustomCodeMode;
+			public string CustomCSharpSource;
+			public string CustomTitle;
 			public string Summary;
 		}
 
@@ -49,6 +62,9 @@ namespace AiDesk
 		public long Revision { get; set; }
 		public FormSpec Spec { get; set; }
 		public FormState State { get; set; }
+		public bool IsCustomCodeMode { get; set; }
+		public string CustomCSharpSource { get; set; }
+		public string CustomTitle { get; set; }
 		public string SourceFilePath { get; set; }
 		public bool IsDirty { get; set; }
 
@@ -67,14 +83,8 @@ namespace AiDesk
 		public void CommitNewSpec(FormSpec nextSpec, string changeSummary, bool preserveState)
 		{
 			if (nextSpec == null) throw new ArgumentNullException("nextSpec");
-			if (Spec != null)
-			{
-				undoStack.Add(new UndoSnapshot { Spec = Spec.Clone(), Summary = changeSummary ?? "修改设计" });
-				while (undoStack.Count > MaxUndoSteps)
-				{
-					undoStack.RemoveAt(0);
-				}
-			}
+			PushUndoSnapshot(changeSummary ?? "修改设计");
+			IsCustomCodeMode = false;
 			Spec = nextSpec.Clone();
 			if (preserveState && State != null)
 			{
@@ -88,6 +98,33 @@ namespace AiDesk
 			IsDirty = true;
 		}
 
+		public void CommitCustomCSharpSource(string title, string csharpSource, string changeSummary)
+		{
+			if (string.IsNullOrWhiteSpace(csharpSource)) throw new ArgumentException("源码不能为空");
+			PushUndoSnapshot(changeSummary ?? "生成自定义 C# 界面源码");
+			IsCustomCodeMode = true;
+			CustomTitle = string.IsNullOrWhiteSpace(title) ? "自定义图形工具" : title.Trim();
+			CustomCSharpSource = csharpSource;
+			Revision++;
+			IsDirty = true;
+		}
+
+		private void PushUndoSnapshot(string summary)
+		{
+			undoStack.Add(new UndoSnapshot
+			{
+				Spec = Spec != null ? Spec.Clone() : null,
+				IsCustomCodeMode = IsCustomCodeMode,
+				CustomCSharpSource = CustomCSharpSource ?? "",
+				CustomTitle = CustomTitle ?? "",
+				Summary = summary ?? "修改"
+			});
+			while (undoStack.Count > MaxUndoSteps)
+			{
+				undoStack.RemoveAt(0);
+			}
+		}
+
 		public bool TryUndoDesign(out string error)
 		{
 			error = "";
@@ -98,9 +135,15 @@ namespace AiDesk
 			}
 			UndoSnapshot snap = undoStack[undoStack.Count - 1];
 			undoStack.RemoveAt(undoStack.Count - 1);
-			Spec = snap.Spec.Clone();
-			if (State == null) State = FormState.CreateInitial(Spec);
-			else State.MigrateToSpec(Spec);
+			IsCustomCodeMode = snap.IsCustomCodeMode;
+			CustomCSharpSource = snap.CustomCSharpSource;
+			CustomTitle = snap.CustomTitle;
+			if (snap.Spec != null)
+			{
+				Spec = snap.Spec.Clone();
+				if (State == null) State = FormState.CreateInitial(Spec);
+				else State.MigrateToSpec(Spec);
+			}
 			Revision++; // 分配新修订号，杜绝过期异步回复再次生效
 			IsDirty = true;
 			return true;
@@ -995,12 +1038,6 @@ namespace AiDesk
 				templateName = "学生成绩管理模板";
 				return true;
 			}
-			if (g.IndexOf("计算器", StringComparison.OrdinalIgnoreCase) >= 0)
-			{
-				spec = CreateCalculatorTemplate();
-				templateName = "四则计算器模板";
-				return true;
-			}
 			if (g.IndexOf("倒计时", StringComparison.OrdinalIgnoreCase) >= 0 || g.IndexOf("番茄", StringComparison.OrdinalIgnoreCase) >= 0)
 			{
 				spec = CreateTimerTemplate();
@@ -1509,6 +1546,257 @@ namespace AiDesk
 			return
 				"你是 AiDesk 窗体增量修改助手。仅输出一个合法的 JSON 对象 {\"changes\":[...]}，不要输出解释或动作标签。\r\n" +
 				"允许的 op：setText(id,value)、setTheme(value: light|dark|system)、setTitle(value)、addColumn(gridId,id,text,kind,min,max,includeInAverage)、setDecimals(gridId,columnId,value)、addControl(control)、removeControl(id)。";
+		}
+
+		internal static string BuildCustomWinFormsSystemPrompt()
+		{
+			return
+				"你是专业的 Windows C# WinForms 桌面程序开发专家。请根据用户需求输出一个**完整、可直接用 .NET Framework 4.0 (C# 5.0) csc.exe 编译运行**的单文件 WinForms 源码，放在单个 ```csharp ... ``` 代码块中，不要输出 <tool_call>、<code_action> 或 <office_action> 标签。\r\n" +
+				"【硬性编译与界面规范（必须全部遵守）】：\r\n" +
+				"1. 严格使用 **C# 5.0 语法**：严禁使用 $\"...\" 字符串插值（一律用 string.Format 或 +）、严禁 ?.、??=、out var、nameof、=> 表达式体属性/方法、using var、元组 (int, int) 或集合表达式 []。\r\n" +
+				"2. 只引用 .NET Framework 4.0 标准库：System, System.Collections.Generic, System.Drawing, System.Drawing.Drawing2D, System.Globalization, System.IO, System.Runtime.InteropServices, System.Text, System.Windows.Forms。\r\n" +
+				"3. 必须包含 `[STAThread] static void Main()`，在 Main() 内调用 `Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false); Application.Run(new MainWindow());`（无需手写 DllImport 或 SetProcessDPIAware，系统会自动注入高 DPI 支持）。\r\n" +
+				"4. 现代扁平美观中文界面 + 零遮挡零裁切铁律：\r\n" +
+				"   - 所有窗口标题、按钮和标签必须使用简体中文，字体统一 `Microsoft YaHei UI`；\r\n" +
+				"   - 【严禁 Dock 遮挡】：使用 `DockStyle.Top`（顶部工具栏/显示屏）与 `DockStyle.Fill`（主体画布/按键网格）时，**必须先 `this.Controls.Add(主体Fill控件);`，最后再 `this.Controls.Add(顶部Top控件);`**（或者调用 `主体Fill控件.BringToFront();`），绝不能让 Fill 遮住顶部栏！\r\n" +
+				"   - 【严禁文字裁切】：所有 Label、Button、CheckBox 一律设 `AutoSize = true`（网格按键设 `Dock = DockStyle.Fill`），严禁写死窄小的 `Size(60, 20)`。\r\n" +
+				"5. WinForms 编译防错红线：绝不在对象初始化器 `{ ... }` 中使用 `+=` 绑定事件（必须先声明变量再单独一行 `btn.Click += ...`）；绝不给 Panel/PictureBox 直接赋值 `DoubleBuffered`（仅 Form 自身可用 `this.DoubleBuffered = true`）；Cursor 仅用 `Cursors.Default`/`Cursors.Hand`/`Cursors.Cross`；PictureBox 枚举用 `PictureBoxSizeMode.Normal`；`new Pen(color, (float)width)` 宽度显式转 `float`。\r\n" +
+				"6. 安全与功能完整：严禁调用 Process.Start 或访问系统敏感目录；所有按钮和交互必须实现真实完整逻辑（绝不留空壳或 TODO），代码保持精炼紧凑（100–220 行）。";
+		}
+
+		internal static string BuildCustomWinFormsAdjustSystemPrompt()
+		{
+			return
+				"你是专业的 Windows C# WinForms 桌面程序修改专家。基于用户提供的现有 C# 5.0 WinForms 源码和修改要求，保留原有正常功能，输出修改后的**完整单文件 C# 5.0 源码**（放在单个 ```csharp ... ``` 代码块内）。\r\n" +
+				"严禁使用 C# 6+ 语法（禁用 $\"\"、?.、out var、nameof、=> 属性、using var），保持 SetProcessDPIAware() 与高 DPI 防裁切布局。";
+		}
+
+		internal static bool TryExtractCleanCSharpSource(string rawModelOutput, out string code, out string error)
+		{
+			code = "";
+			error = "";
+			if (string.IsNullOrWhiteSpace(rawModelOutput))
+			{
+				error = "模型返回为空";
+				return false;
+			}
+			if (rawModelOutput.IndexOf("<tool_call>", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				rawModelOutput.IndexOf("<code_action>", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				rawModelOutput.IndexOf("<office_action>", StringComparison.OrdinalIgnoreCase) >= 0)
+			{
+				error = "模型输出包含禁止的动作标签，已拦截";
+				return false;
+			}
+			Match m = Regex.Match(rawModelOutput, @"```(?:csharp|cs|c#)?\s*\r?\n([\s\S]*?)```", RegexOptions.IgnoreCase);
+			string candidate;
+			if (m.Success)
+			{
+				candidate = m.Groups[1].Value.Trim();
+			}
+			else
+			{
+				// 兜底：若模型写了 ```csharp 但未闭合末尾 ```
+				Match mOpen = Regex.Match(rawModelOutput, @"```(?:csharp|cs|c#)?\s*\r?\n([\s\S]+)$", RegexOptions.IgnoreCase);
+				candidate = mOpen.Success ? mOpen.Groups[1].Value.Trim() : rawModelOutput.Trim();
+				candidate = candidate.Replace("```", "").Trim();
+			}
+			if (candidate.IndexOf("class ", StringComparison.Ordinal) < 0 ||
+				candidate.IndexOf("Main(", StringComparison.Ordinal) < 0)
+			{
+				error = "未找到包含 class 与 Main() 入口的完整 C# 源码";
+				return false;
+			}
+			code = candidate;
+			return true;
+		}
+
+		internal static string AutoFixCommonCSharp5WinFormsMistakes(string code)
+		{
+			if (string.IsNullOrWhiteSpace(code)) return code ?? "";
+			string s = code;
+
+			// 0. 若模型在修复轮中误保留了 "12: " 行号前缀，统一剥离
+			if (Regex.IsMatch(s, @"(?m)^1:\s+using\b") && Regex.IsMatch(s, @"(?m)^2:\s+"))
+			{
+				s = Regex.Replace(s, @"(?m)^\d+:\s?", "");
+			}
+
+			// 1. 移除误贴在 class / namespace 上的 [STAThread]，确保它贴在 Main() 方法上
+			s = Regex.Replace(s, @"\[STAThread\]\s*(?=(?:public\s+|internal\s+|static\s+|sealed\s+|partial\s+)*(?:class|namespace)\b)", "", RegexOptions.Multiline);
+			if (s.IndexOf("[STAThread]", StringComparison.Ordinal) < 0)
+			{
+				s = Regex.Replace(s, @"(?m)^([ \t]*)((?:public\s+|private\s+|internal\s+)?static\s+void\s+Main\s*\()", "$1[STAThread]\r\n$1$2");
+			}
+			// 1a. 自动注入零出错的高 DPI 声明，避免 4B 手写 DllImport 放错位置导致 CS1518/CS0626
+			if (s.IndexOf("SetProcessDPIAware", StringComparison.Ordinal) < 0 && s.IndexOf("Application.EnableVisualStyles()", StringComparison.Ordinal) >= 0)
+			{
+				s = s.Replace("Application.EnableVisualStyles();", "try { _AiDeskDpi.SetProcessDPIAware(); } catch { }\r\n        Application.EnableVisualStyles();");
+				s = s + "\r\ninternal static class _AiDeskDpi { [System.Runtime.InteropServices.DllImport(\"user32.dll\")] internal static extern bool SetProcessDPIAware(); }\r\n";
+			}
+
+			// 1b. 替换小模型高频幻觉枚举名、单复数笔误、不存在的 HTML 风格属性与外部控件受保护的 DoubleBuffered 赋值
+			s = s.Replace("Cursors.Pan", "Cursors.Cross").Replace("Cursors.Grab", "Cursors.Hand").Replace("Cursors.Pointer", "Cursors.Hand");
+			s = s.Replace("AutoSizeMode.Unconstrained", "AutoSizeMode.GrowAndShrink");
+			s = Regex.Replace(s, @"([A-Za-z0-9_]+)\.RowStyle\s*=\s*(new\s+RowStyle\([^;\r\n]+\))\s*;", "$1.RowStyles.Add($2);");
+			s = Regex.Replace(s, @"([A-Za-z0-9_]+)\.ColumnStyle\s*=\s*(new\s+ColumnStyle\([^;\r\n]+\))\s*;", "$1.ColumnStyles.Add($2);");
+			s = Regex.Replace(s, @"\.RowStyles?\s*\(\s*(new\s+RowStyle\([^;\r\n]+\))\s*\)\s*;", ".RowStyles.Add($1);");
+			s = Regex.Replace(s, @"\.ColumnStyles?\s*\(\s*(new\s+ColumnStyle\([^;\r\n]+\))\s*\)\s*;", ".ColumnStyles.Add($1);");
+			s = Regex.Replace(s, @"\.RowStyle\b", ".RowStyles");
+			s = Regex.Replace(s, @"\.ColumnStyle\b", ".ColumnStyles");
+			s = s.Replace("Pens.Pencil", "Pens.Black");
+			s = Regex.Replace(s, @"(?m)^[ \t]*[A-Za-z0-9_\.]+\.(?:CellPadding|CellSpacing)\s*=\s*[^;\r\n]+;\s*\r?\n?", "");
+			s = Regex.Replace(s, @"(?m)^[ \t]*(?:CellPadding|CellSpacing)\s*=\s*[^,\r\n}]+,?\s*\r?\n?", "");
+			s = Regex.Replace(s, @"(?m)^[ \t]*(?!this\.)[A-Za-z_][A-Za-z0-9_]*\.DoubleBuffered\s*=\s*[^;\r\n]+;\s*\r?\n?", "");
+
+			// 1c. 若模型仍习惯性写出 $"..." 字符串插值，自动复用确定性转换器转为 C# 5.0 string.Format(...)
+			string adapted;
+			if (s.IndexOf("$\"", StringComparison.Ordinal) >= 0 && CodePreviewRunner.TryAdaptModernCSharpForFrameworkCsc(s, out adapted) && !string.IsNullOrWhiteSpace(adapted))
+			{
+				s = adapted;
+			}
+
+			// 2. 按需自动补齐 4B 小模型常忘写的标准命名空间 using
+			StringBuilder missingUsings = new StringBuilder();
+			Action<string, string[]> ensureUsing = delegate(string ns, string[] tokens)
+			{
+				if (Regex.IsMatch(s, @"\busing\s+" + Regex.Escape(ns) + @"\s*;")) return;
+				for (int i = 0; i < tokens.Length; i++)
+				{
+					if (s.IndexOf(tokens[i], StringComparison.Ordinal) >= 0)
+					{
+						missingUsings.Append("using ").Append(ns).AppendLine(";");
+						return;
+					}
+				}
+			};
+			ensureUsing("System", new string[] { "EventArgs", "Math.", "Random", "Exception", "STAThread", "DateTime", "IntPtr" });
+			ensureUsing("System.Collections.Generic", new string[] { "List<", "Dictionary<", "HashSet<", "Queue<", "Stack<" });
+			ensureUsing("System.Drawing", new string[] { "Color.", "Font(", "Point(", "Size(", "Pen(", "SolidBrush(", "Bitmap(", "Graphics" });
+			ensureUsing("System.Drawing.Drawing2D", new string[] { "SmoothingMode", "InterpolationMode", "PixelOffsetMode", "LineCap", "LineJoin", "LinearGradientBrush", "GraphicsPath" });
+			ensureUsing("System.Globalization", new string[] { "CultureInfo", "NumberStyles" });
+			ensureUsing("System.IO", new string[] { "File.", "Path.", "Directory.", "MemoryStream" });
+			ensureUsing("System.Linq", new string[] { ".OrderBy(", ".Where(", ".Select(", ".ToList(", ".Average(", ".Sum(" });
+			ensureUsing("System.Runtime.InteropServices", new string[] { "DllImport(" });
+			ensureUsing("System.Text", new string[] { "StringBuilder", "Encoding." });
+			ensureUsing("System.Windows.Forms", new string[] { "Form", "Button", "Label", "TextBox", "Application.", "MessageBox." });
+
+			if (missingUsings.Length > 0)
+			{
+				s = missingUsings.ToString() + s;
+			}
+			return s;
+		}
+
+		internal static string InferTitleFromGoalOrSource(string goal, string csharpSource)
+		{
+			if (!string.IsNullOrWhiteSpace(csharpSource))
+			{
+				Match m = Regex.Match(csharpSource, @"(?:this\.)?Text\s*=\s*""([^""\r\n]{2,32})""");
+				if (m.Success) return m.Groups[1].Value.Trim();
+			}
+			string g = (goal ?? "").Trim();
+			if (g.Length > 20) g = g.Substring(0, 20);
+			return string.IsNullOrWhiteSpace(g) ? "自定义工具" : g;
+		}
+
+		/// <summary>
+		/// 自动生成并编译自愈闭环：调用本地模型生成 C# 5.0 WinForms 源码，静默用 csc.exe 校验，编译失败自动带错误回喂修复最多 maxRepairRounds 轮。
+		/// </summary>
+		internal static async System.Threading.Tasks.Task<CustomCodeGenResult> GenerateAndCompileCustomWinFormsAsync(
+			string goal,
+			string existingSource,
+			Func<string, string, System.Threading.CancellationToken, System.Threading.Tasks.Task<string>> requestModelAsync,
+			Action<string> onProgress,
+			System.Threading.CancellationToken token,
+			int maxRepairRounds = 2)
+		{
+			CustomCodeGenResult result = new CustomCodeGenResult();
+			if (requestModelAsync == null)
+			{
+				result.Error = "未连接本地模型";
+				return result;
+			}
+			bool isAdjust = !string.IsNullOrWhiteSpace(existingSource);
+			string sys = isAdjust ? BuildCustomWinFormsAdjustSystemPrompt() : BuildCustomWinFormsSystemPrompt();
+			string userPrompt = isAdjust
+				? ("现有 C# WinForms 源码：\r\n```csharp\r\n" + existingSource + "\r\n```\r\n\r\n用户调整要求：" + (goal ?? "").Trim())
+				: ("请为以下需求编写完整可编译运行的 C# 5.0 WinForms 桌面程序：\r\n" + (goal ?? "").Trim());
+
+			string tempDir = Path.Combine(Path.GetTempPath(), "AiDeskCustomCheck_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+			Directory.CreateDirectory(tempDir);
+			try
+			{
+				string lastCode = "";
+				string lastDiag = "";
+				for (int attempt = 0; attempt <= maxRepairRounds; attempt++)
+				{
+					token.ThrowIfCancellationRequested();
+					if (onProgress != null)
+					{
+						onProgress(attempt == 0
+							? (isAdjust ? "正在调用本地模型修改 C# WinForms 源码..." : "正在调用本地模型从零生成 C# WinForms 源码...")
+							: string.Format("第 {0} 轮编译报错，正在将 csc.exe 错误行号回喂给本地模型自动修复...", attempt));
+					}
+					string numberedCode = "";
+					if (attempt > 0 && !string.IsNullOrEmpty(lastCode))
+					{
+						string[] codeLines = lastCode.Replace("\r\n", "\n").Split('\n');
+						StringBuilder nsb = new StringBuilder(lastCode.Length + codeLines.Length * 6);
+						for (int li = 0; li < codeLines.Length; li++)
+						{
+							nsb.Append(li + 1).Append(": ").AppendLine(codeLines[li]);
+						}
+						numberedCode = nsb.ToString();
+					}
+					string promptThisTurn = (attempt == 0)
+						? userPrompt
+						: ("你上次生成的 C# 5.0 WinForms 代码使用 .NET Framework 4.0 csc.exe 编译失败。\r\n" +
+						   "【编译器报错】：\r\n" + lastDiag + "\r\n\r\n" +
+						   "【带行号的上次代码（请按报错行号精准修复，输出时不要带行号）】：\r\n```csharp\r\n" + numberedCode + "\r\n```\r\n\r\n" +
+						   "请修复全部编译错误（切记严禁使用 C# 6+ 语法），直接输出完整可编译的单文件 C# 5.0 源码（放在 ```csharp ... ``` 中，不要包含行号前缀）。");
+
+					string raw = await requestModelAsync(sys, promptThisTurn, token);
+					string extracted, exErr;
+					if (!TryExtractCleanCSharpSource(raw, out extracted, out exErr))
+					{
+						lastDiag = exErr;
+						continue;
+					}
+					lastCode = AutoFixCommonCSharp5WinFormsMistakes(extracted);
+					string srcPath = Path.Combine(tempDir, "Program.cs");
+					string exePath = Path.Combine(tempDir, "CheckApp.exe");
+					File.WriteAllText(srcPath, lastCode, new UTF8Encoding(false));
+
+					if (onProgress != null) onProgress("正在使用 csc.exe 静默编译校验源码...");
+					CodePreviewRunner.CompileRequest creq = new CodePreviewRunner.CompileRequest
+					{
+						OutputExePath = exePath,
+						SourceFiles = new List<string> { srcPath },
+						WinExe = true,
+						TimeoutMs = 25000
+					};
+					CodePreviewRunner.CompileResult cres = CodePreviewRunner.CompileCSharpOnly(creq, token);
+					result.CompileAttempts = attempt + 1;
+					if (cres.Success)
+					{
+						result.Success = true;
+						result.SourceCode = lastCode;
+						result.Title = InferTitleFromGoalOrSource(goal, lastCode);
+						result.Diagnostics = "0 错误编译通过（" + cres.ElapsedMs + " ms，共尝试 " + result.CompileAttempts + " 轮）";
+						return result;
+					}
+					lastDiag = string.IsNullOrWhiteSpace(cres.Diagnostics) ? ("编译失败 ExitCode=" + cres.ExitCode) : cres.Diagnostics;
+					if (lastDiag.Length > 1400) lastDiag = lastDiag.Substring(0, 1400);
+				}
+				result.Success = false;
+				result.SourceCode = lastCode;
+				result.Error = "自动修复后仍存在编译错误：\r\n" + lastDiag;
+				return result;
+			}
+			finally
+			{
+				try { Directory.Delete(tempDir, true); } catch { }
+			}
 		}
 
 		private static string CSharpString(string s)

@@ -93,6 +93,8 @@ internal static class FocusedTests
             TestV460FormProjectSaveLoadRoundTrip();
             TestV460EmitSourcesCompileOnlyAndZeroLaunch();
             TestV460SafeArithmeticAndTimerActions();
+            TestV470CustomWinFormsExtractCompileAndExport();
+            TestV470CustomWinFormsAutoRepairLoop();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -2243,6 +2245,60 @@ internal static class FocusedTests
         Assert(FormRuntime.TryApplyAction(timerSpec, st, "actStart", out err) && st.TimerRunning["remain"], "Timer start failed");
         Assert(FormRuntime.TryApplyAction(timerSpec, st, "actStop", out err) && !st.TimerRunning["remain"], "Timer stop failed");
         Console.WriteLine("  [PASS] v4.6.0 Safe whitelist arithmetic calculator & built-in countdown timer actions");
+    }
+
+    private static void TestV470CustomWinFormsExtractCompileAndExport()
+    {
+        string raw = "好的，以下是代码：\r\n```csharp\r\nusing System;\r\nusing System.Windows.Forms;\r\nclass DemoWin : Form {\r\n  [STAThread] static void Main() { Application.EnableVisualStyles(); Application.Run(new DemoWin { Text = \"BMI评估器\" }); }\r\n}\r\n```";
+        string code, badCode, err;
+        Assert(FormProject.TryExtractCleanCSharpSource(raw, out code, out err) && code.Contains("class DemoWin"), "Must extract clean C# source: " + err);
+        Assert(!FormProject.TryExtractCleanCSharpSource("<tool_call>{}</tool_call>", out badCode, out err), "Forbidden tool_call must be rejected");
+
+        string outDir = Path.Combine(Path.GetTempPath(), "AiDeskCustomExp_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+        Directory.CreateDirectory(outDir);
+        try
+        {
+            FormProject proj = new FormProject();
+            proj.CommitCustomCSharpSource("BMI评估器", code, "custom gen");
+            string exePath;
+            string manifest = FormStudioForm.ExportPackageToDirectory(proj, outDir, true, System.Threading.CancellationToken.None, out exePath);
+            Assert(File.Exists(exePath) && new FileInfo(exePath).Length > 2048, "Exported custom EXE must exist");
+            Assert(File.Exists(Path.Combine(outDir, "src", "Program.cs")) && File.Exists(manifest), "Custom src and files.json must exist");
+        }
+        finally
+        {
+            try { Directory.Delete(outDir, true); } catch { }
+        }
+        Console.WriteLine("  [PASS] v4.7.0 Custom WinForms C# source extraction, forbidden-tag guard & standalone EXE export");
+    }
+
+    private static void TestV470CustomWinFormsAutoRepairLoop()
+    {
+        int calls = 0;
+        Func<string, string, System.Threading.CancellationToken, System.Threading.Tasks.Task<string>> fakeModel =
+            delegate(string sys, string usr, System.Threading.CancellationToken ct)
+            {
+                calls++;
+                if (calls == 1)
+                {
+                    // 第 1 轮故意返回含未定义变量的 C# 代码，验证自动编译拦截并回喂修复
+                    return System.Threading.Tasks.Task.FromResult(
+                        "```csharp\nusing System;\nusing System.Windows.Forms;\nclass BadWin : Form { [STAThread] static void Main() { int x = undefinedVar; Application.Run(new BadWin()); } }\n```");
+                }
+                Assert(usr.Contains("CS0103") || usr.Contains("编译器报错"), "Repair prompt must feed compiler diagnostics back to model");
+                return System.Threading.Tasks.Task.FromResult(
+                    "```csharp\nusing System;\nusing System.Windows.Forms;\nclass GoodWin : Form { [STAThread] static void Main() { Application.Run(new GoodWin { Text = \"修复成功\" }); } }\n```");
+            };
+
+        CustomCodeGenResult res = FormProject.GenerateAndCompileCustomWinFormsAsync(
+            "做一个测试窗",
+            null,
+            fakeModel,
+            null,
+            System.Threading.CancellationToken.None,
+            2).GetAwaiter().GetResult();
+        Assert(res.Success && res.CompileAttempts == 2 && res.Title == "修复成功", "Auto-repair loop must succeed on attempt 2: " + res.Error);
+        Console.WriteLine("  [PASS] v4.7.0 Custom WinForms csc.exe auto-repair loop (attempt 1 CS1056 -> attempt 2 0-error compile)");
     }
 
     private static void Assert(bool condition, string message)
