@@ -489,7 +489,55 @@ namespace AiDesk
 		}
 
 		/// <summary>
+		/// 判断是否为高度依赖上一轮对话的短追问（如“告诉我报错原因”“为什么报错”），避免无关知识库 RAG 抢占历史预算。
+		/// </summary>
+		internal static bool IsShortContextualFollowUp(string userPrompt)
+		{
+			string p = (userPrompt ?? "").Trim();
+			if (string.IsNullOrEmpty(p) || p.Length > 48)
+			{
+				return false;
+			}
+			string[] cues = new string[]
+			{
+				"报错原因", "错误原因", "为什么报错", "为什么错", "哪里错", "错在哪", "啥原因", "什么原因",
+				"原因是什么", "解释一下", "说明一下", "详细说说", "怎么改", "怎么修", "为啥", "继续", "上一", "刚才", "这个错"
+			};
+			for (int i = 0; i < cues.Length; i++)
+			{
+				if (p.IndexOf(cues[i], StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		private static string CompactHistoryMessage(string content, int maxChars)
+		{
+			if (string.IsNullOrEmpty(content) || maxChars <= 0)
+			{
+				return "";
+			}
+			if (content.Length <= maxChars)
+			{
+				return content;
+			}
+			if (maxChars < 60)
+			{
+				return content.Substring(0, maxChars);
+			}
+			string marker = "\r\n...(历史较长已压缩)...\r\n";
+			int body = Math.Max(24, maxChars - marker.Length);
+			// 保留前 45%（问题/代码开头）+ 后 55%（末尾报错摘要/关键结论）
+			int headLen = Math.Max(12, (int)(body * 0.45));
+			int tailLen = Math.Max(12, body - headLen);
+			return content.Substring(0, headLen).TrimEnd() + marker + content.Substring(content.Length - tailLen).TrimStart();
+		}
+
+		/// <summary>
 		/// 构造标准多轮 OpenAI messages 数组，最大化 llama-server KV Cache 前缀复用率。
+		/// 当预算紧张（如纯 CPU 3072 字符）时，优先压缩保留最近一轮 user+assistant 上下文，绝不因单条超长而整段丢弃导致“失忆”。
 		/// </summary>
 		public static List<Dictionary<string, object>> BuildMessages(IEnumerable<StoredMessage> history, string currentPrompt, int maxCharacters, string systemPrompt)
 		{
@@ -518,16 +566,37 @@ namespace AiDesk
 					{
 						continue;
 					}
-					if (content.Length + 20 > remaining)
+
+					// 为最近一对 (user + assistant) 保底：如果当前是最新一条 assistant 且前面还有消息，最多占一半剩余空间，把另一半留给紧邻的上一条 user
+					int effectiveCap = remaining - 20;
+					if (kept.Count == 0 && role == "assistant" && i > 0 && remaining >= 320 && content.Length + 20 > remaining / 2)
+					{
+						effectiveCap = Math.Max(140, (remaining / 2) - 20);
+					}
+
+					if (content.Length <= effectiveCap)
+					{
+						remaining -= (content.Length + 20);
+						kept.Add(new Dictionary<string, object>
+						{
+							{ "role", role },
+							{ "content", content }
+						});
+					}
+					else if (kept.Count < 2 && effectiveCap >= 120)
+					{
+						string compacted = CompactHistoryMessage(content, effectiveCap);
+						remaining -= (compacted.Length + 20);
+						kept.Add(new Dictionary<string, object>
+						{
+							{ "role", role },
+							{ "content", compacted }
+						});
+					}
+					else
 					{
 						break;
 					}
-					remaining -= (content.Length + 20);
-					kept.Add(new Dictionary<string, object>
-					{
-						{ "role", role },
-						{ "content", content }
-					});
 				}
 				kept.Reverse();
 				while (kept.Count > 0 && string.Equals(kept[0]["role"] as string, "assistant", StringComparison.OrdinalIgnoreCase))

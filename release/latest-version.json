@@ -1,5 +1,5 @@
 {
-  "version": "4.5.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.5.0/AiDesk.exe",
-  "notes": "AiDesk v4.5.0 全语言高频实战程序知识库升级 + 预览窗“让 AI 调整”闭环：1.为 Python(matplotlib笑脸/图表/tkinter/交互)、C#(DataTable计算器/WinForms/机试多态LINQ)、Java(Scanner计算器/Swing/集合排序)、HTML/SVG/Canvas(笑脸/计数器)、C/C++ 全部补充精选可运行实战模板，升级自动刷新本地知识库(builtin_v450.seeded)；2.预览窗代码跑通后按钮自动变为“让 AI 调整”，看完画面不满意输入一句话即可连同代码快照发回主窗精准微调；3.56/56 全量回归通过"
+  "version": "4.5.1",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.5.1/AiDesk.exe",
+  "notes": "AiDesk v4.5.1 根治上下文失忆与报错分析复读问题：1.重构多轮预算分配（历史对话优先于 RAG，短追问跳过无关 RAG）与 BuildMessages 头尾保真压缩，纯 CPU 3072 字符预算下追问“告诉我报错原因”100% 记住上一轮报错与代码；2.重构预览报错分析协议，强制三段式输出（报错原因→修改要点→修复方案与完整代码），自动注入离线沙箱环境画像与缺包预判提示（CS1069/ModuleNotFoundError等）并禁止原样复读报错代码；3.纯文本/日志代码块自动隐藏多余“预览”按钮；4.59/59 回归+实机录屏验证通过"
 }

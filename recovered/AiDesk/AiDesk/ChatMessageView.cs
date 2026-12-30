@@ -1058,7 +1058,12 @@ namespace AiDesk
 			};
 			bar.Controls.Add(langLabel);
 			bar.Controls.Add(copy);
-			if (!string.IsNullOrWhiteSpace(code))
+			string normalizedLang = (segment.Language ?? "").Trim().ToLowerInvariant();
+			bool isNonRunnableTextBlock =
+				normalizedLang == "text" || normalizedLang == "plaintext" || normalizedLang == "txt" ||
+				normalizedLang == "log" || normalizedLang == "output" || normalizedLang == "console" ||
+				normalizedLang == "error" || normalizedLang == "diff" || normalizedLang == "markdown" || normalizedLang == "md";
+			if (!string.IsNullOrWhiteSpace(code) && !isNonRunnableTextBlock)
 			{
 				Panel spacer = new Panel
 				{

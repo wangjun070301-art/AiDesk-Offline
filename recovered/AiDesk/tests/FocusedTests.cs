@@ -85,6 +85,9 @@ internal static class FocusedTests
             TestV444DotnetBuildErrorPreservedOverStaleCscError();
             TestV445MultiLanguageRealExamSuite();
             TestV450KbCommonProgramTemplatesRecallAndAdjustFlow();
+            TestV451CpuBudgetPreservesErrorContextOnFollowUp();
+            TestV451DiagnosticPromptStructureAndEnvHint();
+            TestV451ExtremeLongHistoryPairCompactsInsteadOfDropping();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -1988,6 +1991,74 @@ internal static class FocusedTests
             try { Directory.Delete(kbTmp, true); } catch { }
         }
         Console.WriteLine("  [PASS] v4.5.0 Multi-language KB common program templates recall, smiley PNG render & AI adjust prompt");
+    }
+
+    private static void TestV451CpuBudgetPreservesErrorContextOnFollowUp()
+    {
+        // 复现用户实拍截图场景：纯 CPU 3072 字符预算下，上一轮包含 SqlConnection 代码 + CS1069 报错 + 700 字 AI 回复，用户追问“告诉我报错原因”
+        Assert(PromptComposer.IsShortContextualFollowUp("告诉我报错原因"), "Short follow-up must be detected");
+        Assert(PromptComposer.IsShortContextualFollowUp("为什么报错？"), "Why-error follow-up must be detected");
+        Assert(!PromptComposer.IsShortContextualFollowUp("请用 Python 写一个基于 PyQt5 的多页面学生成绩管理系统，包含增删改查和导出 Excel 功能"), "Long fresh coding prompt must not be classified as short follow-up");
+
+        string prevUser =
+            "以下代码在本地离线预览运行报错。\r\n```csharp\r\nusing System;\r\nusing System.Data.SqlClient;\r\nclass Program { static void Main() { using var conn = new SqlConnection(\"...\"); } }\r\n```\r\n错误摘要：\r\n```text\r\nProgram.cs(14,40): error CS1069: 未能在命名空间“System.Data.SqlClient”中找到类型名“SqlConnection”。\r\n```";
+        string prevAssistant = "```csharp\r\nusing System;\r\nusing System.Data.SqlClient;\r\n// " + new string('A', 650) + "\r\n```";
+
+        List<StoredMessage> history = new List<StoredMessage>
+        {
+            new StoredMessage { Role = "user", Content = prevUser },
+            new StoredMessage { Role = "assistant", Content = prevAssistant }
+        };
+        string sys = PromptComposer.FixedBaseSystemInstruction();
+        List<Dictionary<string, object>> msgs = PromptComposer.BuildMessages(history, "告诉我报错原因", 3072, sys);
+
+        // system + prevUser + prevAssistant + currentUser = 4 条，绝不允许退化成 2 条（零历史）
+        Assert(msgs.Count == 4, "CPU 3072 budget must retain full prior error turn, got count=" + msgs.Count);
+        string keptUser = Convert.ToString(msgs[1]["content"] ?? "");
+        Assert(keptUser.Contains("CS1069") && keptUser.Contains("SqlConnection"), "Kept history user message must preserve CS1069 error detail");
+        Console.WriteLine("  [PASS] v4.5.1 CPU 3072 budget preserves prior error context on short follow-up");
+    }
+
+    private static void TestV451DiagnosticPromptStructureAndEnvHint()
+    {
+        string envSummary = CodePreviewRunner.BuildEnvironmentSummary(PreviewLanguage.CSharp, ".NET SDK (net8.0)");
+        Assert(envSummary.Contains("离线单文件沙箱") && envSummary.Contains("NuGet"), "C# environment summary must state offline sandbox & NuGet limit");
+
+        string err = "Program.cs(14,40): error CS1069: 未能在命名空间“System.Data.SqlClient”中找到类型名“SqlConnection”。";
+        string hint = CodePreviewRunner.BuildDeterministicDiagnosticHint(PreviewLanguage.CSharp, err);
+        Assert(hint.Contains("NuGet") && hint.Contains("CS1069"), "CS1069 must produce deterministic NuGet diagnostic hint");
+
+        string pyHint = CodePreviewRunner.BuildDeterministicDiagnosticHint(PreviewLanguage.Python, "ModuleNotFoundError: No module named 'requests'");
+        Assert(pyHint.Contains("ModuleNotFoundError") && pyHint.Contains("标准库"), "Python ModuleNotFoundError must produce deterministic hint");
+
+        string prompt = MainForm.BuildIsolatedPreviewDiagnosticPrompt(new PreviewFixRequest
+        {
+            Language = "csharp",
+            FailedCode = "using System.Data.SqlClient;\nclass P { static void Main() { new SqlConnection(); } }",
+            ErrorExcerpt = err,
+            EnvironmentSummary = envSummary,
+            DiagnosticHint = hint
+        });
+        Assert(prompt.Contains("报错原因") && prompt.Contains("修改要点") && prompt.Contains("严禁原样重复"), "Diagnostic prompt must enforce 3-part analysis & anti-repeat rule");
+        Assert(prompt.Contains("当前运行环境：") && prompt.Contains("环境预判提示："), "Diagnostic prompt must include environment summary & deterministic hint");
+        Console.WriteLine("  [PASS] v4.5.1 Structured 3-part diagnostic prompt, sandbox environment profile & CS1069/ModuleNotFoundError hints");
+    }
+
+    private static void TestV451ExtremeLongHistoryPairCompactsInsteadOfDropping()
+    {
+        // 即使上一轮 user=2200 字 + assistant=1800 字远超 3072 预算，也必须按比例头尾压缩保留配对历史，绝不整段丢失
+        string longUser = "代码开头：\r\n" + new string('X', 1900) + "\r\n错误摘要：Program.cs(14,40): error CS1069: SqlConnection 缺失";
+        string longAssistant = "修复代码开头：\r\n" + new string('Y', 1700) + "\r\n修复结尾说明";
+        List<StoredMessage> history = new List<StoredMessage>
+        {
+            new StoredMessage { Role = "user", Content = longUser },
+            new StoredMessage { Role = "assistant", Content = longAssistant }
+        };
+        List<Dictionary<string, object>> msgs = PromptComposer.BuildMessages(history, "告诉我报错原因", 3072, "system prompt");
+        Assert(msgs.Count == 4, "Extreme long history pair must compact rather than drop to 0 history, got count=" + msgs.Count);
+        string keptUser = Convert.ToString(msgs[1]["content"] ?? "");
+        Assert(keptUser.Contains("CS1069") && keptUser.Contains("历史较长已压缩"), "Compacted history user message must preserve tail CS1069 error");
+        Console.WriteLine("  [PASS] v4.5.1 Extreme long history pair compacts head+tail instead of dropping to zero context");
     }
 
     private static void Assert(bool condition, string message)

@@ -2207,7 +2207,7 @@ namespace AiDesk
 				UserIntent turnIntent = diagnosticOnly ? UserIntent.CodeFix : PromptComposer.ClassifyIntent(hasAttachment, prompt);
 				// v2.6.0: 锁定不可变固定 System Prompt，最大化 llama-server KV Cache 前缀命中率；诊断模式使用严格只读分析指令
 				conversationSystemPrompt = diagnosticOnly
-					? "你是本地代码报错分析助手。仅根据用户提供的失败代码快照和错误摘要定位出错原因并给出修复建议。严禁输出或调用任何 <tool_call>、<office_action> 或 <code_action> 标签。"
+					? "你是本地代码报错分析助手。严格遵守：1) 必须先清晰解释报错原因（指出具体行号/符号，区分代码语法逻辑错误与离线沙箱缺包/环境限制）；2) 严禁原样复读会产生相同报错的代码；3) 仅根据用户提供的代码快照、运行环境与错误摘要分析，严禁输出或调用任何 <tool_call>、<office_action> 或 <code_action> 标签。"
 					: PromptComposer.FixedBaseSystemInstruction();
 				int effectiveCtx;
 				int effectiveMaxOut;
@@ -2254,13 +2254,17 @@ namespace AiDesk
 							effectivePrompt = activeRepoMap + "\r\n\r\n" + effectivePrompt;
 						}
 					}
-					if (knowledgeBase != null && knowledgeBase.ChunkCount > 0)
+					bool hasPriorHistory = conversation != null && conversation.Messages != null && conversation.Messages.Count > 2;
+					bool skipRagForFollowUp = hasPriorHistory && !hasAttachment && PromptComposer.IsShortContextualFollowUp(lastUserInput);
+					if (knowledgeBase != null && knowledgeBase.ChunkCount > 0 && !skipRagForFollowUp)
 					{
 						string ragQuery = !string.IsNullOrWhiteSpace(lastUserInput) ? lastUserInput : effectivePrompt.Substring(0, Math.Min(240, effectivePrompt.Length));
-						int ragCap = llama.IsCpuMode ? 1800 : 4200;
-						int ragTopK = llama.IsCpuMode ? 3 : 5;
-						int ragBudget = Math.Min(ragCap, Math.Max(0, budget - effectivePrompt.Length - 400));
-						if (ragBudget > 500)
+						int ragCap = llama.IsCpuMode ? 1200 : 4200;
+						int ragTopK = llama.IsCpuMode ? 2 : 5;
+						// 对话历史优先于 RAG：存在多轮历史时至少保留一半预算（上限 1800 字符）给最近上下文
+						int historyReserve = hasPriorHistory ? Math.Min(1800, Math.Max(800, budget / 2)) : 0;
+						int ragBudget = Math.Min(ragCap, Math.Max(0, budget - effectivePrompt.Length - historyReserve - 400));
+						if (ragBudget > 420)
 						{
 							string kbBlock = knowledgeBase.BuildRagContextBlock(ragQuery, ragTopK, ragBudget);
 							if (!string.IsNullOrWhiteSpace(kbBlock))
@@ -2643,7 +2647,19 @@ namespace AiDesk
 				sb.AppendLine("```");
 				return sb.ToString();
 			}
-			sb.AppendLine("以下代码在本地预览运行报错，请仅基于下方失败代码快照与错误摘要分析出错原因，并输出**完整可运行的单文件代码**（C# 请务必包含完整 using、class 与 Main 入口，不要只输出单个方法片段；不执行任何文件修改或工具调用）：");
+			sb.AppendLine("以下代码在本地离线预览运行报错。请严格按以下三部分回答（不要跳过前两部分直接贴代码，且不执行任何文件修改或工具调用）：");
+			sb.AppendLine("1. **报错原因**：用通俗中文指出具体行号/符号，说明是代码写法错误还是当前离线沙箱缺少第三方包/外部服务。");
+			sb.AppendLine("2. **修改要点**：简明说明改动了什么及原因；若是缺第三方包/外部服务，先说明真实项目中应如何安装依赖。");
+			sb.AppendLine("3. **修复方案与完整代码**：严禁原样重复仍会报同一个错的代码；如需在当前离线沙箱直接运行，请改用内置标准库替代演示（或明确说明需安装依赖后运行），C# 请务必包含完整 using、class 与 Main 入口。");
+			if (!string.IsNullOrWhiteSpace(req.EnvironmentSummary))
+			{
+				sb.AppendLine();
+				sb.AppendLine("当前运行环境：" + req.EnvironmentSummary.Trim());
+			}
+			if (!string.IsNullOrWhiteSpace(req.DiagnosticHint))
+			{
+				sb.AppendLine("环境预判提示：" + req.DiagnosticHint.Trim());
+			}
 			sb.AppendLine();
 			sb.Append("```").AppendLine(string.IsNullOrWhiteSpace(req.Language) ? "" : req.Language);
 			sb.AppendLine((req.FailedCode ?? "").TrimEnd());

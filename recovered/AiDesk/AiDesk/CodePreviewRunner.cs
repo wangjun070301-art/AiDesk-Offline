@@ -80,6 +80,8 @@ namespace AiDesk
 		public bool CodeModifiedAfterFail;
 		public bool IsAdjustment;
 		public string AdjustmentInstruction;
+		public string EnvironmentSummary;
+		public string DiagnosticHint;
 	}
 
 	internal sealed class CodePreviewRequest
@@ -451,6 +453,73 @@ namespace AiDesk
 			if (string.IsNullOrEmpty(text)) return "";
 			string s = Regex.Replace(text, @"[A-Za-z]:\\Users\\[^\\\r\n""']+", @"<USER>", RegexOptions.IgnoreCase);
 			return s;
+		}
+
+		/// <summary>
+		/// 生成当前预览运行器的简明离线环境画像，供 AI 准确判断是语法错误还是离线沙箱依赖限制。
+		/// </summary>
+		internal static string BuildEnvironmentSummary(PreviewLanguage lang, string toolSource)
+		{
+			string src = string.IsNullOrWhiteSpace(toolSource) ? "" : ("（" + toolSource.Trim() + "）");
+			switch (lang)
+			{
+			case PreviewLanguage.CSharp:
+				return "C# 离线单文件沙箱" + src + "，仅包含 .NET 内置基础库，无法在线还原 NuGet 第三方包，也无本机外部数据库服务。";
+			case PreviewLanguage.Python:
+				return "Python 离线单文件沙箱" + src + "，仅可使用已安装的本地库，无法在线 pip install 第三方包。";
+			case PreviewLanguage.Java:
+				return "Java 离线单文件沙箱" + src + "，仅包含 JDK 标准库，无第三方 Maven/Gradle 依赖 jar。";
+			case PreviewLanguage.C:
+			case PreviewLanguage.Cpp:
+				return "C/C++ 离线单文件沙箱" + src + "，仅包含标准库头文件，无额外第三方静态/动态库。";
+			case PreviewLanguage.Html:
+				return "本地离线 WebBrowser 预览沙箱，无法访问外网 CDN 资源。";
+			default:
+				return "本地离线代码预览沙箱" + src + "，无外网依赖下载能力。";
+			}
+		}
+
+		/// <summary>
+		/// 针对常见环境/缺包报错生成确定性预判提示，避免小模型误判或原样复读会再次报错的代码。
+		/// </summary>
+		internal static string BuildDeterministicDiagnosticHint(PreviewLanguage lang, string errorExcerpt)
+		{
+			string err = errorExcerpt ?? "";
+			if (string.IsNullOrWhiteSpace(err))
+			{
+				return "";
+			}
+			if (lang == PreviewLanguage.CSharp)
+			{
+				if (err.IndexOf("CS1069", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					err.IndexOf("System.Data.SqlClient", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					err.IndexOf("Microsoft.Data.SqlClient", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					err.IndexOf("MySql.Data", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					err.IndexOf("Newtonsoft.Json", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					return "检测到缺少外部 NuGet 程序集（如 CS1069 类型已转发到独立包）。这不是语法错误，而是当前 .NET 离线沙箱未引用第三方 NuGet 包；真实项目需执行 dotnet add package 安装对应包，在离线沙箱演示请改用纯内置集合/内存模拟或 System.Text.Json。";
+				}
+				if (err.IndexOf("CS0246", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					return "CS0246 表示未找到类型或命名空间，请核对是否缺少 using 指令、拼写错误，或引用了当前离线沙箱未安装的外部 NuGet 包。";
+				}
+			}
+			else if (lang == PreviewLanguage.Python)
+			{
+				if (err.IndexOf("ModuleNotFoundError", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					err.IndexOf("No module named", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					return "检测到缺少 Python 第三方模块（ModuleNotFoundError）。当前离线沙箱无法在线 pip install，请说明真实环境安装命令，并给出仅使用 Python 标准库的离线替代代码。";
+				}
+			}
+			else if (lang == PreviewLanguage.Java)
+			{
+				if (err.IndexOf("package ", StringComparison.OrdinalIgnoreCase) >= 0 && err.IndexOf("does not exist", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					return "检测到缺少第三方 Java 依赖包（package does not exist）。当前离线沙箱仅含 JDK 标准库，请说明 Maven/Gradle 依赖配置，并给出纯 JDK 替代实现。";
+				}
+			}
+			return "";
 		}
 
 		/// <summary>

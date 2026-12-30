@@ -1498,17 +1498,20 @@ namespace AiDesk
 
 			string codeForFix = isAdjust ? (lastRunCodeSnapshot ?? (codeEditor.Text ?? "")) : (failedCodeSnapshot ?? (codeEditor.Text ?? ""));
 			string excerpt = isAdjust ? "" : CodePreviewRunner.BuildErrorExcerpt(lastResult.Stderr, lastResult.Summary, 2000);
+			PreviewLanguage selectedLang = GetSelectedLanguage();
 			PreviewFixRequest req = new PreviewFixRequest
 			{
 				SourceConversationId = sourceConversationId,
 				FailedRunId = failedRunId,
-				Language = GetSelectedLanguage().ToString().ToLowerInvariant(),
+				Language = selectedLang.ToString().ToLowerInvariant(),
 				FailedCode = codeForFix,
 				ErrorExcerpt = excerpt,
 				Summary = lastResult.Summary,
 				CodeModifiedAfterFail = !isAdjust && codeModifiedAfterFail,
 				IsAdjustment = isAdjust,
-				AdjustmentInstruction = adjustNote
+				AdjustmentInstruction = adjustNote,
+				EnvironmentSummary = CodePreviewRunner.BuildEnvironmentSummary(selectedLang, lastResult.ToolSource),
+				DiagnosticHint = isAdjust ? "" : CodePreviewRunner.BuildDeterministicDiagnosticHint(selectedLang, excerpt)
 			};
 
 			fixWithAiButton.Enabled = false;
