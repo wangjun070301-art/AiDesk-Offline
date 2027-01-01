@@ -65,7 +65,7 @@ namespace AiDesk
 			kbRootDir = Path.Combine(appRoot, "data", "kb");
 			Directory.CreateDirectory(kbRootDir);
 			indexPath = Path.Combine(kbRootDir, "index.json");
-			builtinSeedMarkerPath = Path.Combine(kbRootDir, "builtin_v450.seeded");
+			builtinSeedMarkerPath = Path.Combine(kbRootDir, "builtin_v471.seeded");
 			Load();
 			if (autoSeedBuiltin && !File.Exists(builtinSeedMarkerPath))
 			{
@@ -508,7 +508,30 @@ namespace AiDesk
 
 		public string BuildRagContextBlock(string query, int topK, int maxChars)
 		{
-			List<KbHit> hits = Query(query, topK);
+			return BuildRagContextBlock(query, topK, maxChars, null);
+		}
+
+		public string BuildRagContextBlock(string query, int topK, int maxChars, string preferredLanguage)
+		{
+			int fetchCount = string.IsNullOrEmpty(preferredLanguage) ? topK : Math.Max(topK * 3, topK + 4);
+			List<KbHit> rawHits = Query(query, fetchCount);
+			if (rawHits.Count == 0)
+			{
+				return null;
+			}
+			List<KbHit> hits = new List<KbHit>();
+			foreach (KbHit h in rawHits)
+			{
+				if (!string.IsNullOrEmpty(preferredLanguage) && IsConflictingLanguageKbSource(h.Chunk != null ? h.Chunk.Source : null, preferredLanguage))
+				{
+					continue;
+				}
+				hits.Add(h);
+				if (hits.Count >= Math.Max(1, topK))
+				{
+					break;
+				}
+			}
 			if (hits.Count == 0)
 			{
 				return null;
@@ -526,6 +549,29 @@ namespace AiDesk
 				sb.Append(entry);
 			}
 			return sb.Length == headerLength ? null : sb.ToString().Trim();
+		}
+
+		internal static bool IsConflictingLanguageKbSource(string sourceTitle, string preferredLanguage)
+		{
+			if (string.IsNullOrWhiteSpace(sourceTitle) || string.IsNullOrWhiteSpace(preferredLanguage))
+			{
+				return false;
+			}
+			string src = sourceTitle;
+			string lang = preferredLanguage.Trim();
+			bool isPySrc = src.IndexOf("Python 全语言", StringComparison.OrdinalIgnoreCase) >= 0;
+			bool isCsSrc = src.IndexOf("C# & .NET", StringComparison.OrdinalIgnoreCase) >= 0 || src.IndexOf("CSharp", StringComparison.OrdinalIgnoreCase) >= 0;
+			bool isJavaSrc = src.IndexOf("Java 全语言", StringComparison.OrdinalIgnoreCase) >= 0;
+			bool isCppSrc = src.IndexOf("C++/前端", StringComparison.OrdinalIgnoreCase) >= 0;
+			if (!isPySrc && !isCsSrc && !isJavaSrc && !isCppSrc)
+			{
+				return false;
+			}
+			if (string.Equals(lang, "C#", StringComparison.OrdinalIgnoreCase)) return !isCsSrc;
+			if (string.Equals(lang, "Python", StringComparison.OrdinalIgnoreCase)) return !isPySrc;
+			if (string.Equals(lang, "Java", StringComparison.OrdinalIgnoreCase)) return !isJavaSrc;
+			if (string.Equals(lang, "C++", StringComparison.OrdinalIgnoreCase)) return !isCppSrc;
+			return false;
 		}
 
 		private void RebuildMemoryIndex()

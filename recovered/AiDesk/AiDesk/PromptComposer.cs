@@ -38,7 +38,7 @@ namespace AiDesk
 			{
 				throw new InvalidOperationException("请先完成图片识别，或移除失败的附件。");
 			}
-			display = (string.IsNullOrWhiteSpace(text) ? "请解答附件中的题目。" : text);
+			display = (string.IsNullOrWhiteSpace(text) ? InferDefaultPromptForAttachments(list) : text);
 			foreach (PendingAttachment item in list)
 			{
 				display = display + "\r\n" + ((item != null) ? item.ToString() : null);
@@ -78,7 +78,7 @@ namespace AiDesk
 			{
 				CheckContextLength(text);
 			}
-			display = (string.IsNullOrWhiteSpace(text) ? "请解答附件中的题目。" : text);
+			display = (string.IsNullOrWhiteSpace(text) ? InferDefaultPromptForAttachments(list) : text);
 			foreach (PendingAttachment item in list)
 			{
 				display = display + "\r\n" + ((item != null) ? item.ToString() : null);
@@ -130,9 +130,91 @@ namespace AiDesk
 			return s.Trim();
 		}
 
+		internal static string InferDefaultPromptForAttachments(List<PendingAttachment> list)
+		{
+			if (list == null || list.Count == 0)
+			{
+				return "请分析当前内容并给出解答。";
+			}
+			StringBuilder sample = new StringBuilder();
+			bool hasOfficeFile = false;
+			foreach (PendingAttachment item in list)
+			{
+				if (item == null) continue;
+				string name = (item.Name ?? "").ToLowerInvariant();
+				if (name.EndsWith(".docx") || name.EndsWith(".xlsx") || name.EndsWith(".pptx") || name.EndsWith(".doc") || name.EndsWith(".xls") || name.EndsWith(".ppt"))
+				{
+					hasOfficeFile = true;
+				}
+				if (!string.IsNullOrWhiteSpace(item.Text))
+				{
+					sample.AppendLine(item.Text.Length > 1500 ? item.Text.Substring(0, 1500) : item.Text);
+				}
+			}
+			string body = sample.ToString();
+			if (LooksLikeCodeOrErrorText(body))
+			{
+				return "请根据截图中的报错或代码定位原因，并给出修复方法。";
+			}
+			if (LooksLikeQuizText(body))
+			{
+				return "请解答附件中的题目。";
+			}
+			if (hasOfficeFile)
+			{
+				return "请阅读并总结这份附件的核心内容。";
+			}
+			return "请结合附件/截图内容直接分析并回答。";
+		}
+
+		internal static bool LooksLikeCodeOrErrorText(string text)
+		{
+			if (string.IsNullOrWhiteSpace(text)) return false;
+			if (Regex.IsMatch(text, @"\bCS\d{4}\b", RegexOptions.IgnoreCase)) return true;
+			string[] cues = new string[]
+			{
+				"错误列表", "调试控制台", "连接失败", "连接或操作失败", "拒绝网络连接", "未找到或无法访问服务器",
+				"Traceback", "SyntaxError", "Exception", "NullReference", "Program.cs", "ConsoleApp",
+				"using System", "public class", "static void Main", "SqlConnection", "SqlClient", "SQL Server",
+				"Visual Studio", "已退出，代码为", "Build FAILED", "error:", "Cannot find", "ModuleNotFoundError"
+			};
+			for (int i = 0; i < cues.Length; i++)
+			{
+				if (text.IndexOf(cues[i], StringComparison.OrdinalIgnoreCase) >= 0) return true;
+			}
+			return false;
+		}
+
+		internal static bool LooksLikeQuizText(string text)
+		{
+			if (string.IsNullOrWhiteSpace(text)) return false;
+			if (Regex.IsMatch(text, @"(?m)^\s*[A-D][\.\、\s]")) return true;
+			return text.IndexOf("选择题", StringComparison.Ordinal) >= 0 ||
+				text.IndexOf("单选题", StringComparison.Ordinal) >= 0 ||
+				text.IndexOf("多选题", StringComparison.Ordinal) >= 0 ||
+				text.IndexOf("判断题", StringComparison.Ordinal) >= 0;
+		}
+
+		internal static string ExtractUserQuestionWithoutAttachments(string prompt)
+		{
+			if (string.IsNullOrEmpty(prompt)) return "";
+			int marker = prompt.IndexOf("\r\n\r\n--- ", StringComparison.Ordinal);
+			if (marker < 0) marker = prompt.IndexOf("\n\n--- ", StringComparison.Ordinal);
+			string head = (marker >= 0) ? prompt.Substring(0, marker) : prompt;
+			head = Regex.Replace(head, @"(?m)^\s*\[(图片|文档|代码|文件|附件)\][^\r\n]*$", "");
+			return head.Trim();
+		}
+
 		internal static UserIntent ClassifyIntent(bool hasAttachments, string userPrompt)
 		{
-			string p = (userPrompt ?? "").Trim();
+			return ClassifyIntent(hasAttachments, userPrompt, null);
+		}
+
+		internal static UserIntent ClassifyIntent(bool hasAttachments, string userPrompt, IEnumerable<string> attachmentPaths)
+		{
+			string full = (userPrompt ?? "").Trim();
+			string p = ExtractUserQuestionWithoutAttachments(full);
+			string attachmentBody = (full.Length > p.Length) ? full.Substring(p.Length) : "";
 
 			// 1. 强格式/字数约束优先（防止短指令被其他规则污染而输出长篇大论）
 			bool isStrictFormat = p.IndexOf("只回复", StringComparison.Ordinal) >= 0 ||
@@ -148,16 +230,41 @@ namespace AiDesk
 				return UserIntent.StrictFormat;
 			}
 
-			// 1.5 Office 全家桶生成或修改动作路由（Word / Excel / PPT）
-			bool mentionsOffice = p.IndexOf("Word", StringComparison.OrdinalIgnoreCase) >= 0 ||
+			// 1.5 Office 全家桶生成或修改动作路由（双锁：仅用用户纯提问 + 真实 Office 附件元数据判定，严禁被 OCR 文本或数据库建表误触）
+			bool hasOfficeAttachment = OfficeSuite.HasOfficeAttachment(attachmentPaths);
+			bool explicitOfficeWord = p.IndexOf("Word", StringComparison.OrdinalIgnoreCase) >= 0 ||
 				p.IndexOf("docx", StringComparison.OrdinalIgnoreCase) >= 0 ||
 				p.IndexOf("Excel", StringComparison.OrdinalIgnoreCase) >= 0 ||
 				p.IndexOf("xlsx", StringComparison.OrdinalIgnoreCase) >= 0 ||
 				p.IndexOf("PPT", StringComparison.OrdinalIgnoreCase) >= 0 ||
 				p.IndexOf("pptx", StringComparison.OrdinalIgnoreCase) >= 0 ||
 				p.IndexOf("幻灯片", StringComparison.Ordinal) >= 0 ||
-				p.IndexOf("表格", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("工作表", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("演示文稿", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("电子表格", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("office_action", StringComparison.OrdinalIgnoreCase) >= 0;
+			bool broadDocWord = p.IndexOf("表格", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("文档", StringComparison.Ordinal) >= 0;
+			bool isCodeOrDbTopic = p.IndexOf("C#", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				p.IndexOf("csharp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				p.IndexOf("Python", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				p.IndexOf("Java", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				p.IndexOf("SQL", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				p.IndexOf("数据库", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("建表", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("增删改查", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("代码", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("程序", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("报错", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("错误", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("出错", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("编译", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("调试", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("连接", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("脚本", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("爬虫", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("```", StringComparison.Ordinal) >= 0;
+			bool mentionsOffice = explicitOfficeWord || (hasOfficeAttachment && broadDocWord) || (broadDocWord && !isCodeOrDbTopic);
 			bool mentionsEditOrCreate = p.IndexOf("修改", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("更改", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("编辑", StringComparison.Ordinal) >= 0 ||
@@ -172,12 +279,12 @@ namespace AiDesk
 				p.IndexOf("做一份", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("做一个", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("写一份", StringComparison.Ordinal) >= 0;
-			if (mentionsOffice && mentionsEditOrCreate)
+			if (mentionsOffice && mentionsEditOrCreate && (!isCodeOrDbTopic || explicitOfficeWord || hasOfficeAttachment))
 			{
 				return UserIntent.OfficeEditOrCreate;
 			}
 
-			// 2. 选择题 / 考题判定
+			// 2. 选择题 / 考题判定（仅看用户纯提问或明确选择题正文，不把报错截图当选择题）
 			bool isQuiz = p.IndexOf("选项", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("单选", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("多选", StringComparison.Ordinal) >= 0 ||
@@ -186,7 +293,7 @@ namespace AiDesk
 				p.IndexOf("哪一个", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("有哪些", StringComparison.Ordinal) >= 0 ||
 				Regex.IsMatch(p, @"(?m)^\s*[A-D][\.\、\s]");
-			if (isQuiz)
+			if (isQuiz && !LooksLikeCodeOrErrorText(p))
 			{
 				return UserIntent.Quiz;
 			}
@@ -195,11 +302,15 @@ namespace AiDesk
 			bool isCodeFix = p.IndexOf("修复", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("改错", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("报错", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("出错", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("错误", StringComparison.Ordinal) >= 0 ||
+				p.IndexOf("失败", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("异常", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("审查", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("Bug", StringComparison.OrdinalIgnoreCase) >= 0 ||
 				p.IndexOf("Traceback", StringComparison.OrdinalIgnoreCase) >= 0 ||
-				p.IndexOf("Exception", StringComparison.OrdinalIgnoreCase) >= 0;
+				p.IndexOf("Exception", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				(hasAttachments && LooksLikeCodeOrErrorText(attachmentBody) && p.IndexOf("总结", StringComparison.Ordinal) < 0 && p.IndexOf("翻译", StringComparison.Ordinal) < 0);
 			if (isCodeFix)
 			{
 				return UserIntent.CodeFix;
@@ -229,12 +340,18 @@ namespace AiDesk
 				p.IndexOf("摘要", StringComparison.Ordinal) >= 0;
 			if (isSummary || (hasAttachments && p.IndexOf("题目", StringComparison.Ordinal) < 0 && p.IndexOf("解答", StringComparison.Ordinal) < 0))
 			{
+				if (hasAttachments && LooksLikeQuizText(attachmentBody) && !isSummary)
+				{
+					return UserIntent.Quiz;
+				}
 				return hasAttachments ? UserIntent.DocSummary : UserIntent.General;
 			}
 
 			if (hasAttachments)
 			{
-				return UserIntent.Quiz;
+				if (LooksLikeCodeOrErrorText(attachmentBody)) return UserIntent.CodeFix;
+				if (LooksLikeQuizText(attachmentBody) || p.IndexOf("题目", StringComparison.Ordinal) >= 0 || p.IndexOf("解答", StringComparison.Ordinal) >= 0) return UserIntent.Quiz;
+				return UserIntent.DocSummary;
 			}
 
 			return UserIntent.General;
@@ -245,9 +362,32 @@ namespace AiDesk
 			return "你是本地离线 AI 助手。紧扣用户意图与上文直接、清晰、准确作答，不寒暄、不编造、不重复；代码放入带语言标记的 Markdown 代码块。";
 		}
 
+		internal static bool HasEditableCodeAttachment(IEnumerable<string> attachmentPaths)
+		{
+			if (attachmentPaths == null) return false;
+			foreach (string p in attachmentPaths)
+			{
+				if (string.IsNullOrWhiteSpace(p)) continue;
+				string ext = System.IO.Path.GetExtension(p).ToLowerInvariant();
+				if (ext == ".cs" || ext == ".py" || ext == ".java" || ext == ".js" || ext == ".ts" ||
+					ext == ".cpp" || ext == ".c" || ext == ".h" || ext == ".hpp" || ext == ".html" ||
+					ext == ".css" || ext == ".json" || ext == ".xml" || ext == ".sql" || ext == ".ps1" ||
+					ext == ".cmd" || ext == ".bat" || ext == ".sh" || ext == ".txt" || ext == ".md")
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
 		internal static bool NeedsCodeActionProtocol(bool hasAttachments, string userPrompt)
 		{
-			string p = (userPrompt ?? "").Trim();
+			return NeedsCodeActionProtocol(hasAttachments, userPrompt, null);
+		}
+
+		internal static bool NeedsCodeActionProtocol(bool hasAttachments, string userPrompt, IEnumerable<string> attachmentPaths)
+		{
+			string p = ExtractUserQuestionWithoutAttachments(userPrompt ?? "").Trim();
 			if (string.IsNullOrEmpty(p)) return false;
 			bool asksDiskAction =
 				p.IndexOf("生成文件", StringComparison.Ordinal) >= 0 ||
@@ -266,7 +406,8 @@ namespace AiDesk
 				p.IndexOf("打补丁", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("code_action", StringComparison.OrdinalIgnoreCase) >= 0;
 			if (asksDiskAction) return true;
-			if (hasAttachments && (p.IndexOf("修复", StringComparison.Ordinal) >= 0 || p.IndexOf("修改", StringComparison.Ordinal) >= 0 || p.IndexOf("重构", StringComparison.Ordinal) >= 0))
+			bool hasCodeFile = (attachmentPaths != null) ? HasEditableCodeAttachment(attachmentPaths) : hasAttachments;
+			if (hasCodeFile && (p.IndexOf("修复", StringComparison.Ordinal) >= 0 || p.IndexOf("修改", StringComparison.Ordinal) >= 0 || p.IndexOf("重构", StringComparison.Ordinal) >= 0))
 			{
 				return true;
 			}
@@ -275,7 +416,13 @@ namespace AiDesk
 
 		public static string BuildTurnGuidance(bool hasAttachments, string userPrompt)
 		{
-			string p = (userPrompt ?? "").Trim();
+			return BuildTurnGuidance(hasAttachments, userPrompt, null, null);
+		}
+
+		public static string BuildTurnGuidance(bool hasAttachments, string userPrompt, IEnumerable<string> attachmentPaths, string dominantLanguage)
+		{
+			string full = (userPrompt ?? "").Trim();
+			string p = ExtractUserQuestionWithoutAttachments(full);
 			bool asksOnlyResult = p.IndexOf("只输出", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("仅输出", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("只回复", StringComparison.Ordinal) >= 0 ||
@@ -286,32 +433,56 @@ namespace AiDesk
 				p.IndexOf("逐项", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("步骤", StringComparison.Ordinal) >= 0 ||
 				p.IndexOf("过程", StringComparison.Ordinal) >= 0;
-			UserIntent intent = ClassifyIntent(hasAttachments, userPrompt);
+			UserIntent intent = ClassifyIntent(hasAttachments, full, attachmentPaths);
+			string baseGuide;
 			switch (intent)
 			{
 			case UserIntent.StrictFormat:
-				return "【输出要求】先在内部核对题意、运算顺序和数据结构，再只给出指定格式的最终结果。仅要求数字或选项字母时禁止输出算式、单位和说明。";
+				baseGuide = "【输出要求】先在内部核对题意、运算顺序和数据结构，再只给出指定格式的最终结果。仅要求数字或选项字母时禁止输出算式、单位和说明。";
+				break;
 			case UserIntent.OfficeEditOrCreate:
-				return OfficeAgentInstruction();
+				baseGuide = OfficeAgentInstruction();
+				break;
 			case UserIntent.Quiz:
 				if (asksOnlyResult && !asksExplain)
 				{
-					return "【答题要求】直接按用户要求的格式输出最终选项或结果，禁止添加多余解释。";
+					baseGuide = "【答题要求】直接按用户要求的格式输出最终选项或结果，禁止添加多余解释。";
 				}
-				return "【答题要求】先简明分析各选项，最后单独一行给出“答案：”及正确选项字母。Python 条件按 bool(表达式) 判断。";
-			case UserIntent.CodeFix:
-				if (NeedsCodeActionProtocol(hasAttachments, userPrompt))
+				else
 				{
-					return "【排错要求】指出错误类型、出错行根因并给最小修复代码；如需直接落盘修改，末尾附加 <code_action>{\"action\":\"patch_file\",\"filename\":\"原文件名\",\"run\":true,\"edits\":[{\"search\":\"原行\",\"replace\":\"新行\"}]}</code_action>。";
+					baseGuide = "【答题要求】先简明分析各选项，最后单独一行给出“答案：”及正确选项字母。Python 条件按 bool(表达式) 判断。";
 				}
-				return "【排错要求】简明指出错误类型、出错行根因，并给出最小侵入修复代码。";
+				break;
+			case UserIntent.CodeFix:
+				if (NeedsCodeActionProtocol(hasAttachments, p, attachmentPaths))
+				{
+					baseGuide = "【排错要求】指出错误类型、出错行根因并给最小修复代码；如需直接落盘修改，末尾附加 <code_action>{\"action\":\"patch_file\",\"filename\":\"原文件名\",\"run\":true,\"edits\":[{\"search\":\"原行\",\"replace\":\"新行\"}]}</code_action>。";
+				}
+				else
+				{
+					baseGuide = "【排错要求】简明指出错误类型、出错行根因，并给出最小侵入修复代码（严禁输出 <office_action> 或 <code_action> 标签）。";
+				}
+				if (hasAttachments && (full.IndexOf("文档识别内容", StringComparison.Ordinal) >= 0 || full.IndexOf("[图片]", StringComparison.Ordinal) >= 0))
+				{
+					baseGuide += "\n【截图提示】截图经 OCR 识别可能含个别空格或字母噪点（如 Console. WriteLine、nane），排查报错时以错误码和上文源码为准，勿将 OCR 噪点误判为语法错误。";
+				}
+				break;
 			case UserIntent.CrawlerOrCoding:
-				return CodingInstruction(hasAttachments, userPrompt);
+				baseGuide = CodingInstruction(hasAttachments, p);
+				break;
 			case UserIntent.DocSummary:
-				return "【文档要求】严格依据附件内容分点总结、提炼或整理为 Markdown 表格，不编造数据。";
+				baseGuide = "【文档要求】严格依据附件内容分点总结、提炼或整理为 Markdown 表格，不编造数据。";
+				break;
 			default:
-				return AgentToolbox.BuildDynamicToolInstruction(userPrompt, false) ?? "";
+				baseGuide = AgentToolbox.BuildDynamicToolInstruction(p, false) ?? "";
+				break;
 			}
+			if (!string.IsNullOrEmpty(dominantLanguage) && (intent == UserIntent.CodeFix || intent == UserIntent.CrawlerOrCoding || intent == UserIntent.General))
+			{
+				string langNote = "【语言锚定】当前会话编程语言为 " + dominantLanguage + "，请继续使用 " + dominantLanguage + " 回答，不要切换到其他编程语言。";
+				baseGuide = string.IsNullOrEmpty(baseGuide) ? langNote : (baseGuide + "\n" + langNote);
+			}
+			return baseGuide;
 		}
 
 		/// <summary>
@@ -500,8 +671,9 @@ namespace AiDesk
 			}
 			string[] cues = new string[]
 			{
-				"报错原因", "错误原因", "为什么报错", "为什么错", "哪里错", "错在哪", "啥原因", "什么原因",
-				"原因是什么", "解释一下", "说明一下", "详细说说", "怎么改", "怎么修", "为啥", "继续", "上一", "刚才", "这个错"
+				"报错原因", "错误原因", "为什么报错", "为什么错", "为什么会", "哪里错", "错在哪", "啥原因", "什么原因",
+				"原因是什么", "解释一下", "说明一下", "详细说说", "怎么改", "怎么修", "为啥", "继续", "上一", "刚才", "这个错",
+				"根据上下文", "按上下文", "结合上下文", "不要模拟", "真实连接", "真实链接", "按刚才", "接着改", "修改数据"
 			};
 			for (int i = 0; i < cues.Length; i++)
 			{
@@ -511,6 +683,133 @@ namespace AiDesk
 				}
 			}
 			return false;
+		}
+
+		/// <summary>
+		/// 识别当前会话的主导编程语言（优先当前提问，其次近 6 条历史），防止 RAG 跨语言串台。
+		/// </summary>
+		internal static string DetectDominantLanguage(IEnumerable<StoredMessage> history, string currentPrompt)
+		{
+			string cur = ExtractUserQuestionWithoutAttachments(currentPrompt ?? "");
+			string direct = ScoreSingleTextLanguage(cur);
+			if (!string.IsNullOrEmpty(direct))
+			{
+				return direct;
+			}
+			StringBuilder sb = new StringBuilder();
+			if (!string.IsNullOrEmpty(currentPrompt)) sb.AppendLine(currentPrompt.Length > 1500 ? currentPrompt.Substring(0, 1500) : currentPrompt);
+			if (history != null)
+			{
+				List<StoredMessage> list = new List<StoredMessage>(history);
+				int start = Math.Max(0, list.Count - 6);
+				for (int i = list.Count - 1; i >= start; i--)
+				{
+					StoredMessage m = list[i];
+					if (m == null) continue;
+					string c = m.Content ?? "";
+					sb.AppendLine(c.Length > 1000 ? c.Substring(0, 1000) : c);
+				}
+			}
+			return ScoreSingleTextLanguage(sb.ToString());
+		}
+
+		private static string ScoreSingleTextLanguage(string text)
+		{
+			if (string.IsNullOrWhiteSpace(text)) return null;
+			int cs = CountLanguageSignals(text, new string[] { "```csharp", "c#", "csharp", "using System", "SqlConnection", "SqlCommand", "Console.WriteLine", "Program.cs", ".NET", "WinForms", "CS1503", "CS1069", "CS0103", "CS0246" });
+			int py = CountLanguageSignals(text, new string[] { "```python", "python", "import ", "def ", "Traceback (most recent", "pyodbc", "matplotlib", "tkinter", ".py" });
+			int jv = CountLanguageSignals(text, new string[] { "```java", "java", "public static void main", "System.out.println", ".java", "NullPointerException" });
+			int cp = CountLanguageSignals(text, new string[] { "```cpp", "c++", "#include <", "std::", "iostream" });
+			int max = Math.Max(Math.Max(cs, py), Math.Max(jv, cp));
+			if (max <= 0) return null;
+			if (cs == max && cs > py && cs > jv && cs > cp) return "C#";
+			if (py == max && py > cs && py > jv && py > cp) return "Python";
+			if (jv == max && jv > cs && jv > py && jv > cp) return "Java";
+			if (cp == max && cp > cs && cp > py && cp > jv) return "C++";
+			if (cs == max) return "C#";
+			if (py == max) return "Python";
+			if (jv == max) return "Java";
+			return "C++";
+		}
+
+		private static int CountLanguageSignals(string text, string[] signals)
+		{
+			int score = 0;
+			for (int i = 0; i < signals.Length; i++)
+			{
+				if (text.IndexOf(signals[i], StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					score++;
+				}
+			}
+			return score;
+		}
+
+		/// <summary>
+		/// 历史消毒管道：喂给模型前自动剥离残留动作标签、失败的 Office 报错行，并折叠一次性离线沙箱诊断指令。
+		/// </summary>
+		internal static string SanitizeHistoryMessageForTurn(StoredMessage msg)
+		{
+			if (msg == null) return "";
+			string role = string.Equals(msg.Role, "assistant", StringComparison.OrdinalIgnoreCase) ? "assistant" : "user";
+			string content = msg.Content ?? "";
+			string attach = msg.Attachment ?? "";
+
+			content = CodeAgent.StripResidualActionTags(content);
+
+			if (role == "assistant")
+			{
+				content = Regex.Replace(content, @"(?m)^\s*(?:⚠️|\[注意\])\s*\*?\*?Office\s*文件操作失败\*?\*?[:：][^\r\n]*\r?\n?", "");
+				content = content.Trim();
+			}
+
+			if (role == "user" && string.Equals(msg.AttachmentType, "preview_diagnose_only", StringComparison.OrdinalIgnoreCase))
+			{
+				int errIdx = content.IndexOf("错误摘要：", StringComparison.Ordinal);
+				string errPart = (errIdx >= 0) ? content.Substring(errIdx) : content;
+				if (errPart.Length > 600) errPart = errPart.Substring(0, 600);
+				return "[历史本地预览报错记录（仅当时的离线沙箱预览，不限制你现在按用户要求编写本机真实环境代码）]\r\n" + errPart.Trim();
+			}
+			if (role == "assistant" && (content.IndexOf("离线沙箱无法", StringComparison.Ordinal) >= 0 || content.IndexOf("当前离线沙箱", StringComparison.Ordinal) >= 0 || content.IndexOf("离线沙箱不支持", StringComparison.Ordinal) >= 0))
+			{
+				content = content.Replace("必须将数据库操作逻辑完全替换为内存模拟", "当时离线预览采用了内存模拟")
+					.Replace("无法在离线沙箱环境中运行真实 SQL Server 连接代码", "当时离线预览未加载外部驱动");
+			}
+
+			if (!string.IsNullOrWhiteSpace(attach))
+			{
+				content = string.IsNullOrWhiteSpace(content) ? attach.Trim() : (content + "\r\n" + attach.Trim());
+			}
+			return content.Trim();
+		}
+
+		/// <summary>
+		/// 零空白二级保底：当模型把整段回答误塞进 <office_action> 的 text/markdown/content 字段时，提取人类可读正文。
+		/// </summary>
+		internal static string TryExtractFallbackTextFromSpuriousAction(string rawAnswer)
+		{
+			if (string.IsNullOrWhiteSpace(rawAnswer)) return "";
+			Match m = Regex.Match(rawAnswer, @"<(?:office_action|code_action)>([\s\S]*?)</(?:office_action|code_action)>", RegexOptions.IgnoreCase);
+			if (!m.Success) return "";
+			string inner = m.Groups[1].Value;
+			Match tm = Regex.Match(inner, "\"(?:text|markdown|content)\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"", RegexOptions.IgnoreCase);
+			if (!tm.Success) return "";
+			string val = tm.Groups[1].Value.Replace("\\r\\n", "\r\n").Replace("\\n", "\r\n").Replace("\\\"", "\"").Replace("\\\\", "\\").Trim();
+			return val;
+		}
+
+		/// <summary>
+		/// 若因长度上限截断导致 Markdown 代码块未闭合，自动补齐 ``` 防止前端渲染错乱。
+		/// </summary>
+		internal static string EnsureClosedCodeFence(string text)
+		{
+			if (string.IsNullOrEmpty(text)) return text ?? "";
+			int count = Regex.Matches(text, "(?m)^\\s*```").Count;
+			if ((count % 2) == 1)
+			{
+				return text.TrimEnd() + "\r\n```";
+			}
+			return text;
 		}
 
 		private static string CompactHistoryMessage(string content, int maxChars)
@@ -561,7 +860,7 @@ namespace AiDesk
 						continue;
 					}
 					string role = string.Equals(msg.Role, "assistant", StringComparison.OrdinalIgnoreCase) ? "assistant" : "user";
-					string content = (msg.Content ?? "") + (string.IsNullOrWhiteSpace(msg.Attachment) ? "" : ("\r\n" + msg.Attachment));
+					string content = SanitizeHistoryMessageForTurn(msg);
 					if (string.IsNullOrWhiteSpace(content))
 					{
 						continue;

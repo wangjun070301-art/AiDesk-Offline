@@ -2113,11 +2113,45 @@ namespace AiDesk
 			}
 			if (text.Length > 0)
 			{
-				input.Text = text + input.Text;
+				input.Text = ReplaceOrPrependTemplatePrefix(input.Text, text);
 				input.Focus();
 				input.SelectionStart = input.TextLength;
 				promptTemplate.SelectedIndex = 0;
 			}
+		}
+
+		private static readonly string[] KnownTemplatePrefixes = new string[]
+		{
+			"请帮我生成或修改 Office 文件（可直接拖入 .docx / .xlsx / .pptx 附件）：\r\n要求：",
+			"请用 Python 编写一个完整可运行的网页爬虫代码：\r\n目标网址或页面类型：\r\n需要提取的字段：\r\n（如有网页 HTML 片段可直接粘贴在下方）\r\n",
+			"请根据下面的需求编写完整、可运行的代码并附上简要使用说明：\r\n",
+			"请定位并修复下面代码的问题，给出修改后的完整代码和原因：\r\n",
+			"请解释下面代码的功能、输入输出和关键逻辑：\r\n",
+			"请根据下面的代码和错误日志定位原因，给出修复方法：\r\n",
+			"请审查下面的代码，优先指出可复现的错误和边界问题，并给出最小修改：\r\n"
+		};
+
+		internal static string ReplaceOrPrependTemplatePrefix(string currentText, string newPrefix)
+		{
+			string body = currentText ?? "";
+			string normBody = body.Replace("\r\n", "\n");
+			bool stripped = true;
+			while (stripped)
+			{
+				stripped = false;
+				for (int i = 0; i < KnownTemplatePrefixes.Length; i++)
+				{
+					string normPref = KnownTemplatePrefixes[i].Replace("\r\n", "\n");
+					if (normBody.StartsWith(normPref, StringComparison.Ordinal))
+					{
+						normBody = normBody.Substring(normPref.Length);
+						stripped = true;
+						break;
+					}
+				}
+			}
+			string restored = normBody.Replace("\n", "\r\n");
+			return (newPrefix ?? "") + restored;
 		}
 
 		private async Task SendAsync()
@@ -2208,7 +2242,11 @@ namespace AiDesk
 				SetStatus((llama.ActiveMode == "code") ? "正在回答..." : ("正在加载" + config.CodeModelName + "..."));
 				await llama.EnsureRunningAsync("code", requestCancellation.Token);
 				RefreshModelBadge();
-				UserIntent turnIntent = diagnosticOnly ? UserIntent.CodeFix : PromptComposer.ClassifyIntent(hasAttachment, prompt);
+				IEnumerable<StoredMessage> historyForTurn = diagnosticOnly
+					? Enumerable.Empty<StoredMessage>()
+					: conversation.Messages.Take(Math.Max(0, conversation.Messages.Count - 2));
+				string dominantLang = diagnosticOnly ? null : PromptComposer.DetectDominantLanguage(historyForTurn, prompt);
+				UserIntent turnIntent = diagnosticOnly ? UserIntent.CodeFix : PromptComposer.ClassifyIntent(hasAttachment, prompt, lastTurnAttachmentPaths);
 				// v2.6.0: 锁定不可变固定 System Prompt，最大化 llama-server KV Cache 前缀命中率；诊断模式使用严格只读分析指令
 				conversationSystemPrompt = diagnosticOnly
 					? "你是本地代码报错分析助手。严格遵守：1) 必须先清晰解释报错原因（指出具体行号/符号，区分代码语法逻辑错误与离线沙箱缺包/环境限制）；2) 严禁原样复读会产生相同报错的代码；3) 仅根据用户提供的代码快照、运行环境与错误摘要分析，严禁输出或调用任何 <tool_call>、<office_action> 或 <code_action> 标签。"
@@ -2218,7 +2256,7 @@ namespace AiDesk
 				int budget = GetEffectiveBudget(out effectiveCtx, out effectiveMaxOut);
 				chat.MaxTokensOverride = effectiveMaxOut;
 				string effectivePrompt = prompt;
-				string turnGuidance = diagnosticOnly ? "" : PromptComposer.BuildTurnGuidance(hasAttachment, prompt);
+				string turnGuidance = diagnosticOnly ? "" : PromptComposer.BuildTurnGuidance(hasAttachment, prompt, lastTurnAttachmentPaths, dominantLang);
 				if (!string.IsNullOrWhiteSpace(turnGuidance))
 				{
 					effectivePrompt = turnGuidance + "\r\n\r\n" + effectivePrompt;
@@ -2263,6 +2301,10 @@ namespace AiDesk
 					if (knowledgeBase != null && knowledgeBase.ChunkCount > 0 && !skipRagForFollowUp)
 					{
 						string ragQuery = !string.IsNullOrWhiteSpace(lastUserInput) ? lastUserInput : effectivePrompt.Substring(0, Math.Min(240, effectivePrompt.Length));
+						if (!string.IsNullOrEmpty(dominantLang) && ragQuery.IndexOf(dominantLang, StringComparison.OrdinalIgnoreCase) < 0)
+						{
+							ragQuery = dominantLang + " " + ragQuery;
+						}
 						int ragCap = llama.IsCpuMode ? 1200 : 4200;
 						int ragTopK = llama.IsCpuMode ? 2 : 5;
 						// 对话历史优先于 RAG：存在多轮历史时至少保留一半预算（上限 1800 字符）给最近上下文
@@ -2270,7 +2312,7 @@ namespace AiDesk
 						int ragBudget = Math.Min(ragCap, Math.Max(0, budget - effectivePrompt.Length - historyReserve - 400));
 						if (ragBudget > 420)
 						{
-							string kbBlock = knowledgeBase.BuildRagContextBlock(ragQuery, ragTopK, ragBudget);
+							string kbBlock = knowledgeBase.BuildRagContextBlock(ragQuery, ragTopK, ragBudget, dominantLang);
 							if (!string.IsNullOrWhiteSpace(kbBlock))
 							{
 								effectivePrompt = kbBlock + "\r\n\r\n" + effectivePrompt;
@@ -2278,9 +2320,6 @@ namespace AiDesk
 						}
 					}
 				}
-				IEnumerable<StoredMessage> historyForTurn = diagnosticOnly
-					? Enumerable.Empty<StoredMessage>()
-					: conversation.Messages.Take(conversation.Messages.Count - 2);
 				List<Dictionary<string, object>> messagesPayload = PromptComposer.BuildMessages(
 					historyForTurn,
 					effectivePrompt,
@@ -2405,115 +2444,179 @@ namespace AiDesk
 					}
 					answer = nextAns;
 				}
-				// P1: ReAct 多步自愈闭环（纯 CPU 限 1 轮，GPU 最多 2 轮；仅在输出完整且动作块闭合时允许执行）
+				// P1: ReAct 多步自愈闭环 + Office 硬门禁（非 Office 意图且无 Office 附件严禁执行 <office_action>；不可恢复缺源文件错误立即熔断）
 				List<string> generatedOfficeFiles = new List<string>();
 				List<string> actionErrors = new List<string>();
 				string processedAnswer = answer;
+				bool allowOfficeActions = !diagnosticOnly && (turnIntent == UserIntent.OfficeEditOrCreate || OfficeSuite.HasOfficeAttachment(lastTurnAttachmentPaths));
+				bool spuriousOfficeActionBlocked = false;
 				bool canRunDownstreamActions = !diagnosticOnly && !blockedIncompleteActions && ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) && HasCompleteActionBlocks(answer);
 				if (canRunDownstreamActions)
 				{
-					processedAnswer = OfficeSuite.ProcessModelResponseActionsDetailed(root, answer, lastTurnAttachmentPaths, out generatedOfficeFiles, out actionErrors);
-					int maxOfficeHeal = llama.IsCpuMode ? 1 : 2;
-					for (int healAttempt = 1; healAttempt <= maxOfficeHeal && actionErrors.Count > 0 && generatedOfficeFiles.Count == 0; healAttempt++)
+					if (allowOfficeActions)
 					{
-						SetStatus(string.Format("检测到 Office 动作异常，正在 ReAct 自动自检修正（第 {0}/{1} 轮）...", healAttempt + 1, maxOfficeHeal + 1));
-						messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
-						messagesPayload.Add(new Dictionary<string, object>
+						processedAnswer = OfficeSuite.ProcessModelResponseActionsDetailed(root, answer, lastTurnAttachmentPaths, out generatedOfficeFiles, out actionErrors);
+						int maxOfficeHeal = llama.IsCpuMode ? 1 : 2;
+						for (int healAttempt = 1; healAttempt <= maxOfficeHeal && actionErrors.Count > 0 && generatedOfficeFiles.Count == 0; healAttempt++)
 						{
-							{ "role", "user" },
-							{ "content", "你刚才输出的 <office_action> 执行或结构校验失败，错误原因：" + string.Join("；", actionErrors.ToArray()) + "。请修正 JSON 字段和语法，仅重新输出一个合法完整的 <office_action>{...}</office_action>。" }
-						});
-						StringBuilder retryBuf = new StringBuilder();
-						activeStats = await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { retryBuf.Append(t); }, null, requestCancellation.Token, effectiveMaxOut);
-						string retryAnswer = retryBuf.ToString();
-						if (string.IsNullOrWhiteSpace(retryAnswer)) break;
-						if (!ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) || !HasCompleteActionBlocks(retryAnswer))
-						{
-							blockedIncompleteActions = true;
-							processedAnswer = retryAnswer;
-							break;
+							bool allNonRecoverable = true;
+							for (int ei = 0; ei < actionErrors.Count; ei++)
+							{
+								if (!OfficeSuite.IsNonRecoverableActionError(actionErrors[ei]))
+								{
+									allNonRecoverable = false;
+									break;
+								}
+							}
+							if (allNonRecoverable)
+							{
+								break;
+							}
+							SetStatus(string.Format("检测到 Office 动作异常，正在 ReAct 自动自检修正（第 {0}/{1} 轮）...", healAttempt + 1, maxOfficeHeal + 1));
+							messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
+							messagesPayload.Add(new Dictionary<string, object>
+							{
+								{ "role", "user" },
+								{ "content", "你刚才输出的 <office_action> 执行或结构校验失败，错误原因：" + string.Join("；", actionErrors.ToArray()) + "。请修正 JSON 字段和语法，仅重新输出一个合法完整的 <office_action>{...}</office_action>。" }
+							});
+							StringBuilder retryBuf = new StringBuilder();
+							activeStats = await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { retryBuf.Append(t); }, null, requestCancellation.Token, effectiveMaxOut);
+							string retryAnswer = retryBuf.ToString();
+							if (string.IsNullOrWhiteSpace(retryAnswer)) break;
+							if (!ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) || !HasCompleteActionBlocks(retryAnswer))
+							{
+								blockedIncompleteActions = true;
+								processedAnswer = retryAnswer;
+								break;
+							}
+							List<string> retryFiles;
+							List<string> retryErrors;
+							string retryProcessed = OfficeSuite.ProcessModelResponseActionsDetailed(root, retryAnswer, lastTurnAttachmentPaths, out retryFiles, out retryErrors);
+							answer = retryAnswer;
+							actionErrors = retryErrors;
+							if (retryFiles.Count > 0)
+							{
+								generatedOfficeFiles = retryFiles;
+								processedAnswer = retryProcessed + "\r\n\r\n🔄 *（已通过 ReAct 第 " + (healAttempt + 1) + " 轮自动校验修正）*";
+								break;
+							}
+							processedAnswer = retryProcessed;
 						}
-						List<string> retryFiles;
-						List<string> retryErrors;
-						string retryProcessed = OfficeSuite.ProcessModelResponseActionsDetailed(root, retryAnswer, lastTurnAttachmentPaths, out retryFiles, out retryErrors);
-						answer = retryAnswer;
-						actionErrors = retryErrors;
-						if (retryFiles.Count > 0)
-						{
-							generatedOfficeFiles = retryFiles;
-							processedAnswer = retryProcessed + "\r\n\r\n🔄 *（已通过 ReAct 第 " + (healAttempt + 1) + " 轮自动校验修正）*";
-							break;
-						}
-						processedAnswer = retryProcessed;
+					}
+					else if (answer.IndexOf("<office_action>", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						spuriousOfficeActionBlocked = true;
+						processedAnswer = CodeAgent.StripResidualActionTags(answer).Trim();
 					}
 				}
 				else if (answer.IndexOf("<office_action>", StringComparison.OrdinalIgnoreCase) >= 0 || answer.IndexOf("<code_action>", StringComparison.OrdinalIgnoreCase) >= 0)
 				{
-					blockedIncompleteActions = true;
+					if (!allowOfficeActions && answer.IndexOf("<office_action>", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						spuriousOfficeActionBlocked = true;
+					}
+					else
+					{
+						blockedIncompleteActions = true;
+					}
 				}
-				// C1: 代码生成 / 局部 Diff 补丁 + 本地沙箱自愈验证闭环（诊断专用模式禁止自动改文件）
+				// C1: 代码生成 / 局部 Diff 补丁 + 本地沙箱自愈验证闭环（双锁门禁：仅当显式请求落盘或附带真实源码文件时才允许 <code_action>）
+				bool allowCodeActions = !diagnosticOnly && PromptComposer.NeedsCodeActionProtocol(hasAttachment, prompt, lastTurnAttachmentPaths);
 				if (!diagnosticOnly && !blockedIncompleteActions && ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) && HasCompleteActionBlocks(processedAnswer))
 				{
-					CodeActionOutcome codeOutcome = CodeAgent.ProcessModelCodeActions(root, processedAnswer, lastTurnAttachmentPaths);
-					processedAnswer = codeOutcome.CleanedResponse;
-					string prevErrFp = codeOutcome.ErrorFingerprint;
-					int maxCodeHeal = llama.IsCpuMode ? 1 : 3;
-					for (int codeHeal = 1; codeHeal <= maxCodeHeal && codeOutcome.Errors.Count > 0 && !codeOutcome.VerificationSkipped; codeHeal++)
+					if (!allowCodeActions && processedAnswer.IndexOf("<code_action>", StringComparison.OrdinalIgnoreCase) >= 0)
 					{
-						SetStatus(string.Format("沙箱检测到代码报错，正在自动诊断与自愈修复（第 {0}/{1} 轮）...", codeHeal + 1, maxCodeHeal + 1));
-						string errSummary = string.Join("\r\n", codeOutcome.Errors.ToArray());
-						string slicedErr = CodeAgent.BuildErrorAnchoredContext(errSummary, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
-						bool repeatedSameErr = (codeHeal > 1 && !string.IsNullOrEmpty(prevErrFp) && string.Equals(prevErrFp, codeOutcome.ErrorFingerprint, StringComparison.Ordinal));
-						string loopGuardTip = repeatedSameErr
-							? "注意：你上一轮触发了完全相同的错误，禁止重复刚才的改法，请彻底换一种实现策略！"
-							: "请先定位精确出错行根因，仅用最小 patch_file 修正出错行（禁止整篇重写）。";
-						messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
-						messagesPayload.Add(new Dictionary<string, object>
-						{
-							{ "role", "user" },
-							{ "content", "本地沙箱校验/运行失败：\r\n" + errSummary + (string.IsNullOrEmpty(slicedErr) ? "" : ("\r\n\r\n" + slicedErr)) + "\r\n\r\n" + loopGuardTip + "请仅输出一个最小修复 <code_action>{...}</code_action>。" }
-						});
-						StringBuilder codeRetryBuf = new StringBuilder();
-						activeStats = await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { codeRetryBuf.Append(t); }, null, requestCancellation.Token, effectiveMaxOut);
-						string codeRetryAnswer = codeRetryBuf.ToString();
-						if (string.IsNullOrWhiteSpace(codeRetryAnswer)) break;
-						if (!ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) || !HasCompleteActionBlocks(codeRetryAnswer))
-						{
-							blockedIncompleteActions = true;
-							processedAnswer = codeRetryAnswer;
-							break;
-						}
-						prevErrFp = codeOutcome.ErrorFingerprint;
-						answer = codeRetryAnswer;
-						codeOutcome = CodeAgent.ProcessModelCodeActions(root, codeRetryAnswer, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
-						if (codeOutcome.VerificationPassed)
-						{
-							processedAnswer = codeOutcome.CleanedResponse + "\r\n\r\n[修复] *（已通过沙箱第 " + (codeHeal + 1) + " 轮自动诊断与验证，ExitCode=0）*";
-							break;
-						}
+						spuriousOfficeActionBlocked = true;
+						processedAnswer = CodeAgent.StripResidualActionTags(processedAnswer).Trim();
+					}
+					else if (allowCodeActions)
+					{
+						CodeActionOutcome codeOutcome = CodeAgent.ProcessModelCodeActions(root, processedAnswer, lastTurnAttachmentPaths);
 						processedAnswer = codeOutcome.CleanedResponse;
-						if (codeOutcome.VerificationSkipped || codeOutcome.TouchedFiles.Count == 0)
+						string prevErrFp = codeOutcome.ErrorFingerprint;
+						int maxCodeHeal = llama.IsCpuMode ? 1 : 3;
+						for (int codeHeal = 1; codeHeal <= maxCodeHeal && codeOutcome.Errors.Count > 0 && !codeOutcome.VerificationSkipped; codeHeal++)
 						{
-							break;
+							SetStatus(string.Format("沙箱检测到代码报错，正在自动诊断与自愈修复（第 {0}/{1} 轮）...", codeHeal + 1, maxCodeHeal + 1));
+							string errSummary = string.Join("\r\n", codeOutcome.Errors.ToArray());
+							string slicedErr = CodeAgent.BuildErrorAnchoredContext(errSummary, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
+							bool repeatedSameErr = (codeHeal > 1 && !string.IsNullOrEmpty(prevErrFp) && string.Equals(prevErrFp, codeOutcome.ErrorFingerprint, StringComparison.Ordinal));
+							string loopGuardTip = repeatedSameErr
+								? "注意：你上一轮触发了完全相同的错误，禁止重复刚才的改法，请彻底换一种实现策略！"
+								: "请先定位精确出错行根因，仅用最小 patch_file 修正出错行（禁止整篇重写）。";
+							messagesPayload.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", answer } });
+							messagesPayload.Add(new Dictionary<string, object>
+							{
+								{ "role", "user" },
+								{ "content", "本地沙箱校验/运行失败：\r\n" + errSummary + (string.IsNullOrEmpty(slicedErr) ? "" : ("\r\n\r\n" + slicedErr)) + "\r\n\r\n" + loopGuardTip + "请仅输出一个最小修复 <code_action>{...}</code_action>。" }
+							});
+							StringBuilder codeRetryBuf = new StringBuilder();
+							activeStats = await chat.StreamAsync(messagesPayload, null, 0.1, delegate(string t) { codeRetryBuf.Append(t); }, null, requestCancellation.Token, effectiveMaxOut);
+							string codeRetryAnswer = codeRetryBuf.ToString();
+							if (string.IsNullOrWhiteSpace(codeRetryAnswer)) break;
+							if (!ChatClient.CanApplyActions(activeStats, requestCancellation.Token.IsCancellationRequested) || !HasCompleteActionBlocks(codeRetryAnswer))
+							{
+								blockedIncompleteActions = true;
+								processedAnswer = codeRetryAnswer;
+								break;
+							}
+							prevErrFp = codeOutcome.ErrorFingerprint;
+							answer = codeRetryAnswer;
+							codeOutcome = CodeAgent.ProcessModelCodeActions(root, codeRetryAnswer, codeOutcome.TouchedFiles.Count > 0 ? codeOutcome.TouchedFiles : lastTurnAttachmentPaths);
+							if (codeOutcome.VerificationPassed)
+							{
+								processedAnswer = codeOutcome.CleanedResponse + "\r\n\r\n[修复] *（已通过沙箱第 " + (codeHeal + 1) + " 轮自动诊断与验证，ExitCode=0）*";
+								break;
+							}
+							processedAnswer = codeOutcome.CleanedResponse;
+							if (codeOutcome.VerificationSkipped || codeOutcome.TouchedFiles.Count == 0)
+							{
+								break;
+							}
 						}
 					}
 				}
 				processedAnswer = CodeAgent.StripResidualActionTags(processedAnswer).Trim();
+				// 零空白三级保底：防止误触动作标签被剥离后出现空白回复
+				if (string.IsNullOrWhiteSpace(processedAnswer))
+				{
+					if (spuriousOfficeActionBlocked && !requestCancellation.Token.IsCancellationRequested)
+					{
+						SetStatus("已拦截误触发的文档动作标签，正在自动切回纯文本补答...");
+						List<Dictionary<string, object>> recoveryPayload = new List<Dictionary<string, object>>(messagesPayload);
+						recoveryPayload.Add(new Dictionary<string, object>
+						{
+							{ "role", "user" },
+							{ "content", "刚才系统已拦截误触发的 <office_action> 标签。请直接用中文与 Markdown 代码块回答上一轮问题，严禁输出任何 <office_action>、<code_action> 或 <tool_call> 标签。" }
+						});
+						StringBuilder recBuf = new StringBuilder();
+						activeStats = await chat.StreamAsync(recoveryPayload, null, 0.15, delegate(string t) { recBuf.Append(t); }, null, requestCancellation.Token, effectiveMaxOut);
+						processedAnswer = CodeAgent.StripResidualActionTags(recBuf.ToString()).Trim();
+					}
+					if (string.IsNullOrWhiteSpace(processedAnswer))
+					{
+						processedAnswer = PromptComposer.TryExtractFallbackTextFromSpuriousAction(answer);
+					}
+					if (string.IsNullOrWhiteSpace(processedAnswer))
+					{
+						processedAnswer = "[提示] 本轮模型未生成有效正文内容，请点击“重答”重新生成。";
+					}
+				}
 				if (toolReceipts.Length > 0)
 				{
 					processedAnswer = toolReceipts.ToString().Trim() + "\r\n\r\n" + processedAnswer;
 				}
 				if (blockedIncompleteActions)
 				{
-					processedAnswer = processedAnswer + "\r\n\r\n[安全拦截] *（本轮输出未正常结束或动作块不完整，已拦截后续工具/文件操作以防误改）*";
+					processedAnswer = PromptComposer.EnsureClosedCodeFence(processedAnswer) + "\r\n\r\n[安全拦截] *（本轮输出未正常结束或动作块不完整，已拦截后续工具/文件操作以防误改）*";
 				}
 				else if (activeStats != null && activeStats.TruncatedByLoopGuard)
 				{
-					processedAnswer = processedAnswer + "\r\n\r\n[注意] *（已自动触发防复读熔断截断，避免无意义重复输出）*";
+					processedAnswer = PromptComposer.EnsureClosedCodeFence(processedAnswer) + "\r\n\r\n[注意] *（已自动触发防复读熔断截断，避免无意义重复输出）*";
 				}
 				else if (activeStats != null && string.Equals(activeStats.FinishReason, "length", StringComparison.OrdinalIgnoreCase))
 				{
-					processedAnswer = processedAnswer + "\r\n\r\n[提示] *（已达到单次最大输出长度，发送“继续”可接着输出剩余内容）*";
+					processedAnswer = PromptComposer.EnsureClosedCodeFence(processedAnswer) + "\r\n\r\n[提示] *（已达到单次最大输出长度，发送“继续”可接着输出剩余内容）*";
 				}
 				if (generatedOfficeFiles.Count > 0)
 				{
@@ -2548,6 +2651,14 @@ namespace AiDesk
 				lock (streamLock)
 				{
 					answer = streamBuffer.ToString();
+				}
+				if (string.IsNullOrWhiteSpace(answer))
+				{
+					answer = "[已停止生成]";
+				}
+				else
+				{
+					answer = PromptComposer.EnsureClosedCodeFence(answer);
 				}
 				assistantMessage.Content = answer;
 				bubble.SetContent(answer);

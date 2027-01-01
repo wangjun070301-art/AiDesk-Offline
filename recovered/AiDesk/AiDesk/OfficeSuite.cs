@@ -143,6 +143,29 @@ namespace AiDesk
 			return ProcessModelResponseActionsDetailed(root, modelResponse, attachmentPaths, out generatedFiles, out errors);
 		}
 
+		internal static bool HasOfficeAttachment(IEnumerable<string> attachmentPaths)
+		{
+			if (attachmentPaths == null) return false;
+			foreach (string p in attachmentPaths)
+			{
+				if (string.IsNullOrWhiteSpace(p)) continue;
+				string ext = Path.GetExtension(p).ToLowerInvariant();
+				if (ext == ".docx" || ext == ".xlsx" || ext == ".pptx" || ext == ".doc" || ext == ".xls" || ext == ".ppt")
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		internal static bool IsNonRecoverableActionError(string errorMessage)
+		{
+			if (string.IsNullOrWhiteSpace(errorMessage)) return false;
+			return errorMessage.IndexOf("未找到可修改的源", StringComparison.Ordinal) >= 0 ||
+				errorMessage.IndexOf("源文件不存在", StringComparison.Ordinal) >= 0 ||
+				errorMessage.IndexOf("不支持的文件格式", StringComparison.Ordinal) >= 0;
+		}
+
 		public static string ProcessModelResponseActionsDetailed(string root, string modelResponse, IEnumerable<string> attachmentPaths, out List<string> generatedFiles, out List<string> actionErrors)
 		{
 			generatedFiles = new List<string>();

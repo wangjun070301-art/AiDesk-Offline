@@ -95,6 +95,10 @@ internal static class FocusedTests
             TestV460SafeArithmeticAndTimerActions();
             TestV470CustomWinFormsExtractCompileAndExport();
             TestV470CustomWinFormsAutoRepairLoop();
+            TestV471OfficeDoubleLockAndAntiFalsePositive();
+            TestV471BlankImageSmartRoutingAndOcrNoiseHint();
+            TestV471HistorySanitizationAndSandboxDecontamination();
+            TestV471LanguageLockRagAntiCrossTalkAndTemplateReplace();
             Console.WriteLine("All FocusedTests passed.");
         }
         catch (Exception ex)
@@ -2299,6 +2303,135 @@ internal static class FocusedTests
             2).GetAwaiter().GetResult();
         Assert(res.Success && res.CompileAttempts == 2 && res.Title == "修复成功", "Auto-repair loop must succeed on attempt 2: " + res.Error);
         Console.WriteLine("  [PASS] v4.7.0 Custom WinForms csc.exe auto-repair loop (attempt 1 CS1056 -> attempt 2 0-error compile)");
+    }
+
+    private static void TestV471OfficeDoubleLockAndAntiFalsePositive()
+    {
+        // 1. 数据库“创建表格”绝不能误触 OfficeEditOrCreate
+        UserIntent i1 = PromptComposer.ClassifyIntent(false, "用c#写一个数据库连接操作程序，可以新建表格增删改查");
+        Assert(i1 == UserIntent.CrawlerOrCoding, "C# DB create table must be CrawlerOrCoding, got " + i1);
+
+        // 2. VS 报错截图含 OCR 头部“文档识别内容”与“编辑”字样，绝不能误触 OfficeEditOrCreate
+        string ocrPrompt = "代码出现出错误了\r\n[图片] capture-20261231.png\r\n\r\n--- 文档识别内容：capture-20261231.png ---\r\n文件 编辑 视图\n错误列表\nCS1503 参数2:无法从\"System.StringSplitOptions\"转换为char";
+        UserIntent i2 = PromptComposer.ClassifyIntent(true, ocrPrompt, new string[] { "capture-20261231.png" });
+        Assert(i2 == UserIntent.CodeFix, "VS error screenshot must be CodeFix, got " + i2);
+
+        // 3. 真实 Office 需求与附件必须保持正常触发
+        UserIntent i3 = PromptComposer.ClassifyIntent(false, "帮我生成一份本周办公用品采购表 Excel");
+        Assert(i3 == UserIntent.OfficeEditOrCreate, "Real Excel generation must be OfficeEditOrCreate, got " + i3);
+        UserIntent i4 = PromptComposer.ClassifyIntent(true, "请修改文档第2段", new string[] { "report.docx" });
+        Assert(i4 == UserIntent.OfficeEditOrCreate, "Real .docx edit must be OfficeEditOrCreate, got " + i4);
+
+        // 4. Office 附件判定与不可恢复错误熔断
+        Assert(!OfficeSuite.HasOfficeAttachment(new string[] { "shot.png", "Program.cs" }), "PNG/CS must not be Office attachments");
+        Assert(OfficeSuite.HasOfficeAttachment(new string[] { "report.docx" }), "DOCX must be Office attachment");
+        Assert(OfficeSuite.IsNonRecoverableActionError("未找到可修改的源 .docx 附件。"), "Missing source docx must be non-recoverable");
+        Assert(!OfficeSuite.IsNonRecoverableActionError("动作 JSON 格式无效。"), "JSON syntax error remains recoverable");
+        Console.WriteLine("  [PASS] v4.7.1 Office double-lock anti-false-positive & non-recoverable circuit breaker");
+    }
+
+    private static void TestV471BlankImageSmartRoutingAndOcrNoiseHint()
+    {
+        // 1. 无字发报错截图：必须推断为排错而非“请解答附件中的题目”
+        var errAtt = new List<PendingAttachment>
+        {
+            new PendingAttachment
+            {
+                Name = "capture.png",
+                Path = "capture.png",
+                IsImage = true,
+                Text = "Microsoft Visual Studio 调试控制台\n连接或操作失败：在与SQL_Server建立连接时出现网络错误 (provider: TCP Provider, error: 0)"
+            }
+        };
+        string defErr = PromptComposer.InferDefaultPromptForAttachments(errAtt);
+        Assert(!defErr.Contains("题目") && defErr.Contains("报错"), "Error screenshot must infer code-fix prompt, got: " + defErr);
+        string disp;
+        string composed = PromptComposer.Compose("", errAtt, false, false, out disp);
+        Assert(PromptComposer.ClassifyIntent(true, composed, new string[] { "capture.png" }) == UserIntent.CodeFix, "Blank error screenshot must route to CodeFix");
+
+        // 2. 无字发选择题截图：仍正常推断为 Quiz
+        var quizAtt = new List<PendingAttachment>
+        {
+            new PendingAttachment
+            {
+                Name = "quiz.png",
+                Path = "quiz.png",
+                IsImage = true,
+                Text = "1. 下列 Python 表达式为 True 的是：\nA. bool(0)\nB. bool(5 > 3)\nC. bool('')\nD. bool([])"
+            }
+        };
+        string defQuiz = PromptComposer.InferDefaultPromptForAttachments(quizAtt);
+        Assert(defQuiz.Contains("题目"), "Quiz screenshot must still infer quiz prompt, got: " + defQuiz);
+        string dispQuiz;
+        string composedQuiz = PromptComposer.Compose("", quizAtt, false, false, out dispQuiz);
+        Assert(PromptComposer.ClassifyIntent(true, composedQuiz, new string[] { "quiz.png" }) == UserIntent.Quiz, "Blank quiz screenshot must route to Quiz");
+
+        // 3. 截图排错指导语必须包含 OCR 噪点免疫提示、语言锁定，且绝不能触发 <code_action> 落盘补丁协议
+        string guide = PromptComposer.BuildTurnGuidance(true, composed, new string[] { "capture.png" }, "C#");
+        Assert(guide.Contains("OCR") && guide.Contains("C#") && !guide.Contains("patch_file"), "Screenshot CodeFix guidance must include OCR noise hint, language lock & no code_action patch_file: " + guide);
+        Assert(!PromptComposer.NeedsCodeActionProtocol(true, "请根据截图中的报错定位原因并给出修复方法", new string[] { "capture.png" }), "PNG screenshot must never enable code_action protocol");
+        Assert(PromptComposer.NeedsCodeActionProtocol(true, "修复这个文件的报错", new string[] { "Program.cs" }), "Real .cs file attachment must still enable code_action protocol");
+        Console.WriteLine("  [PASS] v4.7.1 Blank screenshot smart routing (error vs quiz), OCR noise immunity & code_action gate");
+    }
+
+    private static void TestV471HistorySanitizationAndSandboxDecontamination()
+    {
+        // 1. 历史残留 <office_action> 与失败提示行必须被消毒剥离
+        StoredMessage pollutedAssistant = new StoredMessage
+        {
+            Role = "assistant",
+            Content = "<office_action>{\"action\":\"edit_docx\",\"edits\":[{\"paragraph\":2,\"text\":\"测试\"}]}</office_action>\r\n⚠️ **Office 文件操作失败**：未找到可修改的源 .docx 附件。"
+        };
+        string cleaned = PromptComposer.SanitizeHistoryMessageForTurn(pollutedAssistant);
+        Assert(string.IsNullOrWhiteSpace(cleaned), "Pure polluted office_action history must sanitize to empty, got: " + cleaned);
+
+        // 2. preview_diagnose_only 沙箱限制必须折叠，不污染后续真实环境需求
+        StoredMessage diagUser = new StoredMessage
+        {
+            Role = "user",
+            AttachmentType = "preview_diagnose_only",
+            Content = "当前运行环境：离线沙箱，严禁使用 System.Data.SqlClient，必须改用内存模拟。\r\n\r\n错误摘要：\r\nProgram.cs(14,40): error CS1069: 未能找到 SqlConnection"
+        };
+        string cleanedDiag = PromptComposer.SanitizeHistoryMessageForTurn(diagUser);
+        Assert(cleanedDiag.Contains("CS1069") && !cleanedDiag.Contains("严禁使用 System.Data.SqlClient") && cleanedDiag.Contains("不限制你现在按用户要求"),
+            "Sandbox diagnosis prompt must be decontaminated: " + cleanedDiag);
+
+        // 3. 零空白二级保底（从误发 office_action JSON 提取正文）与未闭合代码块修复
+        string extracted = PromptComposer.TryExtractFallbackTextFromSpuriousAction("<office_action>{\"action\":\"edit_docx\",\"edits\":[{\"text\":\"CS1503 根因是 Split 参数重载不匹配。\"}]}</office_action>");
+        Assert(extracted.Contains("CS1503"), "Must extract fallback text from spurious office_action: " + extracted);
+        string closed = PromptComposer.EnsureClosedCodeFence("说明：\r\n```csharp\r\nint x = 1;");
+        Assert(closed.EndsWith("```"), "Unclosed code fence must be closed");
+        Console.WriteLine("  [PASS] v4.7.1 History sanitization, sandbox decontamination, fallback extractor & fence closure");
+    }
+
+    private static void TestV471LanguageLockRagAntiCrossTalkAndTemplateReplace()
+    {
+        // 1. 主导语言检测与短追问识别
+        var hist = new List<StoredMessage>
+        {
+            new StoredMessage { Role = "user", Content = "用C#写一个连接SQL Server的程序" },
+            new StoredMessage { Role = "assistant", Content = "```csharp\nusing System.Data.SqlClient;\nclass P { static void Main() {} }\n```" }
+        };
+        Assert(PromptComposer.DetectDominantLanguage(hist, "根据上下文去修复这个问题") == "C#", "Must lock dominant language to C#");
+        Assert(PromptComposer.IsShortContextualFollowUp("根据上下文去修复这个问题"), "Must recognize contextual follow-up");
+        Assert(PromptComposer.IsShortContextualFollowUp("不要模拟用真实链接"), "Must recognize real-connection follow-up");
+
+        // 2. RAG 跨语言屏蔽（C# 对话绝不召回 Python 全语言知识库）
+        Assert(KnowledgeBase.IsConflictingLanguageKbSource("Python 全语言完整知识库(3.12-3.14)", "C#"), "Python KB must conflict with C#");
+        Assert(!KnowledgeBase.IsConflictingLanguageKbSource("C# & .NET 全语言完整知识库(12-14)", "C#"), "C# KB must match C#");
+        Assert(!KnowledgeBase.IsConflictingLanguageKbSource("SQL/Git/算法排错速查库", "C#"), "General SQL/Git KB must remain allowed");
+
+        var kb = new KnowledgeBase(Path.Combine(Path.GetTempPath(), "AiDeskLangLock_" + Guid.NewGuid().ToString("N").Substring(0, 6)), false);
+        kb.IndexText("Python 全语言完整知识库(3.12-3.14)", "数据库连接失败时使用 pyodbc.connect 和上下文管理器 with 管理连接。");
+        kb.IndexText("C# & .NET 全语言完整知识库(12-14)", "SQL Server 连接字符串严禁使用 Port=1433，使用 SqlConnection 与 using 管理连接。");
+        string ragCs = kb.BuildRagContextBlock("SQL Server 数据库连接失败 SqlConnection", 3, 2000, "C#");
+        Assert(ragCs != null && ragCs.Contains("SqlConnection") && !ragCs.Contains("pyodbc"), "C# locked RAG must never return Python KB: " + ragCs);
+
+        // 3. 模板下拉框防叠加
+        string t1 = MainForm.ReplaceOrPrependTemplatePrefix("", "请定位并修复下面代码的问题，给出修改后的完整代码和原因：\r\n");
+        string t2 = MainForm.ReplaceOrPrependTemplatePrefix(t1 + "myCode();", "请根据下面的代码和错误日志定位原因，给出修复方法：\r\n");
+        Assert(t2 == "请根据下面的代码和错误日志定位原因，给出修复方法：\r\nmyCode();", "Template switch must replace prefix instead of stacking: " + t2);
+        Console.WriteLine("  [PASS] v4.7.1 Language-locked RAG anti-crosstalk, follow-up cues & template replacement");
     }
 
     private static void Assert(bool condition, string message)

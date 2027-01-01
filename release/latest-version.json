@@ -1,5 +1,5 @@
 {
-  "version": "4.7.0",
-  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.7.0/AiDesk.exe",
-  "notes": "AiDesk v4.7.0 双轨升级：新增「自由 C# WinForms 源码模式 + 自动编译自愈闭环」：1.不限题材，支持用自然语言直接生成简易画板、带数字键盘的图形计算器、BMI 体重评估器、随机强密码生成器、井字棋小游戏等任意 C# WinForms 桌面程序；2.后台自动用 csc.exe 静默编译校验，报错自动回喂本地模型修复最多 2 轮直至 0 错误通过；3.支持在工作区一键试运行独立窗口、多轮对话增量修改源码、并一键导出完整可读 src\\Program.cs 与脱离 AiDesk 独立运行的高 DPI .exe 程序；4.原有 64 项功能零回归（66/66 PASS），5 道不同题材真题全部由本地 Qwen3-4B 从零生成、编译、导出并实机录屏看图验收通过"
+  "version": "4.7.1",
+  "download_url": "https://github.com/wangjun070301-art/AiDesk-Offline/releases/download/v4.7.1/aidesk-update.zip",
+  "notes": "v4.7.1 百倍维稳防复发更新：Office/Code双锁硬门禁、无字截图智能分流、历史消毒与沙箱去污染、语言锁定RAG防串台、零空白三级保底与模板防叠加（70/70全量回归+6场景真机录屏通过）。"
 }
